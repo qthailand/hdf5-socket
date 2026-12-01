@@ -1637,7 +1637,11 @@ class PushbroomScannerMainWindow(QMainWindow):
 
     def _refresh_gui_slot(self) -> None:
         columns, step = self._canvas_columns(), self._belt_step()
-        raw_columns = self._raw_zone_columns(columns)
+        # The raw zone shows lines not yet classified on screen; once the stream has ended (a file
+        # played to its end, a stopped camera) no line will move on, so every line is shown classified
+        # and counted - otherwise the last raw zone's worth of lines would never reach the statistics.
+        ended = getattr(self._pipeline, '_state', 'running') not in ('starting', 'running')
+        raw_columns = 0 if ended else self._raw_zone_columns(columns)
         # statistics count a line when it leaves the raw zone, in step with the belt map
         self._count_delay = raw_columns * self.config.display.canvas_line_stride
         s = self._pipeline.snapshot(canvas_columns=columns, raw_columns=raw_columns, step=step,

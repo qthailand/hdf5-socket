@@ -726,3 +726,38 @@ def test_rmsecv_fits_the_scaler_in_every_fold(algorithm):
     folds = cv_folds(y.size, 5, 0)
     assert sorted(np.concatenate([t for _, t in folds]).tolist()) == list(range(y.size))
     assert all(np.intersect1d(train, test).size == 0 for train, test in folds)
+
+
+def test_gui_counts_every_line_once_a_file_has_played_to_its_end(tmp_path, monkeypatch):
+    """E2E-02: the raw zone holds lines back from the statistics only while lines still move; after
+    the last line of a file every line is counted, as in the CLI report."""
+    pytest.importorskip('PyQt5')
+    from PyQt5.QtCore import QSettings
+    from PyQt5.QtWidgets import QApplication
+    from themes import apply_theme
+    from simulate import result_summary
+    import gui
+    app = QApplication.instance() or QApplication([])
+    apply_theme(app, 'dark')
+    settings = QSettings(str(tmp_path / 'layout.ini'), QSettings.IniFormat)
+    monkeypatch.setattr(gui.PushbroomScannerMainWindow, '_settings', lambda self: settings)
+    config, _, _, cube, _ = regression_setup(tmp_path, fps=0.0, loop=False)
+    w = gui.PushbroomScannerMainWindow(config)
+    w.resize(1280, 760)
+    w.show()
+    app.processEvents()
+    w._gui_timer.stop()
+    try:
+        assert refresh_until(app, w, lambda: w._pipeline.snapshot().state == 'finished')
+        for _ in range(3):
+            app.processEvents()
+            w._refresh_gui_slot()
+        s = w._pipeline.snapshot()
+        assert w._count_delay == 0 and s.counted_lines == cube.shape[1]
+        report = result_summary(w._pipeline.classifier, s)
+        assert w.regression_panel.summary['n'] == report['valid_pixels'] > 0
+        assert round(w.regression_panel.summary['mean'], 6) == report['values']['mean']
+    finally:
+        w._pipeline.stop()
+        w.hide()
+        app.processEvents()
