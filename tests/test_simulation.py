@@ -1210,3 +1210,75 @@ def test_migrate_binds_a_reflectance_without_json(tmp_path):
     assert rc == 0 and info['camera_bin'] == 2 and info['gain'] == 1.0
     assert (tmp_path / 'profiles' / 'M-S' / 'dark' / 'dark_b2_e1.0_g1.0.npz').is_file()
     assert not (tmp_path / 'calibration' / 'dark_frames' / 'poa').exists()
+
+
+# ------------------------------------------------------------- byte order / converters ---
+
+def _converter(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / 'tools' / f'{name}.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_big_endian_hdf5_streams_the_same_values_as_ram(tmp_path):
+    data = np.arange(3 * 2 * 4, dtype=np.uint16).reshape(3, 2, 4) + 1
+    path = tmp_path / 'be.h5'
+    with h5py.File(path, 'w') as f:
+        f.create_dataset('spectrogram', data=data.astype('>u2'), chunks=(1, 2, 4), compression='gzip')
+    ram = open_hdf5(path, cache='ram', cache_dir=tmp_path)
+    stream = open_hdf5(path, cache='stream', cache_dir=tmp_path)
+    try:
+        assert stream.frames.dtype.isnative
+        for i in range(3):
+            np.testing.assert_array_equal(stream.frames[i], data[i])
+            np.testing.assert_array_equal(np.asarray(ram.frames[i]), data[i])
+    finally:
+        stream.frames.close()
+
+
+def test_raw_hdf5_converted_to_bip_stays_raw_with_its_metadata(tmp_path):
+    data = np.random.default_rng(1).integers(0, 4000, (4, 3, 5), dtype=np.uint16)
+    h5 = tmp_path / 'raw.h5'
+    with h5py.File(h5, 'w') as f:
+        f.create_dataset('spectrogram', data=data)
+        f.attrs.update({'m_nm_per_px_bin1': 0.2903, 'c_nm': 399.791, 'camera_bin': 2,
+                        'raw_inverted': False, 'exposure_ms': 1.5})
+    bip = tmp_path / 'raw.bip'
+    _converter('convert_h5').convert(h5, bip)
+    src = open_envi(bip)
+    assert src.stage == 'raw' and src.wavelengths is None
+    np.testing.assert_array_equal(np.asarray(src.frames), data)
+    meta = src.metadata
+    assert meta['camera_bin'] == 2 and meta['raw_inverted'] is False and meta['exposure_ms'] == 1.5
+    assert meta['m_nm_per_px_bin1'] == pytest.approx(0.2903) and meta['c_nm'] == pytest.approx(399.791)
+    # and back: the same frames and attributes, still raw
+    back = tmp_path / 'back.h5'
+    _converter('convert_bip').convert(bip, back)
+    src = open_hdf5(back, cache='ram', cache_dir=tmp_path)
+    assert src.stage == 'raw' and src.metadata['camera_bin'] == 2
+    np.testing.assert_array_equal(np.asarray(src.frames), data)
+
+
+def test_convert_bip_accepts_the_header_path(tmp_path):
+    np.array([1, 2, 3, 4], np.uint16).tofile(tmp_path / 'cube.img')
+    hdr = tmp_path / 'cube.hdr'
+    hdr.write_text('ENVI\nsamples = 2\nlines = 1\nbands = 2\ndata type = 12\nbyte order = 0\ninterleave = bip\n')
+    _converter('convert_bip').convert(hdr, tmp_path / 'cube.h5')
+    with h5py.File(tmp_path / 'cube.h5') as f:
+        assert f['spectrogram'][:].ravel().tolist() == [1, 2, 3, 4]
+
+
+def test_convert_bip_refuses_a_short_data_file(tmp_path):
+    np.array([1, 2], np.uint16).tofile(tmp_path / 'cube.img')
+    (tmp_path / 'cube.hdr').write_text('ENVI\nsamples = 2\nlines = 1\nbands = 2\ndata type = 12\ninterleave = bip\n')
+    with pytest.raises(ValueError, match='header describes'):
+        _converter('convert_bip').convert(tmp_path / 'cube.hdr', tmp_path / 'cube.h5')
+
+
+def test_convert_bip_writes_micrometres_as_nanometres(tmp_path, cube):
+    path = write_envi(tmp_path, cube.astype(np.float32), 'bip', [0.5, 0.6, 0.7, 0.8, 0.9], units='Micrometers')
+    _converter('convert_bip').convert(path, tmp_path / 'um.h5')
+    src = open_hdf5(tmp_path / 'um.h5', cache='ram', cache_dir=tmp_path)
+    np.testing.assert_allclose(src.wavelengths, open_envi(path).wavelengths)
+    np.testing.assert_allclose(src.wavelengths, [500, 600, 700, 800, 900])

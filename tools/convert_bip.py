@@ -54,6 +54,19 @@ def read_header(hdr_path):
     return fields
 
 
+DATA_SUFFIXES = ('.bip', '.bil', '.bsq', '.img', '.raw', '.dat')
+
+
+def _data_path(hdr_path):
+    """Data file of an ENVI header: same name without ``.hdr`` or with a usual data suffix."""
+    hdr_path = Path(hdr_path)
+    candidates = [hdr_path.with_suffix('')] + [hdr_path.with_suffix(s) for s in DATA_SUFFIXES]
+    data = next((p for p in candidates if p.is_file()), None)
+    if data is None:
+        raise FileNotFoundError(f"No data file next to {hdr_path.name} (tried {[p.name for p in candidates]})")
+    return data
+
+
 def _header_path(data_path):
     for candidate in (Path(str(data_path) + '.hdr'), Path(data_path).with_suffix('.hdr')):
         if candidate.is_file():
@@ -64,10 +77,12 @@ def _header_path(data_path):
 def convert(bip_path, h5_path, dataset='spectrogram', overwrite=False):
     bip_path, h5_path = Path(bip_path), Path(h5_path)
     if bip_path.suffix.lower() == '.hdr':
-        bip_path = bip_path.with_suffix('') if bip_path.with_suffix('').is_file() else bip_path
+        hdr_path, bip_path = bip_path, _data_path(bip_path)
+    else:
+        hdr_path = _header_path(bip_path)
     if h5_path.exists() and not overwrite:
         raise FileExistsError(f"{h5_path} exists (use --overwrite or another output name)")
-    header = read_header(_header_path(bip_path))
+    header = read_header(hdr_path)
     lines, samples, bands = int(header['lines']), int(header['samples']), int(header['bands'])
     dtype = np.dtype(ENVI_DTYPES[int(header.get('data type', 4))])
     dtype = dtype.newbyteorder('>' if int(header.get('byte order', 0)) == 1 else '<')
@@ -77,12 +92,22 @@ def convert(bip_path, h5_path, dataset='spectrogram', overwrite=False):
     if interleave not in shapes:
         raise ValueError(f"{bip_path.name}: unsupported interleave {interleave!r}")
 
-    cube = np.memmap(bip_path, dtype=dtype, mode='r', offset=int(header.get('header offset', 0)),
+    offset = int(header.get('header offset', 0))
+    needed = offset + lines * samples * bands * dtype.itemsize
+    if bip_path.stat().st_size < needed:
+        raise ValueError(f"{bip_path.name}: {bip_path.stat().st_size} bytes, header describes {needed}")
+    cube = np.memmap(bip_path, dtype=dtype, mode='r', offset=offset,
                      shape=shapes[interleave]).transpose(to_lsb[interleave])      # (slit, frame, spectral)
 
     attrs = {key.replace(' ', '_'): value for key, value in header.items() if key not in LAYOUT_FIELDS}
     if 'c_nm' not in attrs and isinstance(header.get('wavelength'), list):
-        attrs['wavelength_nm'] = np.asarray(header['wavelength'], np.float64)
+        wavelengths = np.asarray(header['wavelength'], np.float64)
+        units = str(header.get('wavelength units', 'nanometers')).strip().lower()
+        if units.startswith('micro') or units in ('um', 'µm'):
+            wavelengths = wavelengths * 1000.0
+        elif not units.startswith('nano') and units not in ('nm', 'unknown', ''):
+            raise ValueError(f"{bip_path.name}: wavelength units {header['wavelength units']!r} not supported")
+        attrs['wavelength_nm'] = wavelengths
     attrs.setdefault('axes', 'frame,slit,spectral')
     attrs['shape'] = [samples, lines, bands]
     if 'frame_height' in attrs or 'frame_width' in attrs:      # a cropped cube has smaller frames

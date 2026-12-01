@@ -12,7 +12,8 @@ Every source is turned into what a line-scan camera delivers: a C-contiguous sta
   ``lines = slit``, ``samples = scan``, ``bands = wavelength``; each scan position becomes
   one frame ``(slit, bands)`` (``scan_axis='samples'``; ``'lines'`` for the other convention).
   With a ``wavelength`` list the cube is already corrected and binned (stage ``'binned'``),
-  without one it is treated as raw sensor frames.
+  without one - or with ``c nm`` (raw frames written by ``tools/convert_h5.py``) - it is
+  treated as raw sensor frames.
 
 Frames are materialised once in frame-major order so that reading frame ``i`` is one
 contiguous copy (needed for >1000 frames/s): compressed HDF5 chunks are decoded in
@@ -242,6 +243,29 @@ def _decode_hdf5(path, dataset, out):
 
 # ----------------------------------------------------------------------------- ENVI ---
 
+_ENVI_LAYOUT_FIELDS = {'description', 'data type', 'byte order', 'interleave', 'lines', 'samples', 'bands',
+                       'header offset', 'file type', 'wavelength', 'wavelength units'}
+
+
+def _envi_scalar(text: str):
+    for cast in (int, float):
+        try:
+            return cast(text)
+        except ValueError:
+            pass
+    return {'true': True, 'false': False}.get(text.lower(), text)
+
+
+def _envi_value(value):
+    """Header text -> int/float/bool/str, ``{a, b}`` -> list (values already parsed are kept)."""
+    if not isinstance(value, str):
+        return value
+    value = value.strip()
+    if value.startswith('{') and value.endswith('}'):
+        return [_envi_scalar(v.strip()) for v in value[1:-1].split(',') if v.strip()]
+    return _envi_scalar(value)
+
+
 def parse_envi_header(path) -> tuple[Path, dict]:
     """Find and parse the ENVI header of ``path`` (header or data file).
 
@@ -316,7 +340,9 @@ def open_envi(path, *, stage: str = 'auto', scan_axis: str = 'samples',
 
     wavelengths = header['wavelength']
     if stage == 'auto':
-        stage = 'binned' if wavelengths is not None else 'raw'
+        # tools/convert_h5.py writes raw frames with the m/c calibration ('c nm') next to the
+        # wavelength list it derives from them; a corrected, binned cube has no 'c nm'.
+        stage = 'binned' if wavelengths is not None and 'c nm' not in header else 'raw'
     metadata = {k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in header.items()}
     metadata.update(envi_scan_axis=scan_axis, envi_interleave=interleave)
     # hsi writes the camera identity as 'camera model' / 'camera serial number' (cube_io.writers):
@@ -324,6 +350,11 @@ def open_envi(path, *, stage: str = 'auto', scan_axis: str = 'samples',
     for key, field in (('camera_model', 'camera model'), ('camera_serial', 'camera serial number')):
         if metadata.get(field) not in (None, '') and key not in metadata:
             metadata[key] = str(metadata[field]).strip()
+    # header fields under the HDF5 attribute names ('camera bin' -> camera_bin = 2), so the plan
+    # reads a converted recording's exposure, bin, m/c ... as it reads them from the HDF5 file
+    for key, value in header.items():
+        if ' ' in key and key not in _ENVI_LAYOUT_FIELDS:
+            metadata.setdefault(key.replace(' ', '_'), _envi_value(value))
 
     if view.flags.c_contiguous and dtype.isnative:
         frames = view
@@ -474,6 +505,7 @@ class H5FrameStream:
         with h5py.File(self.path, 'r') as f:
             ds = f[dataset]
             self.shape = tuple(int(v) for v in ds.shape)
+            self._file_dtype = ds.dtype                 # byte order of the stored chunks
             self.dtype = ds.dtype.newbyteorder('=')
             plist = ds.id.get_create_plist()
             filters = [plist.get_filter(i)[0] for i in range(plist.get_nfilters())]
@@ -497,7 +529,8 @@ class H5FrameStream:
         return self.shape[0]
 
     def _decode(self, raw) -> np.ndarray:
-        return np.frombuffer(zlib.decompress(raw), dtype=self.dtype).reshape(self.shape[1:])
+        frame = np.frombuffer(zlib.decompress(raw), dtype=self._file_dtype).reshape(self.shape[1:])
+        return frame if self._file_dtype.isnative else frame.astype(self.dtype)
 
     def _reader(self, start: int, out: queue.Queue, stop: threading.Event) -> None:
         import h5py
@@ -560,7 +593,7 @@ class H5FrameStream:
                 if index == i:
                     break
             self._next = (i + 1) % n
-        return item.result() if hasattr(item, 'result') else np.asarray(item)
+        return item.result() if hasattr(item, 'result') else np.asarray(item).astype(self.dtype, copy=False)
 
     def __getitem__(self, key):
         if isinstance(key, (int, np.integer)):
