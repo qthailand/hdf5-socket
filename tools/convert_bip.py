@@ -28,12 +28,16 @@ LAYOUT_FIELDS = {'description', 'data type', 'byte order', 'interleave', 'lines'
 
 
 def _scalar(text):
-    """Header value -> int/float/bool/str."""
-    for cast in (int, float):
-        try:
-            return cast(text)
-        except ValueError:
-            pass
+    """Header value -> int/float/bool/str; '0042' (a serial number) stays text."""
+    try:
+        value = int(text)
+        return value if str(value) == text.lstrip('+') else text
+    except ValueError:
+        pass
+    try:
+        return float(text)
+    except ValueError:
+        pass
     return {'True': True, 'False': False}.get(text, text)
 
 

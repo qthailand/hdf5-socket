@@ -1243,7 +1243,7 @@ def test_raw_hdf5_converted_to_bip_stays_raw_with_its_metadata(tmp_path):
     with h5py.File(h5, 'w') as f:
         f.create_dataset('spectrogram', data=data)
         f.attrs.update({'m_nm_per_px_bin1': 0.2903, 'c_nm': 399.791, 'camera_bin': 2,
-                        'raw_inverted': False, 'exposure_ms': 1.5})
+                        'raw_inverted': False, 'exposure_ms': 1.5, 'camera_serial': '0042'})
     bip = tmp_path / 'raw.bip'
     _converter('convert_h5').convert(h5, bip)
     src = open_envi(bip)
@@ -1252,11 +1252,12 @@ def test_raw_hdf5_converted_to_bip_stays_raw_with_its_metadata(tmp_path):
     meta = src.metadata
     assert meta['camera_bin'] == 2 and meta['raw_inverted'] is False and meta['exposure_ms'] == 1.5
     assert meta['m_nm_per_px_bin1'] == pytest.approx(0.2903) and meta['c_nm'] == pytest.approx(399.791)
+    assert meta['camera_serial'] == '0042'                     # an identity, not the number 42
     # and back: the same frames and attributes, still raw
     back = tmp_path / 'back.h5'
     _converter('convert_bip').convert(bip, back)
     src = open_hdf5(back, cache='ram', cache_dir=tmp_path)
-    assert src.stage == 'raw' and src.metadata['camera_bin'] == 2
+    assert src.stage == 'raw' and src.metadata['camera_bin'] == 2 and src.metadata['camera_serial'] == '0042'
     np.testing.assert_array_equal(np.asarray(src.frames), data)
 
 
@@ -1282,3 +1283,54 @@ def test_convert_bip_writes_micrometres_as_nanometres(tmp_path, cube):
     src = open_hdf5(tmp_path / 'um.h5', cache='ram', cache_dir=tmp_path)
     np.testing.assert_allclose(src.wavelengths, open_envi(path).wavelengths)
     np.testing.assert_allclose(src.wavelengths, [500, 600, 700, 800, 900])
+
+
+def _write_bsq(folder, cube, byte_order, offset):
+    """``cube`` (lines, samples, bands) as BSQ after ``offset`` zero bytes; returns the data path."""
+    path = Path(folder) / 'c.bsq'
+    raw = cube.transpose(2, 0, 1).astype('>u2' if byte_order else '<u2')
+    path.write_bytes(bytes(offset) + raw.tobytes())
+    L, S, B = cube.shape
+    Path(str(path) + '.hdr').write_text(f'ENVI\nsamples = {S}\nlines = {L}\nbands = {B}\ndata type = 12\n'
+                                        f'byte order = {byte_order}\nheader offset = {offset}\ninterleave = bsq\n')
+    return path
+
+
+@pytest.mark.parametrize('field, before, after', [('byte order', 1, 0), ('header offset', 64, 0)])
+def test_envi_disk_cache_follows_header_edits(tmp_path, cube, field, before, after):
+    path = _write_bsq(tmp_path, cube, 1, 64)
+    np.testing.assert_array_equal(np.asarray(open_envi(path, cache='disk').frames), cube.transpose(1, 0, 2))
+    hdr = Path(str(path) + '.hdr')
+    hdr.write_text(hdr.read_text().replace(f'{field} = {before}', f'{field} = {after}'))
+    fresh = np.asarray(open_envi(path, cache='ram').frames)
+    np.testing.assert_array_equal(np.asarray(open_envi(path, cache='disk').frames), fresh)
+
+
+def test_second_process_waits_for_the_cache_writer(tmp_path, cube, monkeypatch):
+    """While one process holds a cache file's lock, another waits and then reads complete frames."""
+    import subprocess
+    import sources
+    path = _write_bsq(tmp_path, cube, 1, 0)
+    locks = []
+    real_init = sources._CacheLock.__init__
+
+    def remember(self, lock_path, name):
+        locks.append(lock_path)
+        real_init(self, lock_path, name)
+    monkeypatch.setattr(sources._CacheLock, '__init__', remember)
+    first = open_envi(path, cache='disk')                   # writes the cache, records its lock path
+    del first
+    import gc
+    gc.collect()
+    lock = locks[0]
+    lock.with_suffix('.npy').unlink()                         # the next reader has to write it again
+
+    child = (f"import sys; sys.path.insert(0, {str(ROOT)!r}); import numpy as np; from sources import open_envi; "
+             f"print(int(np.asarray(open_envi({str(path)!r}, cache='disk').frames, np.int64).sum()))")
+    with sources._CacheLock(lock, 'test'):
+        proc = subprocess.Popen([sys.executable, '-c', child], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True)
+        time.sleep(1.5)
+        assert proc.poll() is None                            # waiting for the lock, not writing
+    out, err = proc.communicate(timeout=60)
+    assert out.strip() == str(int(cube.astype(np.int64).sum())), err

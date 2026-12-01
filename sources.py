@@ -248,11 +248,18 @@ _ENVI_LAYOUT_FIELDS = {'description', 'data type', 'byte order', 'interleave', '
 
 
 def _envi_scalar(text: str):
-    for cast in (int, float):
-        try:
-            return cast(text)
-        except ValueError:
-            pass
+    """int/float/bool when the text is one; '0042' (a serial number) stays text."""
+    try:
+        value = int(text)
+        if str(value) == text.lstrip('+'):
+            return value
+        return text
+    except ValueError:
+        pass
+    try:
+        return float(text)
+    except ValueError:
+        pass
     return {'true': True, 'false': False}.get(text.lower(), text)
 
 
@@ -365,7 +372,9 @@ def open_envi(path, *, stage: str = 'auto', scan_axis: str = 'samples',
             step = max(1, _COPY_BLOCK_BYTES // max(1, view[0].nbytes))
             for i in range(0, view.shape[0], step):
                 out[i:i + step] = view[i:i + step]
-        frames = _materialise(data_path, f"envi:{interleave}:{scan_axis}", view.shape,
+        # the header's layout is part of the key: editing byte order / offset in the .hdr leaves
+        # the data file (size, mtime) unchanged but changes every value
+        frames = _materialise(data_path, f"envi:{interleave}:{scan_axis}:{dtype.str}:{offset}", view.shape,
                               dtype.newbyteorder('='), cache, cache_dir, fill,
                               stream=(lambda: view) if dtype.isnative else None)
     return FrameSource(str(data_path), frames, stage,
@@ -447,7 +456,9 @@ def _materialise(path: Path, kind: str, shape, dtype, cache, cache_dir, fill, st
                     dtype, nbytes / 1e6)
         return out
 
-    if target.is_file():
+    def cached():
+        if not target.is_file():
+            return None
         try:
             frames = np.load(target, mmap_mode='r')
             if frames.shape == shape and frames.dtype == dtype:
@@ -455,23 +466,79 @@ def _materialise(path: Path, kind: str, shape, dtype, cache, cache_dir, fill, st
                 return frames
         except (OSError, ValueError) as exc:
             logger.warning("Ignoring unreadable cache %s: %s", target, exc)
+        return None
+
+    frames = cached()
+    if frames is not None:
+        return frames
     cache_dir.mkdir(parents=True, exist_ok=True)
-    for old in cache_dir.glob(f"{path.stem}.*.npy"):        # earlier versions of this file
+    # One writer per cache file: a second process (or player) waits and then maps the finished
+    # file. The OS lock dies with its process, so an interrupted run never blocks the next one.
+    with _CacheLock(target.with_suffix('.lock'), path.name):
+        frames = cached()                                    # written while we waited
+        if frames is not None:
+            return frames
+        own = re.compile(re.escape(path.stem) + r'\.[0-9a-f]{16}\.npy')
+        for old in cache_dir.glob(f"{path.stem}.*.npy"):    # earlier versions of this file
+            if old != target and own.fullmatch(old.name):
+                try:
+                    old.unlink()
+                except OSError:                              # mapped elsewhere: left for later
+                    pass
+        partial = target.with_suffix('.partial')             # left by an interrupted run: rewritten
+        out = np.lib.format.open_memmap(partial, mode='w+', dtype=dtype, shape=shape)
         try:
-            old.unlink()
-        except OSError:
-            pass
-    partial = target.with_suffix('.partial')
-    out = np.lib.format.open_memmap(partial, mode='w+', dtype=dtype, shape=shape)
-    try:
-        fill(out)
-        out.flush()
-    finally:
-        del out
-    os.replace(partial, target)
+            fill(out)
+            out.flush()
+        finally:
+            del out
+        os.replace(partial, target)
     logger.info("%s: %d frames %s %s decoded into cache %s (%.0f MB)", path.name, shape[0], shape[1:],
                 dtype, target.name, nbytes / 1e6)
     return np.load(target, mmap_mode='r')
+
+
+class _CacheLock:
+    """Exclusive inter-process lock on ``path`` (released by the OS if the holder dies)."""
+
+    def __init__(self, path: Path, name: str):
+        self.path, self.name, self._file = path, name, None
+
+    def _try(self) -> bool:
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                self._file.seek(0)
+                msvcrt.locking(self._file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self._file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+
+    def __enter__(self):
+        import time
+        self._file = open(self.path, 'a+b')
+        if not self._try():
+            logger.info("%s: another process is writing the cache %s; waiting", self.name, self.path.stem)
+            while not self._try():
+                time.sleep(0.2)
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                self._file.seek(0)
+                msvcrt.locking(self._file.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self._file.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        self._file.close()
+        return False
 
 
 # -------------------------------------------------------------------------- streaming ---
