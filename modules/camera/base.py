@@ -312,6 +312,9 @@ class AbstractCameraBackend(DarkProcessor, ABC):
 
         The default is ``2**info.bit_depth - 1``; backends that shift fewer sensor bits into
         a 16-bit frame override it (GenICam Mono12 -> 4095 << 4 = 65520).
+
+        This is the *nominal* full scale, for display ceilings only: what a clipped pixel
+        really reads is measured (``modules.saturation_profile``) and may be lower.
         """
         return (1 << int(self.info.bit_depth)) - 1
 

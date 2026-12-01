@@ -50,6 +50,14 @@ VENDORED = (
     'sharpness/core.py',
 )
 
+#: Vendored files deliberately kept different from hsi: not reported as differing and never
+#: overwritten by ``--update``. Remove an entry to follow hsi again.
+KEPT_LOCAL = {
+    # hsi 99b45d2 adds PreparedFrame / runtime.last_prepared for its saturation mask, which is not
+    # ported here (the pipeline does not use it); the processing itself is the same.
+    'preprocessing/__init__.py': 'saturation-mask hook (PreparedFrame) of hsi not ported',
+}
+
 #: Vendor SDK folders (relative to ``modules/``): copied by ``--update``, not tracked by git.
 SDK_FOLDERS = ('camera/poa', 'camera/ximea')
 _SDK_SKIP = ('__pycache__', '32bit')        # folder names never copied (bytecode, 32-bit XIMEA DLLs)
@@ -78,10 +86,11 @@ def compare(hsi: Path, only: str | None = None) -> list[tuple[str, str]]:
     """``[(path, problem)]`` for every vendored file that is not identical to hsi.
 
     ``only`` limits the check to the paths under that folder of ``modules/`` (e.g. ``'camera'``).
+    Files in :data:`KEPT_LOCAL` are left out (they differ on purpose).
     """
     problems = []
     for rel in VENDORED:
-        if not _selected(rel, only):
+        if not _selected(rel, only) or rel in KEPT_LOCAL:
             continue
         theirs, ours = hsi / 'modules' / rel, ROOT / 'modules' / rel
         if not theirs.is_file():
@@ -161,9 +170,12 @@ def main(argv=None) -> int:
         sdk_problems, sdk_missing = compare_sdk(hsi, only)
     for rel, problem in problems + sdk_problems:
         print(f"  {problem}: modules/{rel}")
+    for rel, why in KEPT_LOCAL.items():
+        if _selected(rel, only):
+            print(f"  kept local: modules/{rel} ({why})")
     for folder in sdk_missing:
         print(f"  not installed: modules/{folder} (camera SDK, not in git; copy it with --update --only {folder})")
-    checked = [rel for rel in VENDORED if _selected(rel, only)]
+    checked = [rel for rel in VENDORED if _selected(rel, only) and rel not in KEPT_LOCAL]
     print(f"{len(checked) - len(problems)}/{len(checked)} files identical to {hsi}"
           + (f" (only modules/{only})" if only else ""))
     return 1 if problems or sdk_problems else 0

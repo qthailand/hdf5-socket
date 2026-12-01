@@ -96,6 +96,16 @@ class POACameraBackend(AbstractCameraBackend):
         """Bit depth the SDK reports for the sensor (e.g. 12), before RAW16 scales it to 16 bits."""
         return int(getattr(self, "_sensor_bits", self.bit_depth))
 
+    def saturation_level(self) -> int:
+        """Nominal full scale of the RAW16 frames, for display ceilings only: the SDK shifts a
+        10/12-bit sensor's values to the top of 16 bits, so ``(2**bits - 1) << (16 - bits)``
+        (12-bit: 65520). What a clipped pixel really reads is measured per bin and kept in the
+        camera profile (``modules.saturation_profile``): 65504 on the Apollo-M MAX."""
+        bits = self.sensor_bit_depth()
+        if int(self.bit_depth) == 16 and 8 < bits < 16:
+            return ((1 << bits) - 1) << (16 - bits)
+        return super().saturation_level()
+
     def model_name(self) -> str | None:
         """``cameraModelName`` from the camera properties (``None`` before ``open``)."""
         return self._model_name
