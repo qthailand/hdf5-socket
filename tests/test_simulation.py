@@ -17,7 +17,7 @@ import h5py  # noqa: E402
 
 from inference_engine import PushbroomLineClassifier  # noqa: E402
 from modules.preprocessing import PreprocessingRuntime  # noqa: E402
-from pipeline import LOST_CLASS, Pipeline  # noqa: E402
+from pipeline import LOST_CLASS, Pipeline, _Job  # noqa: E402
 from sim_config import AcquisitionConfig, CameraConfig, CorrectionConfig, ProcessingConfig, \
     SimulationConfig, build_plan, load_config  # noqa: E402
 from sources import FrameSource, open_envi, open_hdf5, open_sources  # noqa: E402
@@ -1425,3 +1425,183 @@ def test_hdf5_playback_delivers_every_frame_once_in_order(tmp_path, cache, worke
         np.testing.assert_array_equal(frame, expected[_in07_frame_number(frame)])
     # and the belt map has them in line order
     np.testing.assert_array_equal(s.canvas[0, :n], np.arange(n) % 250 + 1)
+
+
+# ------------------------------------------- CLS-03: belt map, counts, JSON and GUI agree ---
+
+_CLS03_NAMES = {1: 'leaf', 2: 'iron', 3: 'windows', 4: 'bg'}
+
+
+def _cls03_frames(n, slit=10):
+    """Pixel class (1..4) of every (line, slit row) in band 0: a known, uneven pattern."""
+    lines, rows = np.meshgrid(np.arange(n), np.arange(slit), indexing='ij')
+    classes = 1 + (lines * 3 + rows * rows) % 4
+    classes[:, :3] = 4                                         # a belt margin: background
+    frames = np.zeros((n, slit, 3), np.uint16)
+    frames[:, :, 0] = classes
+    return frames, classes
+
+
+class _PixelClassifier:
+    """Class of a pixel = its band 0 (``offset`` rotates the ids: a second model)."""
+    category_names = _CLS03_NAMES
+    classes_ = np.array([1, 2, 3, 4])
+    input_units = 'any'
+
+    def __init__(self, path='pixel.joblib', offset=0, delay=0.0):
+        self.path, self.offset, self.delay = path, offset, delay
+
+    def bind(self, wavelengths, n_columns, tolerance_nm=0.5, resample=True):
+        return None, 'stub'
+
+    def predict(self, binned, columns):
+        if self.delay:
+            time.sleep(self.delay)
+        return ((binned[:, 0].astype(np.int64) - 1 + self.offset) % 4 + 1).astype(np.uint8)
+
+
+def _independent_counts(classes, lines, offset=0):
+    """Pixels per class id counted straight from the frame pattern for the given frame lines."""
+    ids = (classes[lines] - 1 + offset) % 4 + 1
+    return np.bincount(ids.ravel(), minlength=256)
+
+
+class _SwitchablePlan(StubPlan):
+    """A binned plan :meth:`Pipeline.set_classifier` can bind a model to."""
+    wavelengths = None
+    n_columns = 3
+
+    def __init__(self):
+        self.provenance, self.steps = {}, {}
+
+
+def _cls03_pipeline(tmp_path, frames, fps, overrun, classifier, loop=False):
+    config = make_config(tmp_path, camera=CameraConfig(fps=fps, overrun=overrun, buffer_frames=2, loop=loop),
+                         processing=ProcessingConfig(workers=1, profile_every_s=0))
+    config = replace(config, display=replace(config.display, canvas_width=4096))
+    return config, Pipeline(config, [FrameSource('s.h5', frames, 'binned')], [_SwitchablePlan()], classifier)
+
+
+def test_counts_map_and_json_agree_with_an_independent_count(tmp_path):
+    from simulate import result_summary
+    frames, classes = _cls03_frames(300)
+    config, pipeline = _cls03_pipeline(tmp_path, frames, 0, 'block', _PixelClassifier())
+    s = run_to_end(pipeline)
+    assert s.state == 'finished' and s.lines_lost == 0
+    expected = _independent_counts(classes, np.arange(300))
+    np.testing.assert_array_equal(s.counts, expected)
+    np.testing.assert_array_equal(s.canvas[:, :300], classes.T)               # position and class id
+    np.testing.assert_array_equal(s.canvas_lines[:300], np.arange(300))
+    report = result_summary(pipeline.classifier, s, config.display.hidden_classes)
+    total = expected.sum()
+    objects = expected[1:4].sum()
+    assert report['task'] == 'classification' and report['counted_lines'] == 300
+    assert report['class_pixels'] == {_CLS03_NAMES[c]: int(expected[c]) for c in range(1, 5)}
+    assert report['class_share'] == {_CLS03_NAMES[c]: round(int(expected[c]) / total, 4) for c in range(1, 5)}
+    assert report['hidden_classes'] == ['bg']
+    assert report['class_share_shown'] == {_CLS03_NAMES[c]: round(int(expected[c]) / objects, 4) for c in range(1, 4)}
+
+
+def test_lost_lines_are_drawn_255_and_never_counted(tmp_path):
+    from simulate import result_summary
+    frames, classes = _cls03_frames(400)
+    config, pipeline = _cls03_pipeline(tmp_path, frames, 2000.0, 'drop', _PixelClassifier(delay=0.002))
+    s = run_to_end(pipeline)
+    assert s.state == 'finished' and s.lines_lost > 0                         # the worker cannot keep up
+    drawn = s.canvas_lines >= 0
+    lost = ~drawn
+    assert lost.sum() == s.lines_lost and (s.canvas[:, lost] == LOST_CLASS).all()
+    assert not (s.canvas[:, drawn] == LOST_CLASS).any()
+    lines = s.canvas_lines[drawn]                                           # frame = line (one file, no loop)
+    np.testing.assert_array_equal(s.canvas[:, drawn], classes[lines].T)
+    np.testing.assert_array_equal(s.counts, _independent_counts(classes, lines))
+    assert s.counts[LOST_CLASS] == 0 and s.counted_lines == lines.size
+    report = result_summary(pipeline.classifier, s, config.display.hidden_classes)
+    assert sum(report['class_pixels'].values()) == lines.size * classes.shape[1]
+    assert report['class_pixels']['bg'] == int(_independent_counts(classes, lines)[4])   # predicted bg, not lost
+
+
+def test_model_switch_restarts_counts_with_the_new_models_lines(tmp_path):
+    from simulate import result_summary
+    from test_model_switch import wait_for
+    frames, classes = _cls03_frames(200)
+    config, pipeline = _cls03_pipeline(tmp_path, frames, 1000.0, 'block', _PixelClassifier(), loop=True)
+    pipeline.start()
+    try:
+        assert wait_for(lambda: pipeline.snapshot().lines_processed > 50)
+        generation = pipeline.set_classifier(_PixelClassifier('second.joblib', offset=1))
+        assert wait_for(lambda: pipeline.snapshot().model_generation == generation
+                        and pipeline.snapshot().counted_lines > 100)
+    finally:
+        pipeline.stop()
+    s = pipeline.snapshot()
+    assert s.model_generation == generation
+    new = (s.canvas != 0).all(axis=0) & (s.canvas_lines >= 0)                  # drawn by the second model
+    frame_of = s.canvas_lines[new] % 200                                    # the playlist loops
+    assert new.sum() == s.counted_lines
+    np.testing.assert_array_equal(s.canvas[:, new], ((classes[frame_of] - 1 + 1) % 4 + 1).T)
+    np.testing.assert_array_equal(s.counts, _independent_counts(classes, frame_of, offset=1))
+    report = result_summary(pipeline.classifier, s, config.display.hidden_classes)
+    assert report['model'] == 'second.joblib' and report['counted_lines'] == s.counted_lines
+
+
+def test_gui_legend_shares_match_the_json_report(tmp_path):
+    import os
+    os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+    from PyQt5.QtWidgets import QApplication
+    from simulate import result_summary
+    from utils import generate_tab10_lut
+    from widgets.class_legend_widget import ClassLegendWidget
+    app = QApplication.instance() or QApplication([])          # noqa: F841
+    frames, classes = _cls03_frames(300)
+    config, pipeline = _cls03_pipeline(tmp_path, frames, 0, 'block', _PixelClassifier())
+    s = run_to_end(pipeline)
+    legend = ClassLegendWidget()
+    legend.setup_classes_from_model(_CLS03_NAMES, generate_tab10_lut({}), np.array([1, 2, 3, 4]),
+                                    hidden=config.display.hidden_classes)
+    legend.update_counts(s.counts, s.counts, s.counted_lines)
+    names, _, accumulated = legend.shares()
+    report = result_summary(pipeline.classifier, s, config.display.hidden_classes)
+    assert names == list(report['class_share_shown'])
+    np.testing.assert_allclose(accumulated / 100.0, list(report['class_share_shown'].values()), atol=5e-5)
+    assert legend.lbl_total_pixels.text().startswith(f"{int(s.counts.sum()):,} px")
+
+
+def test_lines_lost_after_the_last_delivered_line_reach_the_map(tmp_path):
+    """Overrun at the very end: no later line carries the gap, the end of the stream draws it."""
+    frames, classes = _cls03_frames(6)
+    _, pipeline = _cls03_pipeline(tmp_path, frames, 0, 'block', _PixelClassifier())
+    model = pipeline._model
+    for line in (0, 1, 3):                                   # line 2 lost between, 4 and 5 after
+        job = _Job(line, line, 0, 0.0, 0, line, 0, 0.0, model)
+        pipeline._account(job, classes[line].astype(np.uint8), line - {0: -1, 1: 0, 3: 1}[line] - 1)
+    pipeline._lost = 3
+    pipeline._draw_trailing_lost()
+    s = pipeline.snapshot()
+    assert s.canvas_lines.tolist() == [0, 1, -1, 3, -1, -1]
+    assert (s.canvas[:, [2, 4, 5]] == LOST_CLASS).all() and (s.canvas_lines < 0).sum() == s.lines_lost
+    np.testing.assert_array_equal(s.counts, _independent_counts(classes, np.array([0, 1, 3])))
+    pipeline._draw_trailing_lost()                           # once only
+    assert pipeline.snapshot().canvas.shape[1] == 6
+
+
+@pytest.mark.parametrize('background', ['bg', 'Background', None])
+def test_nan_or_inf_pixels_go_to_the_background_class(tmp_path, background):
+    """CLS-02: a pixel with a NaN/inf band has no class; with a background class in the model it is
+    background (confidence 0), never the class argmax meets first."""
+    import joblib
+    from inference_engine import PushbroomLineClassifier
+    names = {1: 'leaf', 2: 'iron', 3: background or 'windows'}
+    artifact = {'W_fused': np.array([[1.0, 0.0, -1.0], [0.0, 1.0, -1.0]], np.float32),
+                'b_fused': np.zeros(3, np.float32), 'selected_bands': np.array([0, 1]),
+                'classes': np.array([1, 2, 3]), 'category_names': names}
+    joblib.dump(artifact, tmp_path / 'm.joblib')
+    clf = PushbroomLineClassifier(tmp_path / 'm.joblib')
+    x = np.array([[2.0, 0.0], [np.nan, 0.0], [0.0, np.inf], [-np.inf, 0.0], [0.0, 2.0]], np.float32)
+    columns = np.array([0, 1])
+    ids, confidence = clf.predict_confidence(x, columns)
+    if background:
+        assert clf.predict(x, columns).tolist() == [1, 3, 3, 3, 2]
+        assert ids.tolist() == [1, 3, 3, 3, 2] and confidence[1:4].tolist() == [0.0, 0.0, 0.0]
+    else:                                                     # no background class: argmax as before
+        assert clf.predict(x, columns)[[0, 4]].tolist() == [1, 2]

@@ -28,6 +28,51 @@ from pipeline import build_pipeline
 from sim_config import load_config, parse_set_overrides
 
 
+def _number(value, digits: int = 6):
+    """JSON-safe float: rounded, ``None`` for NaN/inf (JSON has no NaN)."""
+    value = float(value)
+    return round(value, digits) if np.isfinite(value) else None
+
+
+def result_summary(classifier, s, hidden_classes=()) -> dict:
+    """What the model found in the counted lines of snapshot ``s``: the same numbers the GUI shows.
+
+    Classification: pixels per class, their share of all counted pixels (``class_share``) and of
+    the classes the GUI shows by default, i.e. without ``display.hidden_classes``
+    (``class_share_shown``). Lost lines are never counted (their map code 255 is no class).
+    Regression: the target and its units, the object (valid) pixel count and the value statistics
+    of :func:`regression.summary` - the GUI's summary panel - instead of code histograms.
+    """
+    out = {'task': getattr(s, 'task', 'classification'),
+           'model': Path(str(getattr(classifier, 'path', ''))).name or None,
+           'counted_lines': int(s.counted_lines)}
+    if out['task'] == 'regression':
+        import regression
+        target = classifier.target
+        background = int(s.counts[regression.BACKGROUND_CODE])
+        stats = regression.summary(s.value_stats, s.counts, classifier.value_range, background)
+        out.update(target=target.name, units=target.units,
+                   value_range=[_number(v) for v in classifier.value_range],
+                   valid_pixels=int(stats['n']), background_pixels=background,
+                   values={k: _number(stats[k]) for k in ('mean', 'sd', 'median', 'p10', 'p90')},
+                   out_of_range_share=_number(stats['out_of_range'], 4),
+                   object_share=_number(stats['object_share'], 4))
+        return out
+    names = classifier.category_names
+    hidden = {str(n).casefold() for n in hidden_classes}
+    present = [int(c) for c in np.flatnonzero(s.counts)]
+    label = {c: str(names.get(c, c)) for c in present}
+    total = int(s.counts.sum())
+    shown = [c for c in present if label[c].casefold() not in hidden]
+    shown_total = int(sum(int(s.counts[c]) for c in shown))
+    out.update(
+        class_pixels={label[c]: int(s.counts[c]) for c in present},
+        class_share={label[c]: round(int(s.counts[c]) / total, 4) for c in present} if total else {},
+        hidden_classes=sorted(label[c] for c in present if c not in shown),
+        class_share_shown={label[c]: round(int(s.counts[c]) / shown_total, 4) for c in shown} if shown_total else {})
+    return out
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--config', default=None, help='simulation.json (default: beside this script)')
@@ -116,8 +161,6 @@ def main(argv=None) -> int:
                   "the camera may not be closed", file=sys.stderr)
 
     s = pipeline.snapshot()
-    names = pipeline.classifier.category_names
-    total = int(s.counts.sum())
     report = {
         'state': s.state, 'error': s.error, 'elapsed_s': round(s.elapsed_s, 2),
         'source': s.source_kind if s.source_kind == 'file' else f"camera {pipeline.sources[0].name}",
@@ -127,10 +170,7 @@ def main(argv=None) -> int:
         'latency_ms': {k: round(v, 3) for k, v in s.latency_ms.items()},
         'stage_ms': {k: round(v, 4) for k, v in s.stage_ms.items()},
         'backend': s.backend, 'requested_backend': s.requested_backend, 'backend_note': s.backend_note,
-        'class_pixels': {names.get(int(c), str(int(c))): int(s.counts[int(c)])
-                         for c in np.flatnonzero(s.counts)},
-        'class_share': {names.get(int(c), str(int(c))): round(float(s.counts[int(c)]) / total, 4)
-                        for c in np.flatnonzero(s.counts)} if total else {},
+        **result_summary(pipeline.classifier, s, config.display.hidden_classes),
         'mm_per_line': round(config.camera.belt_speed_m_s * 1000.0 / s.target_fps, 3) if s.target_fps else None,
     }
     if s.source_kind == 'camera':

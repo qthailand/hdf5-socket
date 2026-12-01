@@ -678,3 +678,51 @@ def test_gui_switches_back_to_classes_and_again(window):
     assert w._regression is entry.classifier and w.color_bar.isVisible()
     assert tabs.currentWidget() is w.regression_panel
     assert refresh_until(app, w, lambda: w.regression_panel.summary.get('n', 0) > 0)
+
+
+# ------------------------------------------------------------- CLI report / cross-validation ---
+
+def test_cli_report_of_a_regression_has_values_not_class_shares(tmp_path):
+    """REG-03: simulate.py's JSON for a regression gives the target, its units, the valid pixels and
+    the same statistics as the GUI's summary (regression.summary), no class_pixels / class_share."""
+    from pipeline import build_pipeline
+    from simulate import result_summary
+    config, _, _, cube, _ = regression_setup(tmp_path)
+    pipeline = build_pipeline(config)
+    s = run_to_end(pipeline)
+    model = pipeline.classifier
+    report = result_summary(model, s, config.display.hidden_classes)
+    assert 'class_pixels' not in report and 'class_share' not in report
+    assert report['task'] == 'regression' and report['target'] == 'moisture' and report['units'] == '%'
+    columns, _ = model.bind(WAVELENGTHS, WAVELENGTHS.size)
+    values, valid = model.predict_values(cube.reshape(-1, WAVELENGTHS.size), columns)
+    v = values[valid].astype(np.float64)
+    assert report['valid_pixels'] == v.size and report['background_pixels'] == (~valid).sum()
+    assert report['values']['mean'] == pytest.approx(v.mean(), rel=1e-5)
+    assert report['values']['sd'] == pytest.approx(v.std(), rel=1e-4)
+    gui = regression.summary(s.value_stats, s.counts, model.value_range, int(s.counts[regression.BACKGROUND_CODE]))
+    assert report['values']['median'] == pytest.approx(gui['median'], abs=1e-6)
+    assert report['object_share'] == pytest.approx(v.size / valid.size, abs=1e-4)
+    json.dumps(report, allow_nan=False)                       # valid JSON (no NaN)
+
+
+@pytest.mark.parametrize('algorithm', ['Ridge', 'PLSR'])
+def test_rmsecv_fits_the_scaler_in_every_fold(algorithm):
+    """REG-04: each fold standardises with its own training rows (a scaler fitted on all rows lets the
+    test rows into the fold)."""
+    from sklearn.cross_decomposition import PLSRegression
+    from sklearn.linear_model import Ridge
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+    from regression_builder import _cv_rmse, cv_folds, preprocess
+    x, y = moisture_spectra(np.random.default_rng(5), n=40)
+    features = preprocess(x, 'snv', WAVELENGTHS)[0]
+    make = (lambda: Ridge(alpha=1.0)) if algorithm == 'Ridge' else (lambda: PLSRegression(n_components=3))
+    errors = np.empty(y.size)
+    for train, test in cv_folds(y.size, 5, 0):
+        chain = make_pipeline(StandardScaler(), make()).fit(features[train], y[train])
+        errors[test] = np.ravel(chain.predict(features[test])) - y[test]
+    assert _cv_rmse(features, y, make, 5, 0) == pytest.approx(np.sqrt(np.mean(errors ** 2)), rel=1e-12)
+    folds = cv_folds(y.size, 5, 0)
+    assert sorted(np.concatenate([t for _, t in folds]).tolist()) == list(range(y.size))
+    assert all(np.intersect1d(train, test).size == 0 for train, test in folds)

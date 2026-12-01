@@ -36,6 +36,9 @@ from numba import njit, prange
 
 logger = logging.getLogger(__name__)
 
+#: category names (case-insensitive) of a joblib model's background class: NaN/inf pixels go there
+BACKGROUND_NAMES = ('bg', 'background')
+
 _MLC_ROWS = 16        # slit pixels per parallel task of the MLC kernel (neighbours share the first guess)
 
 
@@ -373,6 +376,11 @@ class PushbroomLineClassifier:
         if self.classes_.min() < 0 or self.classes_.max() > 254:
             raise ValueError("class ids must be 0..254 (255 marks lost lines)")
         self._class_ids = self.classes_.astype(np.uint8)
+        # A pixel with a NaN/inf band has no class: it goes to the model's background class (as an
+        # .hsipkg's background), not to whichever score argmax meets first.
+        background = [int(c) for c in self._class_ids
+                      if str(self.category_names.get(int(c), '')).strip().lower() in BACKGROUND_NAMES]
+        self._linear_invalid = background[0] if background else -1
 
     @property
     def selected_wavelengths(self) -> np.ndarray | None:
@@ -508,6 +516,7 @@ class PushbroomLineClassifier:
         0 (uncertain), so one bad pixel cannot turn a class's sum into NaN.
         """
         scores = self._scores(binned, columns)
+        raw = scores.copy() if self._linear_invalid >= 0 else None
         winner = scores.argmax(axis=1)
         if self.temperature != 1.0:
             scores /= self.temperature                    # T > 0: the winner stays the same
@@ -519,7 +528,13 @@ class PushbroomLineClassifier:
         confidence = scores.max(axis=1)
         confidence /= scores.sum(axis=1)
         confidence[np.isnan(confidence)] = 0.0
-        return self._class_ids[winner], confidence
+        ids = self._class_ids[winner]
+        if self._linear_invalid >= 0:                     # a NaN/inf band: background, as predict()
+            bad = ~np.isfinite(raw).all(axis=1)
+            if bad.any():
+                ids[bad] = self._linear_invalid
+                confidence[bad] = 0.0
+        return ids, confidence
 
 
 def load_classifier(model_artifact_path, mlc_reg_covar: float = 0.0) -> PushbroomLineClassifier:

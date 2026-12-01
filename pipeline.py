@@ -404,6 +404,7 @@ class Pipeline:
         # camera thread state
         self._delivered = 0
         self._lost = 0
+        self._lost_drawn = 0                     # lost lines already on the belt map (_draw_lost)
         self._lost_camera = 0                    # live: frames the camera never delivered (in _lost too)
         self._grab_timeouts = 0                  # live: reads without a frame
         self._sensor_temperature = None          # live: newest sensor temperature (camera_source.TemperaturePoll)
@@ -1542,6 +1543,7 @@ class Pipeline:
                                 '  '.join(f"{n}={t / c:.3f}ms" for n, (t, c) in log_acc.items() if c))
                     log_acc.clear()
                     log_t = now
+            self._draw_trailing_lost()
         except Exception as exc:
             self._fail('aggregator', exc)
         finally:
@@ -1610,6 +1612,14 @@ class Pipeline:
             src = self.sources[job.source]
             self._position = (src.name, job.index, src.n_frames, job.cycle)
 
+    def _draw_trailing_lost(self) -> None:
+        """At the end of the stream: lines lost after the last delivered one have no next line to
+        carry their gap, so draw them now - the map then shows every line the counters call lost."""
+        with self._lock:
+            trailing = self._lost - self._lost_drawn
+            if trailing > 0:
+                self._draw_lost(trailing)
+
     def _draw_lost(self, gap: int) -> None:
         first = self._canvas_line
         ring = len(self._recent_counted)
@@ -1618,6 +1628,7 @@ class Pipeline:
         self._recent_counted[lost] = False
         self._recent_stats[lost] = 0.0
         self._canvas_line += gap
+        self._lost_drawn += gap
         columns = len(range(-(-first // self._stride) * self._stride, self._canvas_line, self._stride))
         width = self._canvas.shape[1]
         for _ in range(min(columns, width)):

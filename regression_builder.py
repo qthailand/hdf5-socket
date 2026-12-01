@@ -60,22 +60,30 @@ def preprocess(x: np.ndarray, preprocessing: str, wavelengths: np.ndarray, deriv
     raise ValueError(f"preprocessing must be none, snv or first_derivative, got {preprocessing!r}")
 
 
+def cv_folds(n: int, folds: int, seed: int) -> list:
+    """``[(train rows, test rows)]`` of the cross-validation (a seeded permutation, every ``folds``-th)."""
+    order = np.random.default_rng(seed).permutation(n)
+    return [(np.setdiff1d(order, order[k::folds]), order[k::folds]) for k in range(folds)]
+
+
 def _cv_rmse(features: np.ndarray, target: np.ndarray, make, folds: int, seed: int) -> float:
-    rng = np.random.default_rng(seed)
-    order = rng.permutation(target.size)
+    """RMSECV of ``make()`` on unscaled ``features``: each fold fits its own ``StandardScaler`` on its
+    training rows only, as the final model's scaler is fitted on the training set (a scaler fitted on
+    all rows would let the test rows' mean and spread into the fold and make RMSECV optimistic)."""
+    from sklearn.preprocessing import StandardScaler
     errors = np.empty(target.size)
-    for k in range(folds):
-        test = order[k::folds]
-        train = np.setdiff1d(order, test)
-        model = make().fit(features[train], target[train])
-        errors[test] = np.ravel(model.predict(features[test])) - target[test]
+    for train, test in cv_folds(target.size, folds, seed):
+        scaler = StandardScaler().fit(features[train])
+        model = make().fit(scaler.transform(features[train]), target[train])
+        errors[test] = np.ravel(model.predict(scaler.transform(features[test]))) - target[test]
     return float(np.sqrt(np.mean(errors ** 2)))
 
 
 def choose_components(features: np.ndarray, target: np.ndarray, max_components: int = 15, folds: int = 5,
                       seed: int = 0) -> tuple[int, list]:
     """PLS components by ``folds``-fold cross-validation: the fewest whose RMSECV is within one
-    standard error of the best (fewer components = less overfitting to the training lots)."""
+    standard error of the best (fewer components = less overfitting to the training lots).
+    ``features`` unscaled: every fold standardises with its own training rows (:func:`_cv_rmse`)."""
     from sklearn.cross_decomposition import PLSRegression
     limit = int(max(1, min(max_components, features.shape[1], target.size - target.size // folds - 1)))
     rmse = [_cv_rmse(features, target, lambda c=c: PLSRegression(n_components=c), folds, seed)
@@ -149,15 +157,15 @@ def build_regression_package(spectra, target, wavelengths, path, *, target_name:
     if algorithm == 'PLSR':
         cv_curve = []
         if components is None:
-            components, cv_curve = choose_components(scaled, y, folds=folds, seed=seed)
+            components, cv_curve = choose_components(features, y, folds=folds, seed=seed)
         model = PLSRegression(n_components=int(components)).fit(scaled, y)
         if cv_curve:
             rmsecv = cv_curve[int(components) - 1]
         else:
-            rmsecv = _cv_rmse(scaled, y, lambda: PLSRegression(n_components=int(components)), folds, seed)
+            rmsecv = _cv_rmse(features, y, lambda: PLSRegression(n_components=int(components)), folds, seed)
     elif algorithm == 'Ridge':
         model = Ridge(alpha=float(ridge_alpha)).fit(scaled, y)
-        rmsecv = _cv_rmse(scaled, y, lambda: Ridge(alpha=float(ridge_alpha)), folds, seed)
+        rmsecv = _cv_rmse(features, y, lambda: Ridge(alpha=float(ridge_alpha)), folds, seed)
     else:
         raise ValueError(f"algorithm must be PLSR or Ridge, got {algorithm!r}")
     fitted = np.ravel(model.predict(scaled))
