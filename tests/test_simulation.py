@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import sys
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -1334,3 +1335,93 @@ def test_second_process_waits_for_the_cache_writer(tmp_path, cube, monkeypatch):
         assert proc.poll() is None                            # waiting for the lock, not writing
     out, err = proc.communicate(timeout=60)
     assert out.strip() == str(int(cube.astype(np.int64).sum())), err
+
+
+# ------------------------------------------------- IN-07: HDF5 -> simulated camera -> pipeline ---
+
+_IN07_SHAPE = (6, 8)                     # (slit, bands) of every frame
+
+
+def _in07_frames(first, n):
+    """Frames whose pixel value encodes (frame, slit row, band): ``frame * 48 + row * 8 + band + 1``."""
+    slit, bands = _IN07_SHAPE
+    f = np.arange(first, first + n)[:, None, None]
+    r = np.arange(slit)[None, :, None]
+    b = np.arange(bands)[None, None, :]
+    return (f * slit * bands + r * bands + b + 1).astype(np.uint16)
+
+
+def _in07_frame_number(frame):
+    return (int(frame[0, 0]) - 1) // (_IN07_SHAPE[0] * _IN07_SHAPE[1])
+
+
+class _FrameNumberClassifier:
+    """Class id from the frame number in the pixels, so the canvas shows the line order."""
+    category_names = {}
+
+    def predict(self, binned, columns):
+        return np.full(binned.shape[0], _in07_frame_number(binned) % 250 + 1, np.uint8)
+
+
+@pytest.mark.parametrize('cache', ['ram', 'disk', 'stream'])
+@pytest.mark.parametrize('workers, buffers', [(1, 2), (3, 4)])
+@pytest.mark.parametrize('byte_order', ['<', '>'])
+def test_hdf5_playback_delivers_every_frame_once_in_order(tmp_path, cache, workers, buffers, byte_order):
+    """IN-07: a playlist of gzip HDF5 files played once without dropping lines gives the pipeline
+    every frame exactly once, in playlist order, with the file's shape, dtype and pixel values
+    (also for a big-endian file: the frames arrive in native byte order)."""
+    folder = tmp_path / 'data'
+    folder.mkdir()
+    expected = []
+    for name, first, n in (('a.h5', 0, 37), ('b.h5', 37, 25)):          # two files: the playlist order
+        data = _in07_frames(first, n)
+        with h5py.File(folder / name, 'w') as f:
+            f.create_dataset('spectrogram', data=data.astype(byte_order + 'u2'), chunks=(1, *_IN07_SHAPE),
+                             compression='gzip')
+        expected.append(data)
+    expected = np.concatenate(expected)
+    sources = open_sources(folder, '*.h5', cache=cache, cache_dir=tmp_path / 'cache')
+    assert [s.name for s in sources] == ['a.h5', 'b.h5'] and {s.storage for s in sources} == {cache}
+
+    config = make_config(tmp_path, camera=CameraConfig(fps=0, overrun='block', buffer_frames=buffers, loop=False),
+                         processing=ProcessingConfig(workers=workers, profile_every_s=0))
+    config = replace(config, display=replace(config.display, canvas_width=4096))
+    pipeline = Pipeline(config, sources, [StubPlan(), StubPlan()], _FrameNumberClassifier())
+
+    dispatched, received, lock = [], [], threading.Lock()
+    dispatch, model_input = pipeline._dispatch, pipeline._model_input
+
+    def record_dispatch(job):                       # the camera thread, right after the copy
+        dispatched.append((job.seq, job.line, job.source, job.index, pipeline._buffers[job.slot].copy()))
+        dispatch(job)
+
+    def record_input(runtime, plan, on, frame, prof):   # a worker, before any processing
+        with lock:
+            received.append(np.array(frame, copy=True))
+        return model_input(runtime, plan, on, frame, prof)
+
+    pipeline._dispatch, pipeline._model_input = record_dispatch, record_input
+    try:
+        s = run_to_end(pipeline)
+    finally:
+        for src in sources:
+            if src.storage == 'stream':
+                src.frames.close()
+
+    n = expected.shape[0]
+    assert s.state == 'finished' and s.lines_processed == n and s.lines_lost == 0
+    # camera side: every frame once, in order, numbered without gaps
+    assert [d[0] for d in dispatched] == list(range(n)) and [d[1] for d in dispatched] == list(range(n))
+    assert [(d[2], d[3]) for d in dispatched] == [(0, i) for i in range(37)] + [(1, i) for i in range(25)]
+    for seq, _, _, _, frame in dispatched:
+        assert frame.shape == _IN07_SHAPE and frame.dtype == np.uint16 and frame.dtype.isnative
+        np.testing.assert_array_equal(frame, expected[seq])
+    # worker side: the same frames, none duplicated, missing or overwritten in its buffer
+    assert len(received) == n
+    numbers = sorted(_in07_frame_number(frame) for frame in received)
+    assert numbers == list(range(n))
+    for frame in received:
+        assert frame.shape == _IN07_SHAPE and frame.dtype == np.uint16
+        np.testing.assert_array_equal(frame, expected[_in07_frame_number(frame)])
+    # and the belt map has them in line order
+    np.testing.assert_array_equal(s.canvas[0, :n], np.arange(n) % 250 + 1)
