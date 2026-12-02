@@ -12,34 +12,49 @@ from __future__ import annotations
 
 import numpy as np
 from PyQt5.QtCore import QRectF, QSize, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QPen
-from PyQt5.QtWidgets import (QAbstractItemView, QCheckBox, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout,
-                             QHeaderView, QLabel, QPushButton, QScrollArea, QSizePolicy, QTableWidget,
-                             QTableWidgetItem, QVBoxLayout, QWidget)
+from PyQt5.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPen, QPixmap
+from PyQt5.QtWidgets import (QAbstractItemView, QButtonGroup, QDoubleSpinBox, QFrame,
+                             QGridLayout, QHBoxLayout, QHeaderView, QLabel, QPushButton, QScrollArea, QSizePolicy,
+                             QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget)
 
-from regression import LEVELS, code_values, colormap
+from regression import COLORMAPS, DEFAULT_COLORMAP, LEVELS, code_values, colormap, colormap_name
 from themes import make_panel
+from widgets.background_model_box import BackgroundModelBox
 from widgets.line_plot import _theme_colour
 
 
-def _gradient(width: int, height: int = 1) -> QImage:
-    rgb = np.ascontiguousarray(np.repeat(colormap(np.linspace(0.0, 1.0, max(2, width)))[None], height, axis=0))
+def _gradient(width: int, height: int = 1, cmap: str = DEFAULT_COLORMAP) -> QImage:
+    rgb = np.ascontiguousarray(np.repeat(colormap(np.linspace(0.0, 1.0, max(2, width)), cmap)[None], height, axis=0))
     image = QImage(rgb.tobytes(), rgb.shape[1], rgb.shape[0], 3 * rgb.shape[1], QImage.Format_RGB888)
     return image.copy()                     # owns its bytes
 
 
 class ColorBar(QWidget):
-    """Horizontal colour scale of the belt map: the display range, its units, ticks."""
+    """Horizontal colour scale of the belt map: the display range, its units, ticks. A click asks
+    for the next colour map (``clicked``)."""
+
+    clicked = pyqtSignal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.label = ''
         self.display_range = (0.0, 1.0)
         self.valid_range = (0.0, 1.0)
+        self.cmap = DEFAULT_COLORMAP
         self.setFixedHeight(40)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.setToolTip("Colour scale of the belt map (Moisture tab: colour range). Black = no object, "
-                        "magenta = lost line")
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("Colour scale of the belt map (Moisture tab: colour range and colour map). Black = no "
+                        "object, magenta = lost line.\nClick: next colour map")
+
+    def set_colormap(self, cmap: str) -> None:
+        self.cmap = cmap
+        self.update()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and self.rect().contains(event.pos()):
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
 
     def set_scale(self, label: str, display_range: tuple, valid_range: tuple) -> None:
         self.label, self.display_range, self.valid_range = label, tuple(display_range), tuple(valid_range)
@@ -67,7 +82,7 @@ class ColorBar(QWidget):
         bar = QRectF(left, 4, max(10, self.width() - left - 8), 14)
         p.setPen(_theme_colour('text_muted'))
         p.drawText(QRectF(0, 0, left - 6, bar.bottom() + 2), Qt.AlignRight | Qt.AlignVCenter, caption)
-        p.drawImage(bar, _gradient(256))
+        p.drawImage(bar, _gradient(256, cmap=self.cmap))
         p.setPen(QPen(_theme_colour('border'), 1))
         p.drawRect(bar)
         lo, hi = self.display_range
@@ -92,6 +107,7 @@ class ValueHistogram(QWidget):
         self._value_range = (0.0, 1.0)
         self._display_range = (0.0, 1.0)
         self._marks: list = []                 # [(value, label)]
+        self.cmap = DEFAULT_COLORMAP
         self.setMinimumHeight(110)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
 
@@ -133,7 +149,7 @@ class ValueHistogram(QWidget):
             if count <= 0:
                 continue
             value = float(np.mean(per_bar[k]))
-            r, g, b = colormap((value - dlo) / max(dhi - dlo, 1e-12))
+            r, g, b = colormap((value - dlo) / max(dhi - dlo, 1e-12), self.cmap)
             h = area.height() * count / peak
             p.fillRect(QRectF(area.left() + k * width, area.bottom() - h, max(1.0, width - 1), h),
                        QColor(int(r), int(g), int(b)))
@@ -147,11 +163,76 @@ class ValueHistogram(QWidget):
         p.end()
 
 
+class ColormapPicker(QWidget):
+    """The colour map of the value map as a row of gradient swatches (one click each, the chosen one
+    framed) and a reverse toggle; the swatches show the maps as they would be drawn (reversed too)."""
+
+    changed = pyqtSignal(str)                         # e.g. 'viridis', 'brbg_r'
+    SWATCH = QSize(40, 12)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        self._group = QButtonGroup(self)
+        self._group.setExclusive(True)
+        self._buttons = {}
+        for name, (label, _) in COLORMAPS.items():
+            button = QToolButton()
+            button.setObjectName('cmapSwatch')
+            button.setCheckable(True)
+            button.setIconSize(self.SWATCH)
+            button.setToolTip(label)
+            button.setCursor(Qt.PointingHandCursor)
+            self._group.addButton(button)
+            self._buttons[name] = button
+            row.addWidget(button)
+            button.clicked.connect(self._emit)
+        self.reverse_btn = QToolButton()
+        self.reverse_btn.setObjectName('cmapSwatch')
+        self.reverse_btn.setCheckable(True)
+        self.reverse_btn.setText('⇄')
+        self.reverse_btn.setToolTip('Reverse the colour map (low values take the other end)')
+        self.reverse_btn.setCursor(Qt.PointingHandCursor)
+        self.reverse_btn.clicked.connect(self._emit)
+        row.addWidget(self.reverse_btn)
+        row.addStretch()
+        self.set_colormap(DEFAULT_COLORMAP)
+
+    def colormap(self) -> str:
+        name = next((n for n, b in self._buttons.items() if b.isChecked()), DEFAULT_COLORMAP)
+        return f"{name}_r" if self.reverse_btn.isChecked() else name
+
+    def label(self) -> str:
+        base, reverse = colormap_name(self.colormap())
+        return COLORMAPS[base][0] + (', reversed' if reverse else '')
+
+    def set_colormap(self, cmap: str) -> None:
+        """Show ``cmap`` as chosen (no signal)."""
+        base, reverse = colormap_name(cmap)
+        self._buttons[base].setChecked(True)
+        self.reverse_btn.setChecked(reverse)
+        self._paint_swatches()
+
+    def _paint_swatches(self) -> None:
+        suffix = '_r' if self.reverse_btn.isChecked() else ''
+        for name, button in self._buttons.items():
+            image = _gradient(self.SWATCH.width(), self.SWATCH.height(), cmap=name + suffix)
+            button.setIcon(QIcon(QPixmap.fromImage(image)))
+
+    def _emit(self, _=None) -> None:
+        self._paint_swatches()
+        self.changed.emit(self.colormap())
+
+
 class RegressionPanel(QWidget):
     """Side tab of a regression model: summary, colour range, object mask, histogram, objects."""
 
     display_range_changed = pyqtSignal(float, float)
+    colormap_changed = pyqtSignal(str)
     object_mask_changed = pyqtSignal(object)          # float, or None = every valid pixel
+    background_model_changed = pyqtSignal(object)     # key (model path) of the background model, or None
     reset_requested = pyqtSignal()
     auto_range_requested = pyqtSignal()
 
@@ -235,23 +316,24 @@ class RegressionPanel(QWidget):
         row.addWidget(self.auto_btn)
         row.addWidget(self.model_btn)
         layout.addLayout(row)
+        self.cmap_picker = ColormapPicker()
+        layout.addWidget(self.cmap_picker)
+        self.cmap_label = QLabel(self.cmap_picker.label())
+        self.cmap_label.setObjectName('fieldLabel')
+        layout.addWidget(self.cmap_label)
+        self.cmap_picker.changed.connect(self._on_colormap_edited)
 
-        row = QHBoxLayout()
-        self.mask_box = QCheckBox('Object mask: mean input ≥')
-        self.mask_box.setToolTip('Pixels whose mean of the model input bands is below this value are belt '
-                                 '(background), not objects: they get no value and are not counted.\n'
-                                 'Off: every pixel with a valid spectrum is an object.')
-        self.mask_spin = QDoubleSpinBox()
-        self.mask_spin.setDecimals(4)
-        self.mask_spin.setRange(-1e6, 1e6)
-        self.mask_spin.setSingleStep(0.01)
-        self.mask_spin.setKeyboardTracking(False)
-        self.mask_box.toggled.connect(self._on_mask_edited)
-        self.mask_spin.valueChanged.connect(self._on_mask_edited)
-        row.addWidget(self.mask_box)
-        row.addWidget(self.mask_spin)
-        row.addStretch()
-        layout.addLayout(row)
+        self.background_box = BackgroundModelBox(
+            'Pixels this classification model calls background are belt, not objects: they get no value and are '
+            'not counted.\nWith the mean-input mask on as well, a pixel must pass both.',
+            'Pixels whose mean of the model input bands is below this value are belt (background), not objects: '
+            'they get no value and are not counted.\nOff: every pixel with a valid spectrum is an object.')
+        self.mask_box, self.mask_spin = self.background_box.mask_check, self.background_box.mask_spin
+        self.bg_box, self.bg_combo, self.bg_note = (self.background_box.check, self.background_box.combo,
+                                                    self.background_box.note)
+        self.background_box.changed.connect(self.background_model_changed)
+        self.background_box.mask_changed.connect(self.object_mask_changed)
+        layout.addWidget(self.background_box)
 
         caption = QLabel('DISTRIBUTION OF OBJECT PIXELS')
         caption.setObjectName('workspaceTitle')
@@ -303,10 +385,7 @@ class RegressionPanel(QWidget):
         self.set_display_range(*display_range)
         self.mask_box.blockSignals(True)
         self.mask_spin.blockSignals(True)
-        self.mask_box.setChecked(object_min_mean is not None)
-        if object_min_mean is not None:
-            self.mask_spin.setValue(float(object_min_mean))
-        self.mask_spin.setEnabled(object_min_mean is not None)
+        self.background_box.set_mask(object_min_mean)
         self.mask_box.blockSignals(False)
         self.mask_spin.blockSignals(False)
         self._objects = []
@@ -337,11 +416,35 @@ class RegressionPanel(QWidget):
         self.display_range_changed.emit(*self.display_range())
 
     def object_mask(self):
-        return float(self.mask_spin.value()) if self.mask_box.isChecked() else None
+        return self.background_box.mask()
 
-    def _on_mask_edited(self, _=None) -> None:
-        self.mask_spin.setEnabled(self.mask_box.isChecked())
-        self.object_mask_changed.emit(self.object_mask())
+    def colormap(self) -> str:
+        return self.cmap_picker.colormap()
+
+    def set_colormap(self, cmap: str) -> None:
+        """Show ``cmap`` in the picker and draw the histogram with it (no signal)."""
+        self.cmap_picker.set_colormap(cmap)
+        self.cmap_label.setText(self.cmap_picker.label())
+        self.histogram.cmap = self.cmap_picker.colormap()
+        self.histogram.update()
+
+    def _on_colormap_edited(self, cmap: str) -> None:
+        self.cmap_label.setText(self.cmap_picker.label())
+        self.histogram.cmap = cmap
+        self.histogram.update()
+        self.colormap_changed.emit(cmap)
+
+    def set_background_models(self, items) -> None:
+        """See :meth:`BackgroundModelBox.set_models`."""
+        self.background_box.set_models(items)
+
+    def background_model(self):
+        """Key of the chosen background model, or ``None`` (off)."""
+        return self.background_box.model()
+
+    def set_background_state(self, on: bool, note: str = '') -> None:
+        """See :meth:`BackgroundModelBox.set_state`."""
+        self.background_box.set_state(on, note)
 
     # ---------------------------------------------------------------------------- values ---
 

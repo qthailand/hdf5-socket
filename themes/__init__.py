@@ -8,9 +8,9 @@ a copy of ``dark.json`` with other colours; layout/shape changes go into ``app.q
     theme = apply_theme(app, 'dark')          # or a path to a JSON file
     theme['danger']                           # tokens are available to Python code too
 
-Reusable look for any QFrame/QLabel (see "panel + accent stripe" in ``app.qss``)::
+Reusable look for any QFrame/QLabel (see "panel = filled tile" in ``app.qss``)::
 
-    make_panel(label, accent='ok')            # card with a coloured stripe on the left
+    make_panel(label, accent='ok')            # filled card; warn / error fill it amber / red
     set_accent(label, 'error')                # ok | warn | error | info | neutral | None
     set_accent_color(card, (214, 39, 40))     # stripe in a data colour (e.g. a class colour)
 """
@@ -101,14 +101,14 @@ ACCENTS = ('ok', 'warn', 'error', 'info', 'neutral')
 
 
 def make_panel(widget, accent: str | None = None, alt: bool = False):
-    """Give a QFrame/QLabel the theme's panel look (surface, border, rounded corners)."""
+    """Give a QFrame/QLabel the theme's panel look (filled surface, rounded corners, no border)."""
     widget.setProperty('panel', 'alt' if alt else True)
     set_accent(widget, accent)
     return widget
 
 
 def set_accent(widget, accent: str | None) -> None:
-    """Coloured stripe on the left edge: ``ok``/``warn``/``error``/``info``/``neutral``, or None."""
+    """The panel's state: ``warn`` / ``error`` fill it amber / red; ``ok``/``info``/``neutral`` / None leave it neutral."""
     if accent is not None and accent not in ACCENTS:
         raise ValueError(f"accent must be one of {ACCENTS} or None, got {accent!r}")
     value = accent or ''

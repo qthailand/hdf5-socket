@@ -80,9 +80,26 @@ def test_throughput_strip_shows_fps_capacity_and_loss():
                            latency_ms={'p50': 3.5, 'p99': 5.5, 'max': 9.0})
     strip.update_snapshot(snap)
     assert strip.camera.value.text() == '250  / 250' and strip.processed.value.text() == '200'
-    assert strip.processed.property('accent') == 'warn'                   # behind the line rate
+    assert strip.processed.state == 'warn'                                # behind the line rate: amber tile
+    assert strip.camera.state == 'normal' and strip.capacity.state == 'normal'   # all well: neutral tiles
     assert strip.capacity.value.text() == '1,600  (6.4×)'                 # 4 x 1000 / 2.5 ms
-    assert strip.lost.value.text() == '10  (1.00 %)' and strip.lost.property('accent') == 'error'
+    assert strip.lost.value.text() == '10  (1.00 %)' and strip.lost.state == 'error'
+    assert strip.latency.state == 'normal'                                # 5.5 ms p99
+    for p99, buffers, fps, state in ((150.0, 256, 250.0, 'warn'), (300.0, 256, 250.0, 'error'),
+                                     (60.0, 8, 250.0, 'error'), (20.0, 8, 250.0, 'warn'),
+                                     (10.0, 8, 250.0, 'normal')):
+        strip.update_snapshot(SimpleNamespace(**{**vars(snap), 'latency_ms': {'p50': 1.0, 'p99': p99, 'max': p99},
+                                                 'buffer_frames': buffers, 'camera_fps': fps}))
+        assert strip.latency.state == state, (p99, buffers)          # 60 ms x 250 / s = 15 lines of 8 buffers
+    strip.update_snapshot(snap)
+    # no border and no stripe: a filled tile whose text follows the state colour
+    from themes import load_theme
+    tokens, _ = load_theme('dark')
+    strip.show(); app.processEvents()
+    assert strip.lost.palette().color(strip.lost.backgroundRole()).name().upper() == tokens['danger'].upper()
+    assert strip.camera.palette().color(strip.camera.backgroundRole()).name().upper() == tokens['surface_alt'].upper()
+    assert strip.lost.value.palette().color(strip.lost.value.foregroundRole()).name().upper() == tokens['on_danger']
+    strip.hide()
 
 
 def test_materials_tab_shows_class_shares_as_a_bar_chart():
@@ -174,3 +191,72 @@ def test_composition_tab_shows_percent_of_each_class():
     legend.reset_accumulated_stats()
     assert [r[2] for r in comp.rows()] == [0.0, 0.0] and comp.pie.slices() == []
     comp.grab()                                                         # empty pie paints
+
+
+def test_panels_are_filled_tiles_coloured_only_when_they_need_attention():
+    from PyQt5.QtWidgets import QApplication, QFrame, QLabel, QVBoxLayout
+    from themes import apply_theme, load_theme, make_panel, set_accent
+    app = QApplication.instance() or QApplication([])
+    apply_theme(app, 'dark')
+    tokens, qss = load_theme('dark')
+    assert 'border-left' not in qss                                   # no stripes anywhere
+    card = make_panel(QFrame(), accent='info', alt=True)
+    caption = QLabel('CAPTION')
+    caption.setObjectName('caption')
+    QVBoxLayout(card).addWidget(caption)
+    card.show()
+    app.processEvents()
+
+    def background():
+        return card.palette().color(card.backgroundRole()).name().upper()
+
+    def text():
+        return caption.palette().color(caption.foregroundRole()).name().upper()
+    assert background() == tokens['surface_alt'].upper() and text() == tokens['text_faint'].upper()
+    for state, fill, ink in (('warn', 'warning', 'on_warning'), ('error', 'danger', 'on_danger'),
+                             ('ok', 'surface_alt', 'text_faint')):
+        set_accent(card, state)
+        caption.style().unpolish(caption)
+        caption.style().polish(caption)
+        app.processEvents()
+        assert (background(), text()) == (tokens[fill].upper(), tokens[ink].upper()), state
+    card.hide()
+
+
+def test_camera_temperature_card_shows_the_target_as_a_symbol_and_its_state():
+    from PyQt5.QtWidgets import QApplication
+    from themes import apply_theme
+    from widgets.performance_panel import ThroughputStrip, temperature_status
+    app = QApplication.instance() or QApplication([])
+    apply_theme(app, 'dark')
+    on = {'supported': True, 'requested': -5.0, 'target_c': -5.0, 'state': 'stable', 'error': None}
+    off = {'supported': True, 'requested': None, 'target_c': 0.0, 'state': None, 'error': None}
+    assert temperature_status(-5.2, on)[:2] == ('● -5.0', 'good')              # on and at the target: green
+    assert temperature_status(-3.5, on)[:2] == ('● -5.0', 'warn')               # 1.5 °C off the target
+    assert '+1.5 °C from the target' in temperature_status(-3.5, on)[2]
+    assert temperature_status(31.4, off)[:2] == ('○', 'ok')                      # no target: no target check
+    assert temperature_status(31.4, {})[:2] == ('○', 'ok')                       # camera without a cooler
+    assert temperature_status(31.4, off, reference=(25.0, 5.0))[1] == 'warn'     # outside the reflectance band
+    assert temperature_status(26.0, off, reference=(25.0, 5.0))[1] == 'ok'
+    assert temperature_status(12.0, {**on, 'error': 'out of range'})[:2] == ('● ⚠', 'error')
+    assert temperature_status(12.0, {**on, 'state': 'Alert'})[:2] == ('● ⚠', 'error')
+    assert temperature_status(30.0, recorded=True)[:2] == ('rec', 'ok')
+    strip = ThroughputStrip()
+    assert strip.layout().itemAt(0).widget() is strip.temperature                 # leftmost card
+    card = strip.temperature
+    assert card.value.text() == '—' and card.symbol == '○' and card.state == 'normal'
+    assert card.show_temperature(-3.0, on) == 'warn'
+    assert card.value.text() == '-3.0 °C' and card.symbol == '● -5.0' and card.state == 'warn'
+    from themes import load_theme
+    tokens, _ = load_theme('dark')
+    assert card.show_temperature(-5.3, on) == 'good' and card.state == 'good'        # cooler on, at its target
+    strip.show(); app.processEvents()
+    assert card.palette().color(card.backgroundRole()).name().upper() == tokens['success'].upper()
+    assert card.value.palette().color(card.value.foregroundRole()).name().upper() == tokens['on_success'].upper()
+    strip.hide()
+    assert card.show_temperature(-5.3, off) == 'ok' and card.state == 'normal'       # no target: neutral
+    card.show_temperature(-5.0, {**on, 'error': 'refused'})
+    assert card.state == 'error' and 'refused' in card.toolTip()
+    assert card.arrow.name == 'fa5s.chevron-up'
+    card.set_open(True)
+    assert card.arrow.name == 'fa5s.chevron-down'

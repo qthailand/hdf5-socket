@@ -66,31 +66,54 @@ QScrollBar::handle:vertical:hover { background: @text_faint; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none; }
 
-/* ------------------------------------------------- panel + accent stripe --- */
+/* --------------------------------------------------- panel = filled tile --- */
 /*
  * Reusable on any QFrame/QLabel (and subclasses), no object name needed:
- *     themes.make_panel(widget, accent='ok')      # surface + border + rounded corners + stripe
- *     themes.set_accent(widget, 'warn')           # change the stripe later (ok|warn|error|info|neutral)
- *     themes.set_accent_color(widget, (r, g, b))  # stripe in a data colour, e.g. a class colour
- * Accent rules come after the panel rule (same specificity), so the stripe wins on the left.
- * Rules for a named widget (#name) must not set its border/background, or the stripe is lost.
+ *     themes.make_panel(widget, accent='ok')      # filled surface, rounded corners, no border
+ *     themes.set_accent(widget, 'warn')           # its state later (ok|warn|error|info|neutral)
+ * High-performance HMI: colour only when something needs attention. ok / info / neutral leave the
+ * tile neutral; warn fills it amber and error red, and the text on it turns to on_warning /
+ * on_danger (the label rules below outrank the named labels' own colours).
  */
 
 QFrame[panel="true"] {
     background-color: @surface;
-    border: 1px solid @border;
+    border: none;
     border-radius: 6px;
 }
 QFrame[panel="alt"] {
     background-color: @surface_alt;
-    border: 1px solid @border;
+    border: none;
     border-radius: 8px;
 }
-QFrame[accent="ok"]      { border-left: 3px solid @success; }
-QFrame[accent="warn"]    { border-left: 3px solid @warning; }
-QFrame[accent="error"]   { border-left: 3px solid @danger; }
-QFrame[accent="info"]    { border-left: 3px solid @accent; }
-QFrame[accent="neutral"] { border-left: 3px solid @border_strong; }
+QFrame[accent="warn"]  { background-color: @warning; color: @on_warning; }
+QFrame[accent="error"] { background-color: @danger;  color: @on_danger; }
+QFrame[accent="warn"] QLabel,
+QFrame[accent="warn"] QLabel#caption,
+QFrame[accent="warn"] QLabel#fieldLabel,
+QFrame[accent="warn"] QLabel#fieldValue,
+QFrame[accent="warn"] QLabel#bigValue,
+QFrame[accent="warn"] QLabel#rowName,
+QFrame[accent="warn"] QLabel#rowSource,
+QFrame[accent="warn"] QLabel#issueList,
+QFrame[accent="warn"] QLabel#verdict,
+QFrame[accent="warn"] QLabel#panelTitle,
+QFrame[accent="warn"] QLabel#metricCaption,
+QFrame[accent="warn"] QLabel#shareValue,
+QFrame[accent="warn"] QLabel#className { color: @on_warning; }
+QFrame[accent="error"] QLabel,
+QFrame[accent="error"] QLabel#caption,
+QFrame[accent="error"] QLabel#fieldLabel,
+QFrame[accent="error"] QLabel#fieldValue,
+QFrame[accent="error"] QLabel#bigValue,
+QFrame[accent="error"] QLabel#rowName,
+QFrame[accent="error"] QLabel#rowSource,
+QFrame[accent="error"] QLabel#issueList,
+QFrame[accent="error"] QLabel#verdict,
+QFrame[accent="error"] QLabel#panelTitle,
+QFrame[accent="error"] QLabel#metricCaption,
+QFrame[accent="error"] QLabel#shareValue,
+QFrame[accent="error"] QLabel#className { color: @on_danger; }
 
 /* ---------------------------------------------------------- main window --- */
 
@@ -125,18 +148,18 @@ QLabel#imagePanel {
 }
 
 QLabel#statusLabel { padding: 6px 8px; font-size: 13px; font-weight: 600; color: @text; }
-QLabel#statusLabel[accent="warn"]  { color: @warning; }
-QLabel#statusLabel[accent="error"] { color: @danger; }
+QLabel#statusLabel[accent="warn"]  { color: @on_warning; }
+QLabel#statusLabel[accent="error"] { color: @on_danger; }
 
 QLabel#operationState { padding: 6px 12px; font-size: 14px; font-weight: 600; }
-QLabel#operationState[accent="error"] { color: @danger; }
-QLabel#operationState[accent="warn"] { color: @warning; }
+QLabel#operationState[accent="error"] { color: @on_danger; }
+QLabel#operationState[accent="warn"] { color: @on_warning; }
 QLabel#operationContext { padding: 4px 8px; color: @text_muted; }
 QTabWidget#workspaceTabs::pane { border: none; background: @bg; }
 QTabWidget#workspaceTabs::tab-bar { left: 0; }
 
 QLabel#backendLabel { padding: 4px 8px; font-size: 12px; color: @text_muted; }
-QLabel#backendLabel[accent="warn"] { color: @warning; }
+QLabel#backendLabel[accent="warn"] { color: @on_warning; }
 
 QLabel#infoLabel { padding: 6px 8px; font-family: "@mono_family"; font-size: 11px; color: @text_muted; }
 
@@ -173,6 +196,19 @@ QTabBar::tab:selected { color: @text; border-bottom: 2px solid @accent; }
 
 /* Performance panel: KPI values; chart colours are the chart_* tokens (used from Python). */
 QLabel#kpiValue { background: transparent; color: @text; font-size: 15px; font-weight: 700; }
+
+/* throughput cards under the belt map: a filled tile, no border, no stripe. Colour only when
+   something needs attention (high-performance HMI): normal = neutral, warn = amber, error = red;
+   good = green only for a regulation that is on and at its set-point (camera cooler at its target) */
+QFrame#kpiCard { background-color: @surface_alt; border: none; border-radius: 8px; }
+QFrame#kpiCard[kpiState="warn"]  { background-color: @warning; }
+QFrame#kpiCard[kpiState="error"] { background-color: @danger; }
+QFrame#kpiCard[kpiState="good"]  { background-color: @success; }
+QLabel#kpiNote { background: transparent; color: @text_muted; font-size: 12px; }
+QLabel#kpiMark { background: transparent; color: @text_muted; }
+QFrame#kpiCard[kpiState="warn"] QLabel  { color: @on_warning; }
+QFrame#kpiCard[kpiState="error"] QLabel { color: @on_danger; }
+QFrame#kpiCard[kpiState="good"] QLabel  { color: @on_success; }
 
 /* --------------------------------------------------------- class legend --- */
 
@@ -250,6 +286,17 @@ QPushButton#primaryButton {
 QPushButton#primaryButton:hover { background-color: @accent_hover; border-color: @accent_hover; }
 QPushButton#primaryButton:disabled { background-color: @surface_alt; color: @text_faint; border-color: @border; }
 QPushButton#quietButton { padding: 6px 14px; }
+
+/* camera temperature graph that opens above the CAMERA TEMP card: floats, so it keeps an edge */
+QFrame#temperaturePeek { background-color: @surface; border: 1px solid @border_strong; border-radius: 8px; }
+
+/* colour-map swatches of the value map (regression panel) */
+QToolButton#cmapSwatch {
+    background: transparent; color: @text_muted; border: 1px solid @border; border-radius: 4px;
+    padding: 3px; min-width: 18px; min-height: 14px;
+}
+QToolButton#cmapSwatch:hover { border-color: @border_strong; color: @text; }
+QToolButton#cmapSwatch:checked { border: 2px solid @accent; padding: 2px; color: @text; }
 QPushButton#quietButton:disabled { color: @text_faint; }
 
 QGraphicsView#referenceView { background-color: @image_bg; border: 1px solid @border; border-radius: 6px; }

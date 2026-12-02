@@ -24,7 +24,8 @@ from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PyQt5.QtWidgets import (QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea,
                              QSizePolicy, QVBoxLayout, QWidget)
 
-from themes import make_panel, set_accent
+from themes import repolish
+from widgets import icons
 
 #: Display order and names of the profiler stages (others are appended as they come).
 STAGES = (('dark_hot', 'Dark + Hot pixel'),
@@ -230,49 +231,191 @@ class HBarChart(QWidget):
 
 
 class _Kpi(QFrame):
-    """Small value card with the theme's accent stripe."""
+    """Small value card: a filled tile, neutral while all is well, amber / red when it needs attention."""
 
     def __init__(self, caption: str, tooltip: str = '') -> None:
         super().__init__()
-        make_panel(self, accent='neutral', alt=True)
+        self.setObjectName('kpiCard')
+        self.setProperty('kpiState', 'normal')
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 6, 8, 6)
         layout.setSpacing(0)
-        title = QLabel(caption.upper())
-        title.setObjectName("caption")
+        self.title = QLabel(caption.upper())
+        self.title.setObjectName("caption")
         self.value = QLabel("–")
         self.value.setObjectName("kpiValue")
-        layout.addWidget(title)
-        layout.addWidget(self.value)
+        self.head = QHBoxLayout()                      # the caption (and what a card adds beside it)
+        self.head.setContentsMargins(0, 0, 0, 0)
+        self.head.setSpacing(4)
+        self.head.addWidget(self.title)
+        self.head.addStretch()
+        layout.addLayout(self.head)
+        self.row = QHBoxLayout()                       # the value (and what a card adds beside it)
+        self.row.setContentsMargins(0, 0, 0, 0)
+        self.row.setSpacing(6)
+        self.row.addWidget(self.value)
+        self.row.addStretch()
+        layout.addLayout(self.row)
         if tooltip:
             self.setToolTip(tooltip)
 
     def show_value(self, text: str, accent: str) -> None:
+        """``accent``: ``warn`` / ``error`` colour the tile amber / red, ``good`` green (a running
+        regulation at its set-point: the camera cooler); ``ok`` / ``info`` / ``neutral`` leave it neutral."""
         self.value.setText(text)
-        set_accent(self, accent)
+        state = accent if accent in ('warn', 'error', 'good') else 'normal'
+        if self.property('kpiState') != state:
+            self.setProperty('kpiState', state)
+            for widget in (self, *self.findChildren(QLabel)):   # the labels' colour follows the tile
+                repolish(widget)
+
+    @property
+    def state(self) -> str:
+        return str(self.property('kpiState'))
 
 
 KpiCard = _Kpi
+
+
+def temperature_status(value, cooling=None, reference=None, recorded: bool = False,
+                       tolerance_c: float = 1.0) -> tuple[str, str, str]:
+    """``(symbol, state, words)`` of the camera temperature card.
+
+    ``symbol``: ``● -5.0`` the cooler target set by this program (``live.target_temperature_c``,
+    the camera's read-back value), ``○`` no target set (the cooler is left as the camera has it),
+    ``● ⚠`` target not applied or the camera reports a cooler alert, ``rec`` a recorded value
+    (file playback). ``state``: ``error`` for ⚠; ``warn`` when ``value`` is more than
+    ``tolerance_c`` from the target, or outside the reflectance calibration ``reference``
+    ``(made_c, limit_c)``; ``good`` when the target is on and the reading is at it (the cooler
+    does its job: a green tile); else ``ok``. ``cooling`` is ``LiveSource.cooling``.
+    """
+    cooling = cooling or {}
+    if recorded:
+        return 'rec', 'ok', 'recorded in the file'
+    on = cooling.get('requested') is not None
+    target = cooling.get('target_c') if cooling.get('target_c') is not None else cooling.get('requested')
+    words = []
+    if cooling.get('error') or str(cooling.get('state') or '').lower() == 'alert':
+        symbol, state = '● ⚠', 'error'
+        words.append(f"cooler target not applied: {cooling['error']}" if cooling.get('error')
+                     else 'the camera reports a cooler alert')
+    elif on:
+        symbol, state = ('●' if target is None else f"● {target:.1f}"), 'ok'
+        words.append('target on' + ('' if target is None else f": cooler set to {target:.1f} °C"))
+    else:
+        symbol, state = '○', 'ok'
+        words.append('target off: the cooler is left as the camera has it'
+                     + (f" ({cooling['target_c']:.1f} °C)" if cooling.get('target_c') is not None else ''))
+    if cooling.get('state'):
+        words.append(f"camera state {cooling['state']}")
+    if value is not None and state != 'error':
+        if on and target is not None and abs(value - target) > tolerance_c:
+            state = 'warn'
+            words.append(f"{value - target:+.1f} °C from the target")
+        if reference is not None and reference[0] is not None and reference[1]:
+            diff = value - reference[0]
+            if abs(diff) > reference[1]:
+                state = 'warn'
+            words.append(f"{diff:+.1f} °C from the reflectance calibration (± {reference[1]:g})")
+        if state == 'ok' and on and target is not None:
+            state = 'good'
+    return symbol, state, '; '.join(words)
+
+
+class TemperatureKpi(_Kpi):
+    """Camera temperature tile: the reading and the cooler target as a FontAwesome mark (toggle on
+    + target °C, toggle off, triangle: fault; see :func:`temperature_status`); a click asks for
+    the temperature graph."""
+
+    clicked = pyqtSignal()
+    TOLERANCE_C = 1.0                 # amber when the reading is further than this from the target
+
+    def __init__(self) -> None:
+        super().__init__("Camera temp")
+        self.arrow = icons.IconMark(8)                 # chevron up: the graph opens; down: it is open
+        self.arrow.setObjectName("caption")
+        self.head.insertWidget(1, self.arrow)
+        self.mark = icons.IconMark(16, wide=1.2)       # toggle on / off, or fault, in the tile's text colour
+        self.mark.setObjectName("kpiMark")
+        self.target = QLabel("")                       # target °C or rec
+        self.target.setObjectName("kpiNote")
+        self.row.insertWidget(1, self.mark)
+        self.row.insertWidget(2, self.target)
+        self.row.setSpacing(4)
+        self._symbol = ''                              # temperature_status symbol, e.g. '● -5.0'
+        self.words = ''                                # what the symbol means now, in words
+        self.short = ''                                # the same in a few words (graph header)
+        self.setCursor(Qt.PointingHandCursor)
+        self.set_open(False)
+        self.show_temperature(None)
+
+    def set_open(self, open_: bool) -> None:
+        """Caption chevron: up, the graph can be opened; down, it is open."""
+        self.arrow.set_icon(icons.OPEN_DOWN if open_ else icons.OPEN_UP)
+
+    def show_temperature(self, value, cooling=None, reference=None, recorded: bool = False) -> str:
+        symbol, state, words = temperature_status(value, cooling, reference, recorded, self.TOLERANCE_C)
+        mark, _, note = symbol.partition(' ') if symbol[:1] in '●○' else ('', '', symbol)
+        self._symbol = symbol
+        fault = note == '⚠'
+        self.mark.set_icon(icons.FAULT if fault else icons.ON if mark == '●' else icons.OFF if mark == '○' else '')
+        self.target.setText('' if fault else note)
+        cooling = cooling or {}
+        self.short = ('recorded in the file' if recorded else 'TEC fault' if state == 'error' else
+                      f"TEC on, target {note} °C" if mark == '●' and note else 'TEC on' if mark == '●' else 'TEC off')
+        if cooling.get('state') and not recorded:
+            self.short += f" · {cooling['state']}"
+        self.show_value("—" if value is None else f"{value:.1f} °C", state)
+        reading = 'no reading yet' if value is None else f"{value:.1f} °C"
+        self.words = words
+        self.setToolTip(f"Sensor temperature, read every 10 s: {reading}\n{words}\n\n"
+                        "Toggle on + °C: cooler target set (live.target_temperature_c); toggle off: no target set\n"
+                        f"Amber: more than {self.TOLERANCE_C:g} °C from the target or outside the reflectance "
+                        "calibration; red: cooler alert or target not applied\nClick: temperature graph")
+        return state
+
+    @property
+    def symbol(self) -> str:
+        """What the mark shows as text (:func:`temperature_status`), e.g. ``● -5.0``."""
+        return self._symbol
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and self.rect().contains(event.pos()):
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
 
 
 class ThroughputStrip(QWidget):
     """Always-visible throughput row: camera/processed lines per second, capacity, lost, latency.
 
     Shown under the belt map whatever side tab is open, refreshed with :meth:`update_snapshot`.
+    A tile turns amber (warn) or red (error) when its value needs attention: a lost line is an
+    error; latency is judged by its p99, in ms and as the share of the camera buffers it holds
+    (a line waiting longer than the buffers last is lost).
     """
+
+    LATENCY_WARN_MS = 100.0           # p99 above this: warn
+    LATENCY_ERROR_MS = 250.0          # p99 above this: error
+    BUFFER_WARN = 0.5                 # p99 latency in lines / camera buffers above this: warn
+    BUFFER_ERROR = 0.8                # ... above this: error (lines are about to be lost)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(8)
+        self.temperature = TemperatureKpi()           # leftmost: the camera itself, then its lines
+        row.addWidget(self.temperature, stretch=1)
         self.camera = KpiCard("Camera FPS", "Lines per second the simulated camera delivered (target in brackets)")
         self.processed = KpiCard("Processed FPS", "Lines per second classified, every line counted in order")
         self.capacity = KpiCard("Capacity (est.)", "workers x 1000 / measured ms per line: what the chain could take;\n"
                                                    "optimistic on CPU (workers share cores) - the measured maximum is "
                                                    "simulate.py --fps 0 --overrun block")
         self.lost = KpiCard("Lost lines", "Lines the camera exposed with no free buffer (overrun)")
-        self.latency = KpiCard("Latency p50 / p99", "Sensor time to line counted, ms")
+        self.latency = KpiCard("Latency p50 / p99",
+                               f"Sensor time to line counted, ms. Amber above {self.LATENCY_WARN_MS:g} ms p99 or "
+                               f"{self.BUFFER_WARN:.0%} of the camera buffers, red above {self.LATENCY_ERROR_MS:g} ms "
+                               f"or {self.BUFFER_ERROR:.0%} (then lines are about to be lost)")
         for card in (self.camera, self.processed, self.capacity, self.lost, self.latency):
             row.addWidget(card, stretch=1)
 
@@ -293,7 +436,19 @@ class ThroughputStrip(QWidget):
         pct = 100.0 * s.lines_lost / delivered if delivered else 0.0
         self.lost.show_value(f"{s.lines_lost:,}  ({pct:.2f} %)", 'error' if s.lines_lost else 'ok')
         lat = s.latency_ms
-        self.latency.show_value(f"{lat['p50']:.1f} / {lat['p99']:.1f} ms", 'info')
+        self.latency.show_value(f"{lat['p50']:.1f} / {lat['p99']:.1f} ms", self.latency_state(s))
+
+    def latency_state(self, s) -> str:
+        """``ok`` / ``warn`` / ``error`` of the p99 latency of snapshot ``s`` (see the class docstring)."""
+        p99 = float((s.latency_ms or {}).get('p99') or 0.0)
+        buffers = getattr(s, 'buffer_frames', 0) or 0
+        rate = getattr(s, 'camera_fps', 0.0) or 0.0
+        held = p99 / 1000.0 * rate / buffers if buffers and rate else 0.0     # share of the buffers waiting
+        if p99 > self.LATENCY_ERROR_MS or held > self.BUFFER_ERROR:
+            return 'error'
+        if p99 > self.LATENCY_WARN_MS or held > self.BUFFER_WARN:
+            return 'warn'
+        return 'ok'
 
 
 class PerformancePanel(QWidget):

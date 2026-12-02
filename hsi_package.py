@@ -11,6 +11,8 @@ package: a zip named ``*.hsipkg`` (often inside another ``.zip``) holding ``mani
     reflectance (159 bands) -> Savitzky-Golay 1st derivative -> band selection -> StandardScaler -> MLC | SVM
     reflectance (159 bands) -> [SNV | 1st derivative] -> band selection -> [PCA] -> StandardScaler -> MLC
     reflectance (159 bands) -> [SNV | 1st derivative] -> band selection -> [PCA] -> StandardScaler -> SGD | PLS-DA
+    reflectance (159 bands) -> [SNV | 1st derivative] -> band selection -> [PCA] -> StandardScaler -> MLP
+    reflectance (159 bands) -> [1st derivative] -> L2 normalization -> band selection -> ... (classification)
 
 What is read, and how it is kept honest:
 
@@ -19,7 +21,8 @@ What is read, and how it is kept honest:
   SVM) is refused by name; nothing is skipped silently.
 * The joblib files are pickles of ``hsi_lab_core`` objects (an SVM: of ``sklearn.svm.SVC``; an
   SGD: of ``sklearn.linear_model.SGDClassifier``; a PLS-DA: of ``sklearn.cross_decomposition.
-  PLSRegression`` inside ``hsi_lab_core``'s ``PLSDAClassifier``; a PCA: of ``spectral_pipeline.SafePCA``).
+  PLSRegression`` inside ``hsi_lab_core``'s ``PLSDAClassifier``; an MLP: of ``sklearn.neural_network.
+  MLPClassifier``; a PCA: of ``spectral_pipeline.SafePCA``).
   They are read with a restricted unpickler: numpy arrays are loaded, ``hsi_lab_core`` classes
   and those few sklearn / PCA classes become plain attribute holders, every other global is
   refused. No code of the package runs and neither ``hsi_lab_core`` nor ``sklearn`` is needed.
@@ -30,6 +33,12 @@ What is read, and how it is kept honest:
   ``explained_variance_``. A PLS-DA predicts one response per class (one-hot coded) and the class
   is the largest response; its stored training scores give back the one-hot responses it was
   fitted on, which are checked to be one-hot with the reference's class counts.
+* An MLP package is ``sklearn.neural_network.MLPClassifier``: its layer weights and biases are
+  read; its pickle also carries the training's optimizer state, label binarizer and numpy random
+  state, which become inert holders (the random state's constructors are never called).
+  ``inference_engine.HsiMlpClassifier`` folds the band selection / PCA / scaler into the first
+  layer. Its weights cannot be compared with the training reference (the scaler and PCA are, as
+  for an SVM); the classes the MLP gives the reference's class means are reported.
 * ``artifact_sha256`` of the manifest is checked for every file that is read.
 * ``training_spectral_reference.json`` (class means of the training spectra after the
   preprocessing) is the package's own evidence: the class means of the model must equal those
@@ -69,7 +78,7 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_ALGORITHMS = ('MLC', 'SVM', 'SGD', 'PLS-DA')
+SUPPORTED_ALGORITHMS = ('MLC', 'SVM', 'SGD', 'PLS-DA', 'MLP')
 # classes of other libraries a package may pickle, read as attribute holders like hsi_lab_core's
 _SVM_HOLDERS = {('sklearn.svm._classes', 'SVC'), ('sklearn.svm.classes', 'SVC')}
 _SGD_HOLDERS = {('sklearn.linear_model._stochastic_gradient', 'SGDClassifier'),
@@ -87,14 +96,33 @@ _LINEAR_REGRESSION_HOLDERS = {('sklearn.linear_model._ridge', 'Ridge'), ('sklear
                               ('sklearn.linear_model.base', 'LinearRegression')}
 # a plain sklearn StandardScaler (regression packages of regression_builder.py)
 _SCALER_HOLDERS = {('sklearn.preprocessing._data', 'StandardScaler'), ('sklearn.preprocessing.data', 'StandardScaler')}
+_MLP_HOLDERS = {('sklearn.neural_network._multilayer_perceptron', 'MLPClassifier'),
+                ('sklearn.neural_network.multilayer_perceptron', 'MLPClassifier')}
+# what an MLPClassifier pickle carries besides its weights (training state, never used here)
+_MLP_STATE_HOLDERS = ({('sklearn.neural_network._stochastic_optimizers', name)
+                       for name in ('AdamOptimizer', 'SGDOptimizer')}
+                      | {('sklearn.preprocessing._label', 'LabelBinarizer'),
+                         ('sklearn.preprocessing.label', 'LabelBinarizer')})
+# the numpy random state an MLPClassifier keeps (_random_state): its pickle calls these constructors;
+# here they make inert holders (the generator's state is never needed for a prediction)
+_RANDOM_STATE_GLOBALS = {('numpy.random._pickle', '__randomstate_ctor'),
+                         ('numpy.random._pickle', '__bit_generator_ctor'),
+                         ('numpy.random._pickle', '__generator_ctor'),
+                         ('numpy.random._mt19937', 'MT19937'), ('numpy.random._pcg64', 'PCG64')}
+#: MLPClassifier activations of the hidden layers this reader runs
+MLP_ACTIVATIONS = ('relu', 'tanh', 'logistic', 'identity')
 _FOREIGN_HOLDERS = (_SVM_HOLDERS | _SGD_HOLDERS | _SGD_LOSS_HOLDERS | _PCA_HOLDERS | _PLS_HOLDERS
-                    | _LINEAR_REGRESSION_HOLDERS | _SCALER_HOLDERS)
+                    | _LINEAR_REGRESSION_HOLDERS | _SCALER_HOLDERS | _MLP_HOLDERS | _MLP_STATE_HOLDERS)
 #: regression algorithms (``task_type`` "regression"): one continuous target per pixel
-SUPPORTED_REGRESSIONS = ('PLSR', 'Ridge', 'LinearRegression')
+SUPPORTED_REGRESSIONS = ('PLSR', 'Ridge', 'LinearRegression', 'MLE')
 # HSI MLOps exports a PLSRegression of one target as algorithm 'PLS-DA' with task_type 'regression'
 _REGRESSION_ALIASES = {'PLSR': 'PLSR', 'PLS-R': 'PLSR', 'PLS': 'PLSR', 'PLSREGRESSION': 'PLSR', 'PLS-DA': 'PLSR',
                        'RIDGE': 'Ridge',
-                       'LINEARREGRESSION': 'LinearRegression', 'MLR': 'LinearRegression'}
+                       'LINEARREGRESSION': 'LinearRegression', 'MLR': 'LinearRegression',
+                       # hsi_lab_core's GaussianMLERegressor: least squares (the Gaussian MLE), y = f @ coef_ + b
+                       'MLE': 'MLE', 'GAUSSIANMLE': 'MLE', 'GAUSSIANMLEREGRESSOR': 'MLE'}
+# the hsi_lab_core class of each regression algorithm that is not an sklearn one
+_LAB_CORE_REGRESSIONS = {'MLE': 'GaussianMLERegressor'}
 _CHECK_TOLERANCE = 1e-6               # regression: reader's predictions of the check spectra vs the package's
 # the 'loss' of a PLS-DA LinearModel: its scores are regression responses (confidence = their softmax)
 PLS_RESPONSE = 'pls_response'
@@ -104,10 +132,15 @@ _SGD_LOSSES = ('hinge', 'log_loss', 'log', 'modified_huber', 'squared_hinge', 'p
 _SCALER_TOLERANCE = 1e-8              # scaler mean / variance vs the ones the reference gives (relative)
 _GAMMA_TOLERANCE = 1e-8               # SVM gamma 'scale' vs the one the reference gives (relative)
 # preprocessing step lists of pipeline_audit this reader implements (in this order, nothing else)
-SUPPORTED_STEPS = ('snv', 'first_derivative', 'savitzky_golay')
+SUPPORTED_STEPS = ('snv', 'first_derivative', 'savitzky_golay', 'l2_normalization')
 # savitzky_golay then first_derivative (HSI MLOps use_sg + use_d1): Savitzky-Golay smoothing, then the
 # Savitzky-Golay first derivative of the smoothed spectrum (both linear: one matrix)
-_SUPPORTED_CHAINS = ((), ('snv',), ('first_derivative',), ('savitzky_golay', 'first_derivative'))
+# l2_normalization last (HSI MLOps use_l2): every spectrum divided by its Euclidean norm over all bands
+_SUPPORTED_CHAINS = ((), ('snv',), ('first_derivative',), ('savitzky_golay', 'first_derivative'),
+                     ('l2_normalization',), ('first_derivative', 'l2_normalization'),
+                     ('savitzky_golay', 'first_derivative', 'l2_normalization'))
+_L2_IMPLEMENTATION = 'hsi_lab_core.preprocessing.l2_normalize'
+_L2_TOLERANCE = 0.005                 # preprocessed class means: sum(mean^2 + sd^2) = 1 within this
 _DERIVATIVE_IMPLEMENTATION = 'hsi_lab_core.preprocessing.savgol_derivative'
 _REFERENCE_DOMAIN = 'preprocessed_wavelength_selected'
 _RAW_DOMAIN = 'raw_wavelength_selected'
@@ -173,6 +206,67 @@ class LinearModel:
 
 
 @dataclass
+class MlpModel:
+    """An ``sklearn.neural_network.MLPClassifier`` (float64, from the stored values).
+
+    ``h_0 = f`` (the scaled features), ``h_l = act(h_(l-1) @ coefs[l-1] + intercepts[l-1])`` for
+    the hidden layers, then the output layer's scores ``h @ coefs[-1] + intercepts[-1]``. With more
+    than two classes one score per class: the class is the largest (softmax is monotonic). With
+    two classes one score (logistic output): the second class when it is > 0 (probability > 0.5,
+    ``MLPClassifier.predict``), otherwise the first.
+    """
+    coefs: list                      # [(F, H1), (H1, H2), ..., (Hn, K or 1)]
+    intercepts: list                 # [(H1,), ..., (K or 1,)]
+    activation: str                  # hidden layers: one of MLP_ACTIVATIONS
+    out_activation: str              # 'softmax' (K > 2) | 'logistic' (two classes)
+
+    @property
+    def hidden(self) -> tuple:
+        return tuple(int(w.shape[1]) for w in self.coefs[:-1])
+
+    def scores(self, features: np.ndarray) -> np.ndarray:
+        """``(n, outputs)`` scores of the output layer before its softmax / logistic (float64)."""
+        h = np.asarray(features, dtype=np.float64)
+        for w, b in zip(self.coefs[:-1], self.intercepts[:-1]):
+            h = mlp_activation(h @ w + b, self.activation)
+        return h @ self.coefs[-1] + self.intercepts[-1]
+
+    def probabilities(self, features: np.ndarray) -> np.ndarray:
+        """``(n, classes)``: ``MLPClassifier.predict_proba``."""
+        return mlp_probabilities(self.scores(features))
+
+    def predict_index(self, features: np.ndarray) -> np.ndarray:
+        """Index (into the classes) of ``MLPClassifier.predict``."""
+        s = self.scores(features)
+        return (s[:, 0] > 0).astype(np.intp) if s.shape[1] == 1 else s.argmax(axis=1)
+
+
+def mlp_activation(x: np.ndarray, kind: str) -> np.ndarray:
+    """The hidden-layer activation of ``MLPClassifier`` (sklearn ``ACTIVATIONS``)."""
+    if kind == 'relu':
+        return np.maximum(x, 0.0)
+    if kind == 'tanh':
+        return np.tanh(x)
+    if kind == 'logistic':
+        return 1.0 / (1.0 + np.exp(-np.clip(x, -700.0, 700.0)))
+    if kind == 'identity':
+        return x
+    raise ValueError(f"MLP activation {kind!r} is not supported")
+
+
+def mlp_probabilities(scores: np.ndarray) -> np.ndarray:
+    """``(n, classes)`` probabilities of output-layer scores: softmax, or logistic of one score."""
+    s = np.asarray(scores, dtype=np.float64)
+    if s.shape[1] == 1:
+        p = 1.0 / (1.0 + np.exp(-np.clip(s[:, 0], -700.0, 700.0)))
+        return np.column_stack([1.0 - p, p])
+    s = s - s.max(axis=1, keepdims=True)
+    np.exp(s, out=s)
+    s /= s.sum(axis=1, keepdims=True)
+    return s
+
+
+@dataclass
 class TargetSpec:
     """What a regression package predicts (manifest ``target``)."""
     name: str                        # e.g. 'moisture'
@@ -200,7 +294,7 @@ class RegressionModel:
     """
     coef: np.ndarray                 # (F,)
     intercept: float
-    kind: str                        # 'PLSR' | 'Ridge' | 'LinearRegression'
+    kind: str                        # 'PLSR' | 'Ridge' | 'LinearRegression' | 'MLE'
     components: int | None = None    # PLSR: latent components
     stats: dict = field(default_factory=dict)   # n, target_mean, target_sd, rmsec, r2, rmsecv, ... (as reported)
     # PLSR: what its stored training scores give back (training targets, fit), and the check of it
@@ -242,6 +336,7 @@ class HsiPackage:
     scaler_var: np.ndarray | None = None      # (F,) variance the scaler was fitted with, if stored
     scaler_samples: float | None = None       # rows the scaler was fitted on, if stored
     linear: LinearModel | None = None         # the model of an SGD package
+    mlp: MlpModel | None = None               # the model of an MLP package
     # PCA between the selected bands and the scaler (not before an SVM): p = (x[selected] - pca_mean)
     # @ pca_components.T, then the scaler works on p (scaler_mean / scaler_scale are then (P,))
     pca_mean: np.ndarray | None = None        # (F,)
@@ -253,6 +348,9 @@ class HsiPackage:
     target: TargetSpec | None = None          # what a regression package predicts
     object_mask: dict = field(default_factory=dict)   # regression: {'min_mean': x} background below (optional)
     input_units_declared: bool = True         # False: the manifest has no input_contract (units inferred)
+    # L2 normalization after the (derivative) step: every spectrum divided by the Euclidean norm of
+    # ``derivative @ x`` (of ``x`` without a derivative) over all bands
+    l2: bool = False
 
     @property
     def is_regression(self) -> bool:
@@ -271,6 +369,9 @@ class HsiPackage:
             return f"PLS-DA {self.classes.size} classes ({self.linear.components} components, largest response)"
         if self.linear is not None:
             return f"SGD {self.classes.size} classes (linear, loss {self.linear.loss})"
+        if self.mlp is not None:
+            layers = ' x '.join(str(h) for h in self.mlp.hidden) or 'no'
+            return f"MLP {self.classes.size} classes (hidden {layers}, {self.mlp.activation})"
         return f"{self.algorithm} {self.classes.size} classes"
 
     @property
@@ -283,6 +384,8 @@ class HsiPackage:
             if p.get('smooth'):
                 steps.append(f"SG smoothing {p['smooth']['window']}/{p['smooth']['polyorder']}")
             steps.append(f"1st derivative (Savitzky-Golay {p['window']}/{p['polyorder']})")
+        if self.l2:
+            steps.append('L2 norm')
         if self.selected.size != self.wavelengths.size:
             steps.append(f"{self.selected.size} bands")
         if self.pca_components is not None:
@@ -338,23 +441,25 @@ def load_package(path) -> HsiPackage:
     if algorithm not in SUPPORTED_ALGORITHMS or manifest.get('task_type') != 'classification':
         raise ValueError(f"{path.name}: algorithm {algorithm!r} ({manifest.get('task_type')}) is not supported; "
                          f"this reader runs {', '.join(SUPPORTED_ALGORITHMS)} classification packages")
-    wavelengths, snv, derivative_parameters, selected = _feature_chain(path, manifest)
+    wavelengths, snv, derivative_parameters, selected, l2 = _feature_chain(path, manifest)
     derivative = derivative_matrix(derivative_parameters, wavelengths.size)
     pca_mean = pca_components = pca_variance = pca_samples = None
     if (manifest.get('pipeline_audit') or {}).get('pca') is not None:
         if algorithm == 'SVM':                  # its gamma check needs the band features
             raise ValueError(f"{path.name}: the package uses pca before an SVM, which this reader does not "
-                             "implement (pca before an MLC, SGD or PLS-DA model)")
+                             "implement (pca before an MLC, SGD, PLS-DA or MLP model)")
         pca_mean, pca_components, pca_variance, pca_samples = _pca(path, manifest, files, selected.size)
     n_scaled = selected.size if pca_components is None else pca_components.shape[0]
     scaler_mean, scaler_scale, scaler_var, scaler_samples = _scaler(path, manifest, files, n_scaled)
-    svm = means = covariances = priors = linear = None
+    svm = means = covariances = priors = linear = mlp = None
     if algorithm == 'SVM':
         classes, svm = _svm(path, files, n_scaled)
     elif algorithm == 'SGD':
         classes, linear = _sgd(path, files, n_scaled)
     elif algorithm == 'PLS-DA':
         classes, linear = _plsda(path, files, n_scaled)
+    elif algorithm == 'MLP':
+        classes, mlp = _mlp(path, files, n_scaled)
     else:
         classes, means, covariances, priors = _mlc(path, files, n_scaled)
 
@@ -380,8 +485,8 @@ def load_package(path) -> HsiPackage:
         input_units=input_units, metric=_metric_text(manifest), exported_at=str(manifest.get('exported_at', '?')),
         lab_core_version=str(manifest.get('hsi_lab_core_version', '?')), checks=checks,
         derivative=derivative, derivative_parameters=derivative_parameters, svm=svm, scaler_var=scaler_var,
-        scaler_samples=scaler_samples, linear=linear, pca_mean=pca_mean, pca_components=pca_components,
-        pca_variance=pca_variance, pca_samples=pca_samples)
+        scaler_samples=scaler_samples, linear=linear, mlp=mlp, pca_mean=pca_mean,
+        pca_components=pca_components, pca_variance=pca_variance, pca_samples=pca_samples, l2=l2)
     checks.append(_check_reference(path, package, files.get('training_spectral_reference.json')))
     package.training = _training_spectra(package, files.get('training_spectral_reference.json'))
     logger.info("Model package loaded\n%s", package.describe())
@@ -401,13 +506,16 @@ def _input_units(path: Path, manifest: dict) -> str:
 def _load_regression(path: Path, manifest: dict, files: dict, checks: list) -> HsiPackage:
     """A regression package (``task_type`` "regression"): same feature chain as a classification
     package (SNV | first derivative, band selection, optional PCA, StandardScaler), then one
-    linear response (a PLSR, Ridge or LinearRegression), see :class:`RegressionModel`."""
+    linear response (a PLSR, Ridge, LinearRegression or MLE), see :class:`RegressionModel`."""
     raw_algorithm = str(manifest.get('algorithm'))
     algorithm = _REGRESSION_ALIASES.get(raw_algorithm.replace(' ', '').replace('_', '').upper())
     if algorithm is None:
         raise ValueError(f"{path.name}: regression algorithm {raw_algorithm!r} is not supported; this reader runs "
                          f"{', '.join(SUPPORTED_REGRESSIONS)} regression packages")
-    wavelengths, snv, derivative_parameters, selected = _feature_chain(path, manifest)
+    wavelengths, snv, derivative_parameters, selected, l2 = _feature_chain(path, manifest)
+    if l2:
+        raise ValueError(f"{path.name}: l2_normalization in a regression package is not implemented (it is for "
+                         "classification packages)")
     derivative = derivative_matrix(derivative_parameters, wavelengths.size)
     pca_mean = pca_components = pca_variance = pca_samples = None
     if (manifest.get('pipeline_audit') or {}).get('pca') is not None:
@@ -506,7 +614,9 @@ def _target(path: Path, manifest: dict, stats: dict) -> TargetSpec:
 
 
 def _regression_metric(manifest: dict, stats: dict) -> str:
-    parts = [f"{name} = {stats[key]:.4g}" for key, name in (('r2', 'R²'), ('rmsec', 'RMSEC'), ('rmsecv', 'RMSECV'),
+    # HSI MLOps reports the calibration (fit) R² as r2c; its r2 may then be another one (r2_source)
+    fit_r2 = 'r2c' if 'r2c' in stats else 'r2'
+    parts = [f"{name} = {stats[key]:.4g}" for key, name in ((fit_r2, 'R²'), ('rmsec', 'RMSEC'), ('rmsecv', 'RMSECV'),
                                                             ('rmsep', 'RMSEP')) if key in stats]
     reported = manifest.get('metric_name') or (manifest.get('evaluation_evidence') or {}).get('selection_metric')
     if reported and str(reported).lower() != 'rmsecv':
@@ -615,17 +725,25 @@ def _pls_training_targets(pls, what: str, loadings: np.ndarray, y_mean: float, y
 
 
 def _linear_regression(path: Path, files: dict, n_features: int, algorithm: str) -> RegressionModel:
-    """A pickled ``sklearn.linear_model.Ridge`` / ``LinearRegression`` of one target (attributes only)."""
+    """A pickled ``sklearn.linear_model.Ridge`` / ``LinearRegression`` or ``hsi_lab_core``'s
+    ``GaussianMLERegressor`` (MLE) of one target (attributes only): ``y = f @ coef_ + intercept_``."""
     if 'model.joblib' not in files:
         raise ValueError(f"{path.name}: model.joblib is missing")
     what = f"{path.name}/model.joblib"
     holder = _load_joblib(files['model.joblib'], what)
     kind = (type(holder).__module__, type(holder).__name__)
-    model = holder if kind in _LINEAR_REGRESSION_HOLDERS else getattr(holder, 'model_', None)
-    if model is None or (type(model).__module__, type(model).__name__) not in _LINEAR_REGRESSION_HOLDERS:
-        raise ValueError(f"{what}: holds a {'.'.join(kind)}; a {algorithm} package must hold sklearn {algorithm}")
-    if type(model).__name__ != algorithm:
-        raise ValueError(f"{what}: holds a {type(model).__name__}, the manifest says {algorithm}")
+    lab_core = _LAB_CORE_REGRESSIONS.get(algorithm)
+    if lab_core is not None:
+        if kind[1] != lab_core or not kind[0].startswith('hsi_lab_core'):
+            raise ValueError(f"{what}: holds a {'.'.join(kind)}; a {algorithm} package must hold hsi_lab_core's "
+                             f"{lab_core}")
+        model = holder
+    else:
+        model = holder if kind in _LINEAR_REGRESSION_HOLDERS else getattr(holder, 'model_', None)
+        if model is None or (type(model).__module__, type(model).__name__) not in _LINEAR_REGRESSION_HOLDERS:
+            raise ValueError(f"{what}: holds a {'.'.join(kind)}; a {algorithm} package must hold sklearn {algorithm}")
+        if type(model).__name__ != algorithm:
+            raise ValueError(f"{what}: holds a {type(model).__name__}, the manifest says {algorithm}")
     n_in = getattr(model, 'n_features_in_', n_features)
     if n_in != n_features:
         raise ValueError(f"{what}: the {algorithm} takes {n_in} features, the package's chain gives {n_features}")
@@ -801,6 +919,18 @@ class _Holder:
             self.__dict__.update(state)
 
 
+class _RandomStateHolder(_Holder):
+    """Stands in for a numpy random generator pickled with a model (its state is kept, unused)."""
+
+    def __setstate__(self, state) -> None:
+        self.state = state
+
+
+def _inert_random_state(*args, **kwargs) -> _RandomStateHolder:
+    """What numpy's random-state pickle constructors (and the generator classes) give here."""
+    return _RandomStateHolder()
+
+
 def _plain_dtype(*args) -> np.dtype:
     """``numpy.dtype`` for numbers, booleans and text only: an object dtype would carry pickles."""
     dtype = np.dtype(*args)
@@ -861,12 +991,14 @@ def _restricted_unpickler():
             found = _numpy_global(module, name)
             if found is not None:
                 return found
+            if (module, name) in _RANDOM_STATE_GLOBALS:          # an MLP's random state: inert, never built
+                return _inert_random_state
             if module == 'hsi_lab_core' or module.startswith('hsi_lab_core.') or (module, name) in _FOREIGN_HOLDERS:
                 return type(name, (_Holder,), {'__module__': module})
             raise pickle.UnpicklingError(f"refused {module}.{name}: a model package may hold numpy arrays, "
                                          "hsi_lab_core objects and the sklearn SVC / SGDClassifier / "
-                                         "PLSRegression / Ridge / LinearRegression / PCA / StandardScaler "
-                                         "this reader runs only")
+                                         "PLSRegression / MLPClassifier / Ridge / LinearRegression / PCA / "
+                                         "StandardScaler this reader runs only")
 
     return RestrictedUnpickler
 
@@ -1031,7 +1163,7 @@ def _derivative_parameters(path: Path, step: dict, n_bands: int, default_delta=N
 
 def _feature_chain(path: Path, manifest: dict) -> tuple:
     """``(wavelengths of every input band, SNV on?, first-derivative parameters ({} = none),
-    selected band indices)`` from the manifest."""
+    selected band indices, L2 normalization on?)`` from the manifest."""
     audit = manifest.get('pipeline_audit')
     if not isinstance(audit, dict):
         raise ValueError(f"{path.name}: the manifest has no pipeline_audit (which steps did the training use?)")
@@ -1081,7 +1213,17 @@ def _feature_chain(path: Path, manifest: dict) -> tuple:
         if 'savitzky_golay' in steps:
             derivative['smooth'] = _smoothing_parameters(path, step_list[steps.index('savitzky_golay')],
                                                          wavelengths.size)
-    return wavelengths, 'snv' in steps, derivative, selected
+    l2 = 'l2_normalization' in steps
+    if l2:
+        step = step_list[steps.index('l2_normalization')]
+        implementation = step.get('implementation', _L2_IMPLEMENTATION)
+        if implementation != _L2_IMPLEMENTATION:
+            raise ValueError(f"{path.name}: l2_normalization by {implementation!r} is not supported "
+                             f"({_L2_IMPLEMENTATION} is)")
+        if step.get('parameters'):
+            raise ValueError(f"{path.name}: l2_normalization with parameters {step['parameters']!r} is not "
+                             "supported (the plain Euclidean norm over all bands is)")
+    return wavelengths, 'snv' in steps, derivative, selected, l2
 
 
 def _scaler(path: Path, manifest: dict, files: dict, n_features: int) -> tuple:
@@ -1268,6 +1410,66 @@ def _sgd(path: Path, files: dict, n_features: int) -> tuple:
     return classes.astype(np.int64), LinearModel(coef=coef, intercept=intercept, loss=str(loss))
 
 
+def _layer_array(value, what: str, shape: tuple | None = None) -> np.ndarray:
+    try:
+        value = np.asarray(value, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{what} is not numeric ({exc})") from exc
+    if shape is not None and value.shape != shape:
+        raise ValueError(f"{what} has shape {value.shape}, expected {shape}")
+    if not np.isfinite(value).all():
+        raise ValueError(f"{what} has NaN or infinite values")
+    return value
+
+
+def _mlp(path: Path, files: dict, n_features: int) -> tuple:
+    """``(classes, MlpModel)`` of a pickled ``sklearn.neural_network.MLPClassifier`` (never run)."""
+    if 'model.joblib' not in files:
+        raise ValueError(f"{path.name}: model.joblib is missing")
+    what = f"{path.name}/model.joblib"
+    holder = _load_joblib(files['model.joblib'], what)
+    kind = (type(holder).__module__, type(holder).__name__)
+    if kind not in _MLP_HOLDERS:
+        raise ValueError(f"{what}: holds a {'.'.join(kind)}; an MLP package must hold "
+                         "sklearn.neural_network.MLPClassifier")
+    activation = getattr(holder, 'activation', None)
+    if activation not in MLP_ACTIVATIONS:
+        raise ValueError(f"{what}: activation {activation!r} is not supported ({', '.join(MLP_ACTIVATIONS)} are)")
+    classes = np.asarray(getattr(holder, 'classes_', []))
+    if classes.ndim != 1 or classes.size < 2 or classes.dtype.kind not in 'iu':
+        raise ValueError(f"{what}: classes_ {classes!r} is not a list of at least two integer class ids")
+    n_in = getattr(holder, 'n_features_in_', n_features)
+    if n_in != n_features:
+        raise ValueError(f"{what}: the MLPClassifier takes {n_in} features, the package's chain gives {n_features}")
+    binary = classes.size == 2
+    expected = 'logistic' if binary else 'softmax'
+    out_activation = getattr(holder, 'out_activation_', None)
+    if out_activation != expected:
+        raise ValueError(f"{what}: output activation {out_activation!r} is not the one of a "
+                         f"{classes.size}-class MLPClassifier ({expected})")
+    coefs, intercepts = getattr(holder, 'coefs_', None), getattr(holder, 'intercepts_', None)
+    if not isinstance(coefs, list) or not isinstance(intercepts, list) or not coefs or len(coefs) != len(intercepts):
+        raise ValueError(f"{what}: coefs_ / intercepts_ are not two lists of layers of the same length")
+    weights, biases = [], []
+    width = n_features
+    for layer, (w, b) in enumerate(zip(coefs, intercepts), start=1):
+        w = _layer_array(w, f"{what}: coefs_ of layer {layer}")
+        if w.ndim != 2 or w.shape[0] != width or w.shape[1] < 1:
+            raise ValueError(f"{what}: coefs_ of layer {layer} has shape {w.shape}, expected ({width}, n)")
+        weights.append(w)
+        biases.append(_layer_array(b, f"{what}: intercepts_ of layer {layer}", (w.shape[1],)))
+        width = w.shape[1]
+    outputs = 1 if binary else classes.size
+    if width != outputs:
+        raise ValueError(f"{what}: the output layer has {width} units, a {classes.size}-class MLPClassifier has "
+                         f"{outputs}")
+    stated = getattr(holder, 'n_layers_', None)
+    if stated is not None and stated != len(weights) + 1:
+        raise ValueError(f"{what}: n_layers_ {stated} does not match its {len(weights)} weight layers")
+    model = MlpModel(coefs=weights, intercepts=biases, activation=str(activation), out_activation=str(out_activation))
+    return classes.astype(np.int64), model
+
+
 def _plsda(path: Path, files: dict, n_features: int) -> tuple:
     """``(classes, LinearModel)`` of ``hsi_lab_core``'s ``PLSDAClassifier`` around a pickled
     ``sklearn.cross_decomposition.PLSRegression`` (read as attributes, never run).
@@ -1396,7 +1598,9 @@ def _check_reference(path: Path, package: HsiPackage, blob: bytes | None) -> str
         return f"training reference: no {_REFERENCE_DOMAIN} spectra (chain NOT verified)"
     n_bands = package.wavelengths.size
     derived = ''
-    if package.derivative is not None:
+    if package.l2:
+        derived = _check_unit_norm(path, package, rows)
+    elif package.derivative is not None:
         derived = _check_derivative(path, package, blob, rows)
     worst = 0.0
     for k, cid in enumerate(package.classes):
@@ -1425,7 +1629,40 @@ def _check_reference(path: Path, package: HsiPackage, blob: bytes | None) -> str
     scaler = _check_scaler(path, package, rows, counts)
     text = "training reference ok: " + (f"class means reproduced to {worst:.1e}, " if package.means is not None else "")
     return (text + scaler + (", SNV = population SD over all bands" if package.snv else "") + derived
-            + _check_pls_counts(path, package, counts))
+            + _check_pls_counts(path, package, counts) + _mlp_on_means(package, rows))
+
+
+def _check_unit_norm(path: Path, package: HsiPackage, rows: dict) -> str:
+    """L2 normalization: every preprocessed training spectrum has norm 1 over all bands, so per class
+    sum(mean^2 + sd^2) = 1 (population SD). This checks that the norm runs over all the package's
+    bands; the derivative before it is not checkable through the norm (not linear)."""
+    worst = 0.0
+    for cid in package.classes:
+        if int(cid) not in rows:
+            raise ValueError(f"{path.name}: the training reference has no preprocessed spectrum of class {cid}")
+        mean, sd = rows[int(cid)]
+        total = float(np.sum(mean ** 2 + sd ** 2))
+        worst = max(worst, abs(total - 1.0))
+        if not abs(total - 1.0) <= _L2_TOLERANCE:
+            raise ValueError(f"{path.name}: class {cid} of the training reference is not L2-normalized over "
+                             f"{mean.size} bands (sum of mean^2 + sd^2 = {total:.4f}, not 1): the package's "
+                             "preprocessing is not the one this reader implements")
+    derivative = (', first derivative before it NOT verified (not checkable through the norm)'
+                  if package.derivative is not None else '')
+    return f", L2 norm over all {package.wavelengths.size} bands (unit norm within {worst:.1e}){derivative}"
+
+
+def _mlp_on_means(package: HsiPackage, rows: dict) -> str:
+    """An MLP's classes of the reference's class means (evidence only, nothing is refused)."""
+    if package.mlp is None:
+        return ''
+    features = np.array([rows[int(cid)][0][package.selected] for cid in package.classes])
+    if package.pca_components is not None:
+        features = (features - package.pca_mean) @ package.pca_components.T
+    scaled = (features - package.scaler_mean) / package.scaler_scale
+    right = int((package.mlp.predict_index(scaled) == np.arange(package.classes.size)).sum())
+    return f", MLP gives {right} of {package.classes.size} class means their own class"
+
 
 
 def _check_pls_counts(path: Path, package: HsiPackage, counts: dict) -> str:

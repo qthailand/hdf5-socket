@@ -7,5 +7,6 @@ scipy==1.15.3
 scikit-learn==1.7.0
 joblib==1.5.1
 PyQt5==5.15.11
+qtawesome==1.4.0                    # FontAwesome symbols in the GUI
 spectral==0.24
 pytest==9.0.3

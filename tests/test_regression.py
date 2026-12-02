@@ -761,3 +761,301 @@ def test_gui_counts_every_line_once_a_file_has_played_to_its_end(tmp_path, monke
         w._pipeline.stop()
         w.hide()
         app.processEvents()
+
+
+# ------------------------------------------- MLE (hsi_lab_core GaussianMLERegressor) ---
+
+SAMPLE_MLE = Path('C:/Users/TSC/Downloads/MLE_moisture_SAMPLE/MLE_moisture_SAMPLE.hsipkg')
+
+
+def mle_package(folder, name='mle'):
+    """A Ridge package turned into an HSI MLOps MLE export: the same linear response, pickled as
+    hsi_lab_core's GaussianMLERegressor, algorithm 'MLE'. Returns ``(path, spectra, Ridge predictions)``."""
+    from test_hsi_package import dump_as
+    path, x, _ = make_package(folder, name=name, algorithm='Ridge')
+    ridge = load_package(path)
+
+    def as_mle(manifest, files):
+        manifest['algorithm'] = 'MLE'
+        files['model.joblib'] = dump_as({'fit_intercept': True, 'coef_': ridge.regression.coef,
+                                         'intercept_': ridge.regression.intercept, 'sigma2_mle_': 0.1,
+                                         'n_features_in_': ridge.regression.coef.size, 'n_samples_fit_': x.shape[0]},
+                                        'hsi_lab_core.models.custom', 'GaussianMLERegressor')
+    edit_package(path, as_mle)
+    return path, x, regression_predict(ridge, x)
+
+
+def test_mle_package_is_read_verified_and_runs(tmp_path):
+    path, x, expected = mle_package(tmp_path)
+    package = load_package(path)
+    assert package.is_regression and package.algorithm == 'MLE' and package.regression.kind == 'MLE'
+    assert '-> MLE -> moisture (%)' in package.chain
+    assert any('check spectra predicted' in c for c in package.checks)          # the training reference agrees
+    np.testing.assert_allclose(regression_predict(package, x), expected, rtol=0, atol=1e-12)
+    model = load_classifier(path)
+    assert isinstance(model, HsiRegressor)
+    columns, _ = model.bind(WAVELENGTHS, WAVELENGTHS.size)
+    values, valid = model.predict_values(x.astype(np.float32), columns)
+    np.testing.assert_allclose(values[valid], expected[valid], rtol=0, atol=1e-3)
+
+
+def test_mle_package_that_cannot_be_run_is_refused(tmp_path):
+    import joblib
+    from sklearn.linear_model import Ridge
+    path, _, _ = mle_package(tmp_path)
+
+    def sklearn_model(manifest, files):
+        buffer = io.BytesIO()
+        joblib.dump(Ridge().fit(np.ones((3, 2)), np.ones(3)), buffer)
+        files['model.joblib'] = buffer.getvalue()
+    edit_package(path, sklearn_model)
+    with pytest.raises(ValueError, match="must hold hsi_lab_core's GaussianMLERegressor"):
+        load_package(path)
+
+    # no training reference and no target range (the first MLE export): refused, it names why
+    path, _, _ = mle_package(tmp_path, name='bare')
+
+    def bare(manifest, files):
+        manifest.pop('target')
+        manifest['target_col'] = 'Moisture (%)'
+        files.pop('training_spectral_reference.json')
+    edit_package(path, bare)
+    with pytest.raises(ValueError, match='no valid_range'):
+        load_package(path)
+
+
+def test_fit_r2_is_the_calibration_r2_when_the_package_gives_it(tmp_path):
+    path, _, _ = mle_package(tmp_path)
+
+    def locked_test_r2(manifest, files):
+        reference = json.loads(files['training_spectral_reference.json'])
+        reference['regression'].update(r2=0.91, r2c=0.97, r2_source='locked_test')
+        files['training_spectral_reference.json'] = json.dumps(reference).encode()
+    edit_package(path, locked_test_r2)
+    metric = load_package(path).metric
+    assert 'R² = 0.97' in metric and 'R² = 0.91' not in metric
+
+
+@pytest.mark.skipif(not SAMPLE_MLE.is_file(), reason='the HSI MLOps MLE sample package is not here')
+def test_delivered_mle_sample_is_verified_and_binds_to_the_camera_grid():
+    package = load_package(SAMPLE_MLE)
+    assert package.algorithm == 'MLE' and package.selected.size == 39 and package.wavelengths.size == 150
+    assert package.target.valid_range == pytest.approx((7.323, 47.367))
+    text = ' '.join(package.checks)
+    assert '1st derivative of the raw means reproduced' in text and 'scaler mean / variance reproduced' in text
+    assert '12 check spectra predicted' in text
+    model = load_classifier(SAMPLE_MLE)
+    grid = 905.0592 + 4.99404 * np.arange(159)            # the live SWIR grid: another calibration -> resampled
+    columns, how = model.bind(grid, grid.size, 0.5)
+    assert 'resampled' in how
+
+
+# ------------------------------------------ object mask from a classification model ---
+
+class BeltClassifier:
+    """A classification stand-in: background (0) where the mean input is below 0.2, else object (1)."""
+    task = 'classification'
+    path = 'belt-stub'
+    category_names = {0: 'Background', 1: 'Object'}
+
+    def bind(self, wavelengths, n_columns, tolerance_nm=0.5, resample=True):
+        return np.arange(n_columns), 'stub'
+
+    def predict(self, x, columns):
+        return (np.asarray(x)[:, columns].mean(axis=1) >= 0.2).astype(np.uint8)
+
+
+def test_background_class_ids_of_classification_models(tmp_path):
+    from inference_engine import background_class_ids
+    _, _, classes, _, _ = regression_setup(tmp_path)
+    assert background_class_ids(load_classifier(classes)).tolist() == [0]           # the package's flag
+    assert background_class_ids(BeltClassifier()).tolist() == [0]                  # by name
+    nameless = BeltClassifier()
+    nameless.category_names = {0: 'Leaf', 1: 'Wood'}
+    with pytest.raises(ValueError, match='no background class'):
+        background_class_ids(nameless)
+    moisture, _, _ = make_package(tmp_path, name='m2')
+    with pytest.raises(ValueError, match='predicts values'):
+        background_class_ids(load_classifier(moisture))
+
+
+def test_regression_objects_from_a_classification_model(tmp_path):
+    """The classifier's background gets no value and is not counted; with the mean-input mask both apply."""
+    from pipeline import build_pipeline
+    config, _, classes, cube, _ = regression_setup(tmp_path)
+    pipeline = build_pipeline(config)
+    model = pipeline.classifier
+    model.set_object_mask(None)                                  # only the classifier decides
+    mask = pipeline.set_background_model(BeltClassifier())
+    assert pipeline.background_model is mask and mask.background_names == ['Background']
+    s = run_to_end(pipeline)
+    assert s.state == 'finished' and s.error is None
+    flat = cube.reshape(-1, WAVELENGTHS.size)
+    columns, _ = model.bind(WAVELENGTHS, WAVELENGTHS.size)
+    expected, valid = model.predict_values(flat, columns)
+    valid = (valid & (flat.mean(axis=1) >= 0.2)).reshape(cube.shape[:2])
+    assert 0 < valid.sum() < valid.size                          # the belt half is cut out
+    np.testing.assert_array_equal(np.isfinite(s.value_canvas), valid)
+    assert s.value_stats[0] == valid.sum() and s.counts[regression.BACKGROUND_CODE] == (~valid).sum()
+    # refused: nothing changes
+    with pytest.raises(ValueError, match='predicts values'):
+        pipeline.set_background_model(model)
+    assert pipeline.background_model is mask
+    # a real package: its Background class; off again with None; a new model starts without one
+    assert pipeline.set_background_model(load_classifier(classes)).background_ids.tolist() == [0]
+    assert pipeline.set_background_model(None) is None and pipeline.background_model is None
+    pipeline.set_background_model(BeltClassifier())
+    pipeline.set_classifier(load_classifier(config.model.path))
+    assert pipeline.background_model is None
+
+
+def test_gui_chooses_a_classification_model_for_the_background(window):
+    app, w, _, classes = window
+    panel = w.regression_panel
+    assert refresh_until(app, w, lambda: panel.bg_combo.count() > 0)
+    assert panel.bg_combo.findData(str(classes)) >= 0
+    assert w._pipeline.background_model is None and not panel.bg_combo.isEnabled()
+    panel.bg_combo.setCurrentIndex(panel.bg_combo.findData(str(classes)))
+    panel.bg_box.setChecked(True)
+    assert w._pipeline.background_model is not None
+    assert w._pipeline.background_model.path == str(classes) and panel.bg_note.text().startswith('Cut out: class Background')
+    assert w._pipeline.classifier.object_min_mean == pytest.approx(BELT_MEAN)        # both masks stay on
+    # another regression model keeps the panel's choice
+    entry = next(e for e in w._scanned_entries if e.path == w._pipeline.classifier.path or str(e.path) ==
+                 str(w._pipeline.classifier.path))
+    other = load_classifier(entry.path)
+    w._on_model_chosen(replace(entry, classifier=other))
+    assert w._pipeline.classifier is other and w._pipeline.background_model.path == str(classes)
+    panel.bg_box.setChecked(False)
+    assert w._pipeline.background_model is None
+
+
+
+class DarkBelt(BeltClassifier):
+    """Background below ``limit`` of the mean input (cuts more than the package does)."""
+
+    def __init__(self, limit):
+        self.limit = limit
+
+    def predict(self, x, columns):
+        return (np.asarray(x)[:, columns].mean(axis=1) >= self.limit).astype(np.uint8)
+
+
+def test_classification_belt_cut_two_ways(tmp_path):
+    """A classification model's belt cut out by a background model and / or the mean input: those
+    pixels get the running model's own background class, or CUT_CLASS when it has none."""
+    from pipeline import CUT_CLASS, build_pipeline
+    from test_hsi_package import training_spectra
+    config, _, classes, _, _ = regression_setup(tmp_path)
+    x, _ = training_spectra(np.random.default_rng(5), n=40)          # belt, leaf, wood: what the package knows
+    cube = x.astype(np.float32).reshape(8, 15, WAVELENGTHS.size)
+    write_envi(tmp_path, cube, 'bip', wavelengths=WAVELENGTHS, name='produce')
+    config = replace(config, source=replace(config.source, path=str(tmp_path / 'produce.bip.hdr')),
+                     model=replace(config.model, path=str(classes))).validate()
+    flat = cube.reshape(-1, WAVELENGTHS.size)
+    means = flat.mean(axis=1)
+    produce = np.sort(means[means >= 0.2])
+    low, high = produce[produce.size // 3], produce[2 * produce.size // 3]      # each cuts some produce
+    pipeline = build_pipeline(config)
+    model = pipeline.classifier
+    columns, _ = model.bind(WAVELENGTHS, WAVELENGTHS.size)
+    plain = model.predict(flat, columns)
+    assert np.bincount(plain, minlength=3).min() > 0                  # the model sees all three
+
+    def expect(belt):
+        ids = plain.copy()
+        ids[belt] = 0
+        return np.bincount(ids, minlength=3)
+
+    for model_limit, mask in ((high, None), (None, high), (low, high), (high, low)):
+        pipeline = build_pipeline(config)
+        if model_limit is not None:
+            assert pipeline.set_background_model(DarkBelt(model_limit)).cut_id == 0   # the model's Background
+        pipeline.set_object_mask(mask)
+        s = run_to_end(pipeline)
+        assert s.state == 'finished' and s.error is None
+        belt = np.zeros(means.size, bool)
+        for limit in (model_limit, mask):
+            if limit is not None:
+                belt |= means < limit                     # either one: belt
+        assert (plain[belt] != 0).any()                   # more than the model itself calls background
+        np.testing.assert_array_equal(s.counts[:3], expect(belt), err_msg=str((model_limit, mask)))
+
+    def nameless(manifest, files):                        # a model without a background class
+        manifest['labels'] = ['Tray', 'Leaf', 'Wood']
+        manifest['class_background'] = {}
+        manifest['class_colors'] = {}
+    other = build_package(tmp_path / 'models', name='nameless', change=nameless)
+    config = replace(config, model=replace(config.model, path=str(other))).validate()
+    pipeline = build_pipeline(config)
+    assert pipeline.set_background_model(DarkBelt(0.2)).cut_id == CUT_CLASS
+    pipeline.set_object_mask(high)
+    s = run_to_end(pipeline)
+    belt = means < high
+    assert s.counts[CUT_CLASS] == belt.sum() and s.counts[:3].sum() == (~belt).sum()
+
+
+def test_gui_cuts_the_belt_of_a_classification_model(window):
+    """Materials tab: Background from model, like the Moisture panel's."""
+    app, w, _, classes = window
+    box = w.class_background
+    assert refresh_until(app, w, lambda: box.combo.count() > 0)
+    entry = next(e for e in w._scanned_entries if str(e.path) == str(classes))
+    w._on_model_chosen(entry)
+    assert w._pipeline.classifier is entry.classifier and w._pipeline.background_model is None
+    assert w.regression_panel.background_box is not box
+    box.combo.setCurrentIndex(box.combo.findData(str(classes)))
+    box.check.setChecked(True)
+    mask = w._pipeline.background_model
+    assert mask is not None and mask.path == str(classes) and mask.cut_id == 0
+    assert box.note.text().startswith('Cut out: class Background') and 'count as Background' in box.note.text()
+    from pipeline import CUT_CLASS
+    assert w._lut[CUT_CLASS].tolist() == [0, 0, 0]
+    box.check.setChecked(False)
+    assert w._pipeline.background_model is None and not box.note.isVisible()
+    # the mean-input mask of classification models: the pipeline's, kept for the next model
+    assert w._pipeline.object_min_mean is None and not box.mask_spin.isEnabled()
+    box.mask_spin.setValue(0.25)
+    box.mask_check.setChecked(True)
+    assert w._pipeline.object_min_mean == pytest.approx(0.25) and box.mask_spin.isEnabled()
+    box.mask_check.setChecked(False)
+    assert w._pipeline.object_min_mean is None
+    # the Moisture panel keeps its own (the regression model's)
+    assert w.regression_panel.mask_box is w.regression_panel.background_box.mask_check
+    assert w.regression_panel.mask_box is not box.mask_check
+
+
+# ------------------------------------------------------------------------- colour maps ---
+
+def test_colour_maps_names_reverse_and_lut():
+    t = np.array([0.0, 1.0])
+    for name in regression.COLORMAPS:
+        ends = regression.colormap(t, name)
+        np.testing.assert_array_equal(regression.colormap(t, f"{name}_r"), ends[::-1])
+        assert ends.sum(axis=1).min() > 60                      # neither end looks like the belt (black)
+    assert regression.canonical_colormap('Viridis_R') == 'viridis_r'
+    assert regression.canonical_colormap('nope') == regression.DEFAULT_COLORMAP
+    lut = regression.value_lut((0.0, 50.0), (0.0, 50.0), cmap='viridis')
+    np.testing.assert_array_equal(lut[0], regression.colormap(np.array([0.0]), 'viridis')[0])
+    assert lut[regression.BACKGROUND_CODE].tolist() == [0, 0, 0]
+
+
+def test_gui_colour_map_swatches_recolour_the_map_and_are_remembered(window):
+    app, w, _, _ = window
+    panel = w.regression_panel
+    assert refresh_until(app, w, lambda: panel.summary.get('n', 0) > 50)
+    before = w._lut[:regression.LEVELS].copy()
+    panel.cmap_picker._buttons['viridis'].click()
+    assert w._cmap == 'viridis' and w.color_bar.cmap == 'viridis' and panel.histogram.cmap == 'viridis'
+    np.testing.assert_array_equal(w._lut[:regression.LEVELS],
+                                  regression.value_lut(w._regression.value_range, w.color_bar.display_range,
+                                                       cmap='viridis')[:regression.LEVELS])
+    assert not np.array_equal(w._lut[:regression.LEVELS], before)
+    assert 'Viridis' in panel.cmap_label.text()
+    panel.cmap_picker.reverse_btn.click()
+    assert w._cmap == 'viridis_r' and 'reversed' in panel.cmap_label.text()
+    assert w._settings().value(w._COLORMAP_KEY) == 'viridis_r'
+    w.color_bar.clicked.emit()                                   # a click on the bar: the next map, same direction
+    names = list(regression.COLORMAPS)
+    assert w._cmap == names[(names.index('viridis') + 1) % len(names)] + '_r'
+    assert panel.cmap_picker.colormap() == w._cmap

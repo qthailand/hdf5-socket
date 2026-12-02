@@ -1,0 +1,119 @@
+# -*- coding: utf-8 -*-
+"""The two ways to cut the belt out: a mean-input threshold and a classification model.
+
+"Object mask: mean input >=" (a pixel whose mean of the model input bands is below the value is
+belt) and "Background from model" (a pixel the chosen classification model calls background is
+belt), each with its tick box; both apply when both are on. Used by the regression panel (no value
+on the belt) and by the Materials tab (the belt is not counted as a material). The pipeline does
+the cutting; this widget only says what is chosen, and shows what is in use (``set_state``).
+"""
+from __future__ import annotations
+
+from PyQt5.QtCore import pyqtSignal
+from PyQt5.QtWidgets import QCheckBox, QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+
+
+class BackgroundModelBox(QWidget):
+    """Mean-input threshold (``mask_changed(float or None)``) and a model with a background class
+    (``changed(key or None)``)."""
+
+    changed = pyqtSignal(object)                      # key (model path) of the chosen model, or None (off)
+    mask_changed = pyqtSignal(object)                 # mean-input threshold, or None (off)
+
+    def __init__(self, tooltip: str, mask_tooltip: str, title: str = '', parent=None) -> None:
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        if title:
+            caption = QLabel(title)
+            caption.setObjectName('caption')
+            layout.addWidget(caption)
+        row = QHBoxLayout()
+        self.mask_check = QCheckBox('Object mask: mean input ≥')
+        self.mask_check.setObjectName('stepCheck')     # the themed indicator (the default one is invisible on dark)
+        self.mask_check.setToolTip(mask_tooltip)
+        self.mask_spin = QDoubleSpinBox()
+        self.mask_spin.setDecimals(4)
+        self.mask_spin.setRange(-1e6, 1e6)
+        self.mask_spin.setSingleStep(0.01)
+        self.mask_spin.setKeyboardTracking(False)
+        self.mask_spin.setEnabled(False)
+        self.mask_check.toggled.connect(self._mask_edited)
+        self.mask_spin.valueChanged.connect(self._mask_edited)
+        row.addWidget(self.mask_check)
+        row.addWidget(self.mask_spin)
+        row.addStretch()
+        layout.addLayout(row)
+        row = QHBoxLayout()
+        self.check = QCheckBox('Background from model:')
+        self.check.setObjectName('stepCheck')
+        self._tooltip = tooltip
+        self.check.setToolTip(tooltip)
+        self.combo = QComboBox()
+        self.combo.setToolTip('Classification models of the model list that have a background class')
+        self.combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.combo.setMinimumContentsLength(12)
+        self.combo.setEnabled(False)
+        self.check.toggled.connect(self._edited)
+        self.combo.currentIndexChanged.connect(self._edited)
+        row.addWidget(self.check)
+        row.addWidget(self.combo, 1)
+        layout.addLayout(row)
+        self.note = QLabel('')
+        self.note.setObjectName('fieldLabel')
+        self.note.setWordWrap(True)
+        self.note.setVisible(False)
+        layout.addWidget(self.note)
+
+    def set_models(self, items) -> None:
+        """The models the background can come from: ``[(key, label)]``; the chosen one stays chosen
+        while it is in the list (else the first). No signal."""
+        chosen = self.combo.currentData()
+        self.combo.blockSignals(True)
+        self.combo.clear()
+        for key, label in items:
+            self.combo.addItem(label, key)
+        index = self.combo.findData(chosen) if chosen is not None else -1
+        self.combo.setCurrentIndex(index if index >= 0 else (0 if items else -1))
+        self.combo.setEnabled(self.check.isChecked() and bool(items))
+        self.check.setEnabled(bool(items) or self.check.isChecked())
+        self.combo.blockSignals(False)
+        self.check.setToolTip(self._tooltip if items else
+                              'No classification model with a background class in the model list')
+
+    def model(self):
+        """Key of the chosen model, or ``None`` (off)."""
+        return self.combo.currentData() if self.check.isChecked() else None
+
+    def set_state(self, on: bool, note: str = '') -> None:
+        """Show what the pipeline uses (``on`` False after a refusal turns the box off). No signal."""
+        self.check.blockSignals(True)
+        self.check.setChecked(on)
+        self.check.blockSignals(False)
+        self.combo.setEnabled(on and self.combo.count() > 0)
+        self.note.setText(note)
+        self.note.setVisible(bool(note))
+
+    def mask(self):
+        """The mean-input threshold, or ``None`` (off)."""
+        return float(self.mask_spin.value()) if self.mask_check.isChecked() else None
+
+    def set_mask(self, min_mean) -> None:
+        """Show ``min_mean`` (``None``: off; the value stays in the box). No signal."""
+        for widget in (self.mask_check, self.mask_spin):
+            widget.blockSignals(True)
+        self.mask_check.setChecked(min_mean is not None)
+        if min_mean is not None:
+            self.mask_spin.setValue(float(min_mean))
+        self.mask_spin.setEnabled(min_mean is not None)
+        for widget in (self.mask_check, self.mask_spin):
+            widget.blockSignals(False)
+
+    def _mask_edited(self, _=None) -> None:
+        self.mask_spin.setEnabled(self.mask_check.isChecked())
+        self.mask_changed.emit(self.mask())
+
+    def _edited(self, _=None) -> None:
+        self.combo.setEnabled(self.check.isChecked() and self.combo.count() > 0)
+        self.changed.emit(self.model())

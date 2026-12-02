@@ -14,7 +14,7 @@ artifact: :class:`HsiPackageClassifier` runs its own chain (SNV or a Savitzky-Go
 derivative, band selection, optional PCA, StandardScaler, Gaussian maximum likelihood) from the
 arrays ``hsi_package.load_package`` reads; :class:`HsiSvmClassifier` an RBF SVM after the same
 features, :class:`HsiLinearClassifier` an SGD or PLS-DA model (with or without PCA), folded
-into one linear map.
+into one linear map, :class:`HsiMlpClassifier` a multilayer perceptron (``MLPClassifier``).
 :func:`load_classifier` picks the class from the file.
 
 Binning is not done here: the frame workers bin raw frames exactly like the HSI acquisition
@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 #: category names (case-insensitive) of a joblib model's background class: NaN/inf pixels go there
 BACKGROUND_NAMES = ('bg', 'background')
 
+_L2_FLAT = 1e-6      # L2 normalization: a (derivative) norm below this share of the bands' norm is no spectrum
 _MLC_ROWS = 16        # slit pixels per parallel task of the MLC kernel (neighbours share the first guess)
 
 
@@ -232,6 +233,50 @@ def _resample(x, left, right, weight, out):
 _LINEAR_ROWS = 64     # slit pixels summed together by the linear kernel (that block of x stays in L1)
 
 
+@njit(parallel=True, cache=True, nogil=True)
+def _l2_rows(x, columns, tap_count, tap_index, taps, out):
+    """``out[r, b] = x[r, columns[b]] / |g|``: every row's training bands divided by the Euclidean norm
+    of ``g[j] = sum_t taps[j, t] * x[r, columns[tap_index[j, t]]]`` (the package's step before its L2
+    normalization, at every band: the first derivative, or the bands themselves). The derivative is
+    linear, so the derivative of this row is the L2-normalized derivative the model was trained on.
+    A row whose norm is not finite, or no more than ``_L2_FLAT`` of the norm of its bands (a
+    constant spectrum: a dead or saturated pixel, whose derivative is only float rounding, with no
+    direction to normalize), becomes NaN: no features, the classifiers' invalid pixel.
+    """
+    n = x.shape[0]
+    n_bands = columns.shape[0]
+    for r in prange(n):
+        size = 0.0
+        for b in range(n_bands):
+            size += x[r, columns[b]] * x[r, columns[b]]
+        squares = 0.0
+        for j in range(tap_count.shape[0]):
+            value = 0.0
+            for t in range(tap_count[j]):
+                value += taps[j, t] * x[r, columns[tap_index[j, t]]]
+            squares += value * value
+        norm = math.sqrt(squares)
+        if norm > _L2_FLAT * math.sqrt(size) and norm > 0.0 and norm != math.inf:   # False for NaN too
+            inverse = 1.0 / norm
+            for b in range(n_bands):
+                out[r, b] = x[r, columns[b]] * inverse
+        else:
+            for b in range(n_bands):
+                out[r, b] = math.nan
+
+
+def _row_taps(matrix: np.ndarray) -> tuple:
+    """``(tap_count, tap_index, taps)``: the non-zero entries of every row of ``matrix``."""
+    rows = [np.flatnonzero(row) for row in matrix]
+    count = np.array([row.size for row in rows], dtype=np.intp)
+    index = np.zeros((len(rows), max(int(count.max()), 1)), dtype=np.intp)
+    taps = np.zeros(index.shape, dtype=np.float64)
+    for j, row in enumerate(rows):
+        index[j, :row.size] = row
+        taps[j, :row.size] = matrix[j, row]
+    return count, index, taps
+
+
 @njit(cache=True, nogil=True)
 def _linear_classify(x, columns, weights, bias, class_ids, invalid, out):
     """``out[r] = class_ids[argmax_c(sum_b x[r, columns[b]] * weights[b, c] + bias[c])]`` (float32).
@@ -279,6 +324,100 @@ def _linear_classify(x, columns, weights, bias, class_ids, invalid, out):
                         best_s = s
                         best = c
             out[r0 + i] = class_ids[best]
+
+
+_MLP_ROWS = 16        # slit pixels per parallel task of the MLP kernel
+#: hidden-layer activations of the MLP kernel, by code (hsi_package.MLP_ACTIVATIONS)
+_MLP_ACTIVATION_CODES = {'relu': 0, 'tanh': 1, 'logistic': 2, 'identity': 3}
+
+
+@njit(parallel=True, fastmath={'reassoc', 'contract'}, cache=True, nogil=True)
+def _mlp_classify(x, columns, snv, first_w, first_b, rest_w, rest_b, w_start, b_start, widths, activation,
+                  class_ids, invalid, out):
+    """Class of every row of ``x`` by a multilayer perceptron (see :class:`HsiMlpClassifier`).
+
+    Per row: SNV over ``columns`` (population SD) if ``snv``, then the first layer
+    ``a = z @ first_w + first_b`` (the band selection / derivative, PCA and scaler are folded into
+    it: ``first_w`` is ``(bands, widths[0])``). Then for every further layer ``l``: the hidden
+    activation of ``a`` (code ``activation``: 0 relu, 1 tanh, 2 logistic, 3 identity), and
+    ``a = a @ W_l + b_l`` with ``W_l`` the ``(widths[l], widths[l + 1])`` row-major block of
+    ``rest_w`` at ``w_start[l]`` (``b_l`` of ``rest_b`` at ``b_start[l]``). The last ``a`` are the
+    output scores: the class is their arg max (numpy's: the first maximum, the first NaN), or with
+    one score the second class when it is > 0 (a two-class ``MLPClassifier``). A pixel without
+    SNV / not finite is fed z = 0 and gets ``invalid`` if that is >= 0. ``reassoc``/``contract``
+    only: NaN and infinity keep their meaning.
+    """
+    n = x.shape[0]
+    n_bands = columns.shape[0]
+    n_more = widths.shape[0] - 1
+    width = 0
+    for layer in range(widths.shape[0]):
+        width = max(width, widths[layer])
+    for task in prange((n + _MLP_ROWS - 1) // _MLP_ROWS):
+        a = np.empty(width, np.float32)
+        h = np.empty(width, np.float32)
+        for r in range(task * _MLP_ROWS, min(n, (task + 1) * _MLP_ROWS)):
+            valid = True
+            mean = 0.0
+            deviation = 1.0
+            if snv:
+                total = 0.0
+                for b in range(n_bands):
+                    total += x[r, columns[b]]
+                mean = total / n_bands
+                squares = 0.0
+                for b in range(n_bands):
+                    v = x[r, columns[b]] - mean
+                    squares += v * v
+                deviation = math.sqrt(squares / n_bands)
+                valid = deviation > 0.0 and deviation != math.inf       # False for 0, NaN, infinity
+            else:
+                for b in range(n_bands):
+                    if not math.isfinite(x[r, columns[b]]):
+                        valid = False
+            n_out = widths[0]
+            for j in range(n_out):
+                a[j] = first_b[j]
+            if valid:
+                for b in range(n_bands):
+                    v = np.float32((x[r, columns[b]] - mean) / deviation)
+                    for j in range(n_out):
+                        a[j] += v * first_w[b, j]
+            for layer in range(n_more):
+                n_in = widths[layer]
+                n_out = widths[layer + 1]
+                for i in range(n_in):
+                    if activation == 0:
+                        if a[i] < 0.0:
+                            a[i] = 0.0
+                    elif activation == 1:
+                        a[i] = math.tanh(a[i])
+                    elif activation == 2:
+                        a[i] = 1.0 / (1.0 + math.exp(-max(min(a[i], 80.0), -80.0)))
+                ws = w_start[layer]
+                bs = b_start[layer]
+                for j in range(n_out):
+                    h[j] = rest_b[bs + j]
+                for i in range(n_in):
+                    ai = a[i]
+                    row = ws + i * n_out
+                    for j in range(n_out):
+                        h[j] += ai * rest_w[row + j]
+                for j in range(n_out):
+                    a[j] = h[j]
+            best = 0
+            if n_out == 1:
+                best = 1 if a[0] > 0.0 else 0
+            elif not math.isnan(a[0]):
+                best_s = a[0]
+                for c in range(1, n_out):
+                    if math.isnan(a[c]):
+                        best = c
+                        break
+                    if a[c] > best_s:
+                        best_s = a[c]
+                        best = c
+            out[r] = class_ids[best] if valid or invalid < 0 else invalid
 
 
 class Resampled:
@@ -552,6 +691,8 @@ def load_classifier(model_artifact_path, mlc_reg_covar: float = 0.0) -> Pushbroo
             return HsiSvmClassifier(model_artifact_path, mlc_reg_covar, package=package)
         if package.linear is not None:
             return HsiLinearClassifier(model_artifact_path, mlc_reg_covar, package=package)
+        if package.mlp is not None:
+            return HsiMlpClassifier(model_artifact_path, mlc_reg_covar, package=package)
         return HsiPackageClassifier(model_artifact_path, mlc_reg_covar, package=package)
     return PushbroomLineClassifier(model_artifact_path)
 
@@ -589,6 +730,9 @@ class _HsiPackageBase(PushbroomLineClassifier):
         self.model_bands = package.selected.astype(np.intp)     # the bands the classifier itself uses
         self.W_fused = self.b_fused = None                     # not a linear model
         self._snv = package.snv
+        self._l2 = bool(getattr(package, 'l2', False))
+        if self._l2:                     # the norm is taken over the step before it, at every band
+            self._l2_taps = _row_taps(np.eye(self.n_bands) if package.derivative is None else package.derivative)
         self._invalid_class = np.uint8(package.background[0]) if package.background else None
         self._invalid_id = -1 if self._invalid_class is None else int(self._invalid_class)
         # features before the scaler, from the (SNV) spectrum z: z @ to_features.T + offset. Rows of the
@@ -613,6 +757,21 @@ class _HsiPackageBase(PushbroomLineClassifier):
                              "bands one to one (two model bands fall on the same input band): the input must "
                              "have the training data's spectral resolution")
         return columns, binding
+
+    def _inputs(self, binned: np.ndarray, columns) -> tuple[np.ndarray, np.ndarray]:
+        """``(spectra, columns)`` the preprocessing starts from: a resampled input on the training
+        bands; with the package's L2 normalization every pixel's training bands divided by the norm
+        of its (derivative) spectrum (see :func:`_l2_rows`), as an ``(n, B)`` array."""
+        if isinstance(columns, Resampled):
+            binned, columns = columns.apply(binned), self.selected_bands
+        if not self._l2:
+            return binned, columns
+        x = np.ascontiguousarray(binned)
+        if x.dtype not in (np.float32, np.float64):
+            x = x.astype(np.float32)
+        out = np.empty((x.shape[0], np.size(columns)), x.dtype)
+        _l2_rows(x, np.ascontiguousarray(columns, dtype=np.intp), *self._l2_taps, out)
+        return out, self.selected_bands
 
     def _spectra(self, binned: np.ndarray, columns: np.ndarray, dtype) -> tuple[np.ndarray, np.ndarray]:
         """``(z (n, B), valid (n,))``: the training bands of every pixel after SNV (if the package
@@ -721,8 +880,7 @@ class HsiPackageClassifier(_HsiPackageBase):
 
     def _scores(self, binned: np.ndarray, columns: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """``(scores (n, classes) float32, valid (n,) bool)``; an invalid pixel is scored as z = 0."""
-        if isinstance(columns, Resampled):
-            binned, columns = columns.apply(binned), self.selected_bands
+        binned, columns = self._inputs(binned, columns)
         n = binned.shape[0]
         n_classes = self._constants.size
         scores = np.empty((n, n_classes), np.float32)
@@ -746,8 +904,7 @@ class HsiPackageClassifier(_HsiPackageBase):
         Runs :func:`_mlc_classify`: the arg max of the scores :meth:`_scores` computes in full,
         without finishing the classes that have already lost (a test compares the two).
         """
-        if isinstance(columns, Resampled):
-            binned, columns = columns.apply(binned), self.selected_bands
+        binned, columns = self._inputs(binned, columns)
         x = np.ascontiguousarray(binned, dtype=np.float32)       # one compiled signature; no copy if float32
         out = np.empty(x.shape[0], np.uint8)
         _mlc_classify(x, np.ascontiguousarray(columns, dtype=np.intp), self._tap_count, self._tap_index, self._taps,
@@ -837,8 +994,7 @@ class HsiSvmClassifier(_HsiPackageBase):
 
     def _decisions(self, binned: np.ndarray, columns: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """``(decisions (n, class pairs) float64, valid (n,) bool)``; an invalid pixel is z = 0."""
-        if isinstance(columns, Resampled):
-            binned, columns = columns.apply(binned), self.selected_bands
+        binned, columns = self._inputs(binned, columns)
         n = binned.shape[0]
         decisions = np.empty((n, self._intercept.size))
         valid = np.empty(n, bool)
@@ -954,17 +1110,17 @@ class HsiLinearClassifier(_HsiPackageBase):
 
     def _package_scores(self, binned: np.ndarray, columns) -> tuple[np.ndarray, np.ndarray]:
         """``(scores (n, classes) float64, valid (n,))`` through the (SNV) spectra; offline use."""
-        if isinstance(columns, Resampled):
-            binned, columns = columns.apply(binned), self.selected_bands
+        binned, columns = self._inputs(binned, columns)
         z, good = self._spectra(binned, columns, np.float64)
         return z @ self._weights64 + self._bias64, good
 
     def predict(self, binned: np.ndarray, columns: np.ndarray) -> np.ndarray:
         """Class id (uint8) of every slit pixel of one ``(slit, n_bins)`` frame."""
-        if not self._snv:
+        if not self._snv and not self._l2:
             return super().predict(binned, columns)            # one numba call with the folded weights
-        if isinstance(columns, Resampled):
-            binned, columns = columns.apply(binned), self.selected_bands
+        binned, columns = self._inputs(binned, columns)
+        if not self._snv:
+            return super().predict(binned, columns)            # L2-normalized rows, then the folded weights
         z, good = self._spectra(binned, columns, np.float32)
         ids = self._class_ids[(z @ self.W_fused + self.b_fused).argmax(axis=1)]
         if self._invalid_class is not None and not good.all():
@@ -1017,11 +1173,102 @@ class HsiLinearClassifier(_HsiPackageBase):
         return ids, confidence
 
 
+class HsiMlpClassifier(_HsiPackageBase):
+    """A multilayer perceptron trained in HSI MLOps (``sklearn.neural_network.MLPClassifier``
+    in a ``.hsipkg``).
+
+    Per slit pixel the package's preprocessing (SNV or the Savitzky-Golay first derivative), its
+    selected bands, optional PCA and StandardScaler give the features ``f``; then the hidden layers
+    ``h = act(h @ W + b)`` and the output layer's scores; the class is ``MLPClassifier.predict``
+    (``hsi_package.MlpModel``). Everything before the first hidden layer is linear, so it is
+    folded into that layer's weights: ``(bands, units)``, the same cost per band as an MLC with as
+    many features as the first layer has units. :func:`_mlp_classify` runs a line in one call
+    (numba, no BLAS, no GIL), in float32 (a class changes only where two scores tie to ~1e-5).
+
+    A pixel without features (see :class:`HsiPackageClassifier`) gets the package's background
+    class (else the class of z = 0) and confidence 0. ``mlc_reg_covar`` does not apply.
+    Read-only after construction (workers share it).
+    """
+
+    def __init__(self, model_artifact_path, mlc_reg_covar: float = 0.0, package=None) -> None:
+        """``package``: the already loaded ``hsi_package.HsiPackage`` of the file (else it is loaded)."""
+        to_features, offset = self._setup(model_artifact_path, mlc_reg_covar, package)
+        package = self.package
+        mlp = package.mlp
+        if mlp is None:
+            raise ValueError(f"{self.path}: {package.algorithm} package, not an MLP (use load_classifier)")
+        # f = z @ affine + shift: the selected bands (or their derivative, or PCA scores) through the scaler
+        self._affine = np.ascontiguousarray((to_features / package.scaler_scale[:, None]).T)          # (B, F)
+        self._shift = (offset - package.scaler_mean) / package.scaler_scale
+        first_w = self._affine @ mlp.coefs[0]                                                         # (B, H1)
+        first_b = self._shift @ mlp.coefs[0] + mlp.intercepts[0]
+        self._first_w = np.ascontiguousarray(first_w, dtype=np.float32)
+        self._first_b = np.ascontiguousarray(first_b, dtype=np.float32)
+        rest = mlp.coefs[1:]
+        self._rest_w = (np.concatenate([w.ravel() for w in rest]) if rest else np.zeros(1)).astype(np.float32)
+        self._rest_b = (np.concatenate(mlp.intercepts[1:]) if rest else np.zeros(1)).astype(np.float32)
+        self._w_start = np.concatenate([[0], np.cumsum([w.size for w in rest])])[:max(len(rest), 1)].astype(np.intp)
+        self._b_start = np.concatenate([[0], np.cumsum([b.size for b in mlp.intercepts[1:]])])[
+            :max(len(rest), 1)].astype(np.intp)
+        self._widths = np.array([w.shape[1] for w in mlp.coefs], dtype=np.intp)
+        self._activation = _MLP_ACTIVATION_CODES[mlp.activation]
+        # compile (or load from the Numba cache) now, not on the first camera line
+        self.predict(np.zeros((1, self.n_bands), np.float32), self.selected_bands)
+        _resample(np.zeros((1, 2), np.float32), np.zeros(1, np.intp), np.ones(1, np.intp), np.zeros(1, np.float32),
+                  np.empty((1, 1), np.float32))
+
+    @property
+    def chain(self) -> str:
+        if not self.mlc_reg_covar:
+            return self.package.chain
+        return f"{self.package.chain} (model.mlc_reg_covar {self.mlc_reg_covar:g} ignored: not an MLC)"
+
+    def features(self, binned: np.ndarray, columns) -> tuple[np.ndarray, np.ndarray]:
+        """``(scaled features (n, F) float64, valid (n,))`` the MLP is given; offline use."""
+        binned, columns = self._inputs(binned, columns)
+        z, good = self._spectra(binned, columns, np.float64)
+        with np.errstate(over='ignore', invalid='ignore'):
+            return z @ self._affine + self._shift, good
+
+    def predict(self, binned: np.ndarray, columns: np.ndarray) -> np.ndarray:
+        """Class id (uint8) of every slit pixel of one ``(slit, n_bins)`` frame (``MLPClassifier.predict``)."""
+        binned, columns = self._inputs(binned, columns)
+        x = np.ascontiguousarray(binned, dtype=np.float32)       # one compiled signature; no copy if float32
+        out = np.empty(x.shape[0], np.uint8)
+        _mlp_classify(x, np.ascontiguousarray(columns, dtype=np.intp), self._snv, self._first_w, self._first_b,
+                      self._rest_w, self._rest_b, self._w_start, self._b_start, self._widths, self._activation,
+                      self._class_ids, self._invalid_id, out)
+        return out
+
+    def probabilities(self, binned: np.ndarray, columns: np.ndarray) -> np.ndarray:
+        """``(n, classes)`` ``MLPClassifier.predict_proba`` (float64); offline checks only."""
+        features, _ = self.features(binned, columns)
+        return self.package.mlp.probabilities(features)
+
+    def predict_confidence(self, binned: np.ndarray, columns: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """``(class ids, confidence)``: the class of ``MLPClassifier.predict`` (float64) and its
+        ``predict_proba`` (softmax of the output layer; trained with log loss, not calibrated
+        further). Invalid pixels get 0."""
+        from hsi_package import mlp_probabilities
+        features, good = self.features(binned, columns)
+        scores = self.package.mlp.scores(features)
+        winner = (scores[:, 0] > 0).astype(np.intp) if scores.shape[1] == 1 else scores.argmax(axis=1)
+        probability = mlp_probabilities(scores)
+        confidence = probability[np.arange(winner.size), winner].astype(np.float32)
+        confidence[~np.isfinite(confidence)] = 0.0
+        ids = self._class_ids[winner]
+        if not good.all():
+            confidence[~good] = 0.0
+            if self._invalid_class is not None:
+                ids[~good] = self._invalid_class
+        return ids, confidence
+
+
 class HsiRegressor(_HsiPackageBase):
     """A regression package (``task_type`` "regression", e.g. moisture): one value per slit pixel.
 
     The chain after the preprocessing is linear (band selection or the Savitzky-Golay first
-    derivative, optional PCA, StandardScaler, then a PLSR / Ridge / LinearRegression response), so it
+    derivative, optional PCA, StandardScaler, then a PLSR / Ridge / LinearRegression / MLE response), so it
     folds into one weight per training band and a bias: ``y = z @ w + b`` with ``z`` the spectrum
     (after SNV if the package uses it). The engines of ``regression_engines`` run it (CPU kernel,
     CuPy, OpenCV CUDA); the worker passes its own :class:`regression_engines.RegressionRuntime`.
@@ -1069,8 +1316,7 @@ class HsiRegressor(_HsiPackageBase):
 
     def predict_values(self, binned: np.ndarray, columns, runtime=None) -> tuple[np.ndarray, np.ndarray]:
         """``(values (n,) float32, object (n,) bool)`` of one ``(slit, n_bins)`` frame; NaN off objects."""
-        if isinstance(columns, Resampled):
-            binned, columns = columns.apply(binned), self.selected_bands
+        binned, columns = self._inputs(binned, columns)
         values, means, valid = (runtime or self._cpu).predict(binned, columns, self._weights64, self._bias,
                                                               self._snv)
         threshold = self.object_min_mean
@@ -1101,6 +1347,52 @@ class HsiRegressor(_HsiPackageBase):
             valid &= means >= self.object_min_mean
         values[~valid] = np.nan
         return values, valid
+
+
+def background_class_ids(classifier) -> np.ndarray:
+    """Class ids (uint8) a classification model calls background: the ones its package marks as
+    background, and those named ``bg`` / ``background``. ``ValueError`` when it has none, or when it
+    is not a classification model."""
+    if getattr(classifier, 'task', 'classification') != 'classification':
+        raise ValueError(f"{getattr(classifier, 'path', classifier)} predicts values, not classes: it cannot "
+                         "tell background from objects")
+    ids = set()
+    package = getattr(classifier, 'package', None)
+    if package is not None:
+        ids.update(int(c) for c in getattr(package, 'background', ()))
+    for cid, name in (getattr(classifier, 'category_names', None) or {}).items():
+        if str(name).strip().lower() in BACKGROUND_NAMES:
+            ids.add(int(cid))
+    if not ids:
+        raise ValueError(f"{getattr(classifier, 'path', classifier)} has no background class (marked as background "
+                         f"by its package, or named {' / '.join(BACKGROUND_NAMES)})")
+    return np.array(sorted(ids), dtype=np.uint8)
+
+
+class BackgroundMask:
+    """Objects from a classification model: every pixel that model does not call background
+    (:func:`background_class_ids`) is an object; the running model (a regression or another
+    classifier) only keeps those. ``columns`` are the model's binding to every plan of the pipeline
+    (``classifier.bind``); ``cut_id`` the class a classification model's cut-out pixel gets (set
+    by ``Pipeline.set_background_model``). Read-only once set: workers share it."""
+
+    def __init__(self, classifier, columns: list, cut_id: int = 254) -> None:
+        self.classifier = classifier
+        self.columns = list(columns)
+        self.cut_id = int(cut_id)
+        self.background_ids = background_class_ids(classifier)
+        names = getattr(classifier, 'category_names', {}) or {}
+        self.background_names = [str(names.get(int(c), int(c))) for c in self.background_ids]
+
+    @property
+    def path(self) -> str:
+        return str(getattr(self.classifier, 'path', ''))
+
+    def objects(self, x: np.ndarray, source: int = 0) -> np.ndarray:
+        """``(n,)`` bool: True where the classifier gives the ``(n, bands)`` model input of plan
+        ``source`` a class that is not background."""
+        ids = self.classifier.predict(x, self.columns[source])
+        return ~np.isin(ids, self.background_ids)
 
 
 class SpeedTestClassifier(PushbroomLineClassifier):

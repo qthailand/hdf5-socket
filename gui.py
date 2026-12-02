@@ -27,28 +27,30 @@ from pathlib import Path
 import numpy as np
 from PyQt5.QtCore import QEvent, QPointF, QSettings, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
-from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QFrame, QGridLayout, QScrollArea, QSpinBox,
+from PyQt5.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QFrame, QGridLayout, QScrollArea, QSpinBox,
                              QStackedWidget, QTabWidget, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton,
                              QSizePolicy, QSplitter, QVBoxLayout, QWidget)
 
 from focus import edge_contrast
-from inference_engine import Resampled
+from inference_engine import Resampled, background_class_ids
 from modules.compute_runtime import get_compute_capabilities, initialize_compute
 from modules.sharpness import sharpness_score
 from model_catalog import scan_models, session_entry
-from pipeline import LOST_CLASS, build_pipeline
+from pipeline import CUT_CLASS, LOST_CLASS, build_pipeline
 from pipeline_overview import (calibration_files, describe, flatfield_state, input_text, next_steps, slit_profiles,
                                status_items)
 from quick_model import LabelSet
-from regression import (BACKGROUND_CODE, colour_hex, histogram_quantiles, objects as find_objects,
-                        summary as value_summary, value_lut)
+from regression import (BACKGROUND_CODE, COLORMAPS, canonical_colormap, colormap_name, colour_hex,
+                        histogram_quantiles, objects as find_objects, summary as value_summary, value_lut)
 from sim_config import load_config, parse_set_overrides
 from themes import apply_theme, make_panel, repolish, set_accent, use_dark_title_bar
 from utils import generate_tab10_lut
+from widgets.background_model_box import BackgroundModelBox
 from widgets.class_legend_widget import ClassLegendWidget
 from widgets.composition_widget import CompositionWidget
 from widgets.focus_panel import FocusPanel
-from widgets.model_selector import ModelSelector
+from widgets.collapsible_splitter import CollapsedBar, GripSplitter
+from widgets.model_selector import ModelSelector, display_name
 from widgets.performance_panel import PerformancePanel, ThroughputStrip
 from widgets.line_plot import LinePlot, RangeBar
 from widgets.pipeline_view import PipelineView, drop_widget as _drop
@@ -56,6 +58,7 @@ from widgets.reflectance_dialog import ReflectanceDialog
 from widgets.regression_panel import ColorBar, RegressionPanel
 from widgets.sensor_dialog import SensorDialog, SensorForm
 from widgets.spectrum_panel import SpectrumPanel, TrainingBand
+from widgets.temperature_peek import RANGES as TEMPERATURE_RANGES, TemperaturePeek, reference_band, show_window
 
 #: binned lines kept before Flat-field/Reflectance while the calibration dialog is open
 CALIBRATION_LINES = 256
@@ -88,6 +91,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         self._session_models: list = []            # classifiers trained in this session
         self._quick_number = 0
         self._scanned_entries: list = []           # the model files of the last scan
+        self._background_entries: dict = {}        # key -> (entry, label): models with a background class
         self._live = config.live_camera
         self.setWindowTitle("HSI Industrial Scanner — " +
                             ("live camera" if self._live else "pushbroom simulation"))
@@ -131,12 +135,18 @@ class PushbroomScannerMainWindow(QMainWindow):
         self.regression_panel.reset_requested.connect(
             lambda: self._pipeline.reset_counts(getattr(self, '_count_delay', 0)))
         self.regression_panel.display_range_changed.connect(self._on_display_range_changed)
+        self.regression_panel.colormap_changed.connect(self._on_colormap_changed)
+        self.color_bar.clicked.connect(self._next_colormap)
         self.regression_panel.object_mask_changed.connect(self._on_object_mask_changed)
+        self.regression_panel.background_model_changed.connect(lambda _key: self._apply_background_model())
+        self.class_background.changed.connect(lambda _key: self._apply_background_model())
+        self.class_background.mask_changed.connect(self._on_class_object_mask_changed)
         self.regression_panel.auto_range_requested.connect(self._auto_display_range)
         self._setup_backend_selector()
         self._restore_steps()
         self._setup_step_switches()
         self._build_sensor_form()
+        self._show_camera_temperature()
         self._setup_fps_control()
         self._forget_previous_counts()
         self._info_label.setText(self._plan_text())
@@ -275,6 +285,9 @@ class PushbroomScannerMainWindow(QMainWindow):
         bottom.setContentsMargins(0, 0, 0, 0)
         bottom.setSpacing(8)
         self.throughput_strip = ThroughputStrip()        # FPS / throughput, always visible
+        self._temperature_peek = TemperaturePeek(self)   # graph above the CAMERA TEMP card (floats)
+        self._temperature_peek.closed.connect(lambda: self.throughput_strip.temperature.set_open(False))
+        self.throughput_strip.temperature.clicked.connect(self._toggle_temperature_peek)
 
         # Simulated camera line rate, changed while running (0 = as fast as the chain takes).
         camera_row = QHBoxLayout()
@@ -343,7 +356,7 @@ class PushbroomScannerMainWindow(QMainWindow):
 
         # Operation keeps the existing belt map above the model-reference spectrum.
         # Technical previews and settings live on their own workspace.
-        self._splitter = QSplitter(Qt.Vertical)
+        self._splitter = GripSplitter(Qt.Vertical)
         self._splitter.setObjectName("mainSplitter")
         self._splitter.setChildrenCollapsible(False)
         for widget in (self._canvas_label, self.spectrum_panel):
@@ -353,6 +366,12 @@ class PushbroomScannerMainWindow(QMainWindow):
             self._splitter.setStretchFactor(index, stretch)
         self._splitter.setHandleWidth(8)
         self._splitter.splitterMoved.connect(lambda *_: self._sync_spectrum_button())
+        self._splitter.handle_double_clicked.connect(lambda _index: self._spectrum_button.toggle())
+        self._splitter.handle(1).setToolTip("Drag down or double-click to close the spectrum preview")
+        # stands for the closed spectrum pane at the bottom: a click or a drag up opens it again
+        self._spectrum_bar = CollapsedBar("Spectrum", "Spectrum preview is closed: click or drag up to open it")
+        self._spectrum_bar.setVisible(False)
+        self._spectrum_bar.open_requested.connect(lambda: self._spectrum_button.setChecked(True))
         self._raw_label.setMinimumHeight(40)
         self._canvas_label.setMinimumHeight(160)
         self.spectrum_panel.setMinimumHeight(180)
@@ -365,10 +384,21 @@ class PushbroomScannerMainWindow(QMainWindow):
         self.color_bar.setVisible(False)
         left.addWidget(self.color_bar)
         left.addWidget(self._splitter)
+        left.addWidget(self._spectrum_bar)
 
         # Keep the existing statistics; performance charts have their own Diagnostics workspace.
         self.class_legend_widget = ClassLegendWidget()
-        # Model tiles below the class key (Materials tab): one click switches the running model.
+        # Belt cut out with a classification model's background class, then the model tiles below the
+        # class key (Materials tab): one click switches the running model.
+        self.class_background = BackgroundModelBox(
+            'Pixels this classification model calls background are belt, whatever the running model says: '
+            'they get the running model\'s background class (black, not counted as a material), or no class '
+            'when it has none.\nRuns on every line beside the running model; with the object mask on as well, '
+            'a pixel either one calls belt is belt.',
+            'Pixels whose mean of the model input bands is below this value are belt: they get the running '
+            'model\'s background class (black, not counted as a material), or no class when it has none.\n'
+            'Off: the model decides every pixel.', title='BACKGROUND CUT')
+        self.class_legend_widget.add_section(self.class_background)
         self.model_selector = ModelSelector()
         self.class_legend_widget.add_section(self.model_selector)
         self.composition_widget = CompositionWidget()
@@ -385,6 +415,8 @@ class PushbroomScannerMainWindow(QMainWindow):
         self._side_tabs.addTab(self.regression_panel, "Prediction")
         self._side_tabs.setTabVisible(self._side_tabs.indexOf(self.regression_panel), False)
         self._regression = None                    # the regression model shown (None: classes)
+        # colour map of value maps (regression.COLORMAPS, '_r' = reversed), remembered between runs
+        self._cmap = canonical_colormap(self._settings().value(self._COLORMAP_KEY, ''))
         self._display_ranges: dict = {}            # model path -> colour range chosen by the operator
         self._side_tabs.setMinimumWidth(300)
         left.setContentsMargins(0, 0, 0, 0)
@@ -444,6 +476,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         self._workspace.addTab(self._operation_page, "Operation")
         self._workspace.addTab(self._setup_page, "Setup && Calibration")
         self._workspace.addTab(diagnostic_scroll, "Diagnostics")
+        self._workspace.currentChanged.connect(lambda _i: self._temperature_peek.close_peek())
 
         main = QVBoxLayout()
         main.setContentsMargins(10, 10, 10, 10)
@@ -495,14 +528,37 @@ class PushbroomScannerMainWindow(QMainWindow):
         setup.addWidget(self._next_frame)
 
         # sensor: spectrogram + focus aid, camera values, peak signal, temperature over time
+        # The frame (top) and the settings + temperature (bottom) share a splitter: drag the handle, or
+        # double-click it, to shrink or close the frame.
         self._sensor_page = QWidget()
-        sensor = QVBoxLayout(self._sensor_page)
-        sensor.setContentsMargins(0, 0, 0, 0)
-        sensor.setSpacing(6)
-        sensor.addWidget(self._preview_row, stretch=3)
+        page = QVBoxLayout(self._sensor_page)
+        page.setContentsMargins(0, 0, 0, 0)
+        self._sensor_splitter = GripSplitter(Qt.Vertical)
+        self._sensor_splitter.setObjectName("sensorSplitter")
+        self._sensor_splitter.setHandleWidth(8)
+        page.addWidget(self._sensor_splitter)
+        top = QWidget()
+        frame = QVBoxLayout(top)
+        frame.setContentsMargins(0, 0, 0, 0)
+        frame.setSpacing(6)
+        frame.addWidget(self._preview_row, stretch=1)
         self._peak_label = QLabel('')
         self._peak_label.setObjectName('rowSource')
-        sensor.addWidget(self._peak_label)
+        frame.addWidget(self._peak_label)
+        bottom = QWidget()
+        sensor = QVBoxLayout(bottom)
+        sensor.setContentsMargins(0, 0, 0, 0)
+        sensor.setSpacing(6)
+        self._sensor_splitter.addWidget(top)
+        self._sensor_splitter.addWidget(bottom)
+        self._sensor_splitter.setCollapsible(0, True)
+        self._sensor_splitter.setCollapsible(1, False)
+        self._sensor_splitter.setStretchFactor(0, 3)
+        self._sensor_splitter.setStretchFactor(1, 2)
+        self._sensor_frame_height = None                  # the frame's height before it was closed
+        self._sensor_splitter.handle_double_clicked.connect(lambda _index: self._toggle_sensor_frame())
+        self._sensor_splitter.handle(1).setToolTip("Drag to resize the camera frame; drag up or double-click "
+                                                   "to close it (double-click again to open)")
         self._sensor_form_box = QVBoxLayout()
         self._sensor_form = None
         sensor.addLayout(self._sensor_form_box)
@@ -514,14 +570,25 @@ class PushbroomScannerMainWindow(QMainWindow):
         self._temperature_note.setObjectName('rowSource')
         head = QHBoxLayout()
         head.addWidget(caption)
+        self._temperature_span = TEMPERATURE_RANGES[0][1]
+        self.temperature_range_buttons = []
+        group = QButtonGroup(self._sensor_page)
+        for label, span in TEMPERATURE_RANGES:               # the same windows as the CAMERA TEMP graph
+            button = QPushButton(label)
+            button.setObjectName('segmentButton')
+            button.setCheckable(True)
+            button.setChecked(span == self._temperature_span)
+            button.clicked.connect(lambda _=False, s=span: self._set_temperature_span(s))
+            group.addButton(button)
+            self.temperature_range_buttons.append(button)
+            head.addWidget(button)
         head.addStretch()
         head.addWidget(self._temperature_note)
         head.addWidget(self._temperature_value)
         sensor.addLayout(head)
-        self.temperature_plot = LinePlot('°C', x_format=lambda x: 'now' if abs(x) < 0.5 else f"{-x:.0f} min ago")
+        self.temperature_plot = LinePlot('°C')
         self.temperature_plot.y_min_span = 2.0
-        self.temperature_plot.setMinimumHeight(110)
-        self.temperature_plot.setMaximumHeight(200)
+        self.temperature_plot.setMinimumHeight(110)       # takes the height the splitter leaves it
         sensor.addWidget(self.temperature_plot, stretch=1)
 
         # flat-field / reflectance: brightness along the slit
@@ -686,25 +753,92 @@ class PushbroomScannerMainWindow(QMainWindow):
         if not self._temperature_history or now - self._temperature_history[-1][0] >= self._TEMPERATURE_PERIOD_S - 0.5:
             self._temperature_history.append((now, float(value)))
 
+    def _temperature_context(self, snapshot=None) -> dict:
+        """What the CAMERA TEMP card and its graph show: the newest reading (live) or the recorded
+        one (playback), the cooler of the camera, the reflectance calibration band."""
+        plan = self._pipeline.plans[0]
+        made = getattr(plan, 'reflectance_temperature_c', None)
+        limit = getattr(plan, 'reflectance_max_dtemp_c', 0.0) or 0.0
+        cooling = (getattr(self._pipeline.sources[0], 'cooling', None) or {}) if self._live else {}
+        if self._live:
+            value = getattr(snapshot, 'sensor_temperature_c', None) if snapshot is not None else None
+            if value is None and self._temperature_history:
+                value = self._temperature_history[-1][1]
+        else:
+            value = getattr(plan, 'temperature_c', None)
+        target = cooling.get('target_c') if cooling.get('target_c') is not None else cooling.get('requested')
+        return {'value': value, 'cooling': cooling, 'recorded': not self._live and value is not None,
+                'reference': (made, limit) if made is not None and limit else None,
+                'target': target if cooling.get('requested') is not None else None}
+
+    def _show_camera_temperature(self, snapshot=None) -> None:
+        """CAMERA TEMP card; its graph too while open (about once a second)."""
+        ctx = self._temperature_context(snapshot)
+        card = self.throughput_strip.temperature
+        card.show_temperature(ctx['value'], ctx['cooling'], ctx['reference'], ctx['recorded'])
+        peek = self._temperature_peek
+        now = time.monotonic()
+        if peek.isVisible() and now - getattr(self, '_peek_drawn', 0.0) >= 1.0:
+            self._peek_drawn = now
+            self._feed_temperature_peek(ctx)
+
+    def _feed_temperature_peek(self, ctx: dict) -> None:
+        card = self.throughput_strip.temperature
+        self._temperature_peek.status_label.setToolTip(card.words)
+        status = card.short
+        if self._live:
+            message = 'no reading yet (the camera is read every 10 s while it streams)'
+        else:
+            message = ('file playback: no live readings; recorded at ' +
+                       (f"{ctx['value']:.1f} °C" if ctx['value'] is not None else 'an unknown temperature'))
+        metadata = getattr(self._pipeline.sources[0], 'metadata', None) or {}
+        model, serial = metadata.get('camera_model'), metadata.get('camera_serial')
+        camera = ' '.join(str(part) for part in (model, f"(S/N {serial})" if serial else None) if part)
+        self._temperature_peek.set_data(self._temperature_history, ctx['target'], ctx['reference'],
+                                        status.strip(), message, camera=camera)
+
+    def _set_temperature_span(self, span_s: float) -> None:
+        """Sensor page: the time window of the temperature graph (10 min / 1 h / 24 h)."""
+        self._temperature_span = float(span_s)
+        for button, (_, span) in zip(self.temperature_range_buttons, TEMPERATURE_RANGES):
+            button.setChecked(span == self._temperature_span)
+        self._refresh_workspace()
+
+    def _toggle_temperature_peek(self) -> None:
+        """Click on the CAMERA TEMP card: open / close the temperature graph above it."""
+        peek, card = self._temperature_peek, self.throughput_strip.temperature
+        if peek.isVisible():
+            peek.close_peek()
+            return
+        ctx = self._temperature_context(self._last_snapshot)
+        card.show_temperature(ctx['value'], ctx['cooling'], ctx['reference'], ctx['recorded'])
+        self._feed_temperature_peek(ctx)
+        peek.open_over(card)
+        card.set_open(True)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        peek = getattr(self, '_temperature_peek', None)
+        if peek is not None and peek.isVisible():
+            peek.place(self.throughput_strip.temperature)
+
     def _refresh_workspace(self) -> None:
         """The visible workspace page and the calibration file list."""
         page = self._work_stack.currentWidget()
         plan = self._pipeline.plans[0]
         if page is self._sensor_page:
             history = list(self._temperature_history)
-            band = None
             made = getattr(plan, 'reflectance_temperature_c', None)
             limit = getattr(plan, 'reflectance_max_dtemp_c', 0.0) or 0.0
-            if made is not None and limit:
-                band = (made - limit, made + limit, 'success', f"reflectance made at {made:.1f} °C ± {limit:g}")
             now = time.time()
             if self._live:
                 message = 'waiting for the first reading (every 10 s)' if not history else ''
             else:
                 message = ('file playback: recorded at ' + (f"{plan.temperature_c:.1f} °C" if plan.temperature_c
                                                             is not None else 'unknown temperature'))
-            series = [('sensor', [(t - now) / 60.0 for t, _ in history], [v for _, v in history], 'accent', False)]
-            self.temperature_plot.set_series(series, band, message)
+            target = self._temperature_context()['target'] if self._live else None
+            show_window(self.temperature_plot, history, self._temperature_span, now, target,
+                        reference_band((made, limit)), message)
             latest = history[-1] if history else None
             if latest is None and not self._live and plan.temperature_c is not None:
                 latest = (None, float(plan.temperature_c))
@@ -877,11 +1011,31 @@ class PushbroomScannerMainWindow(QMainWindow):
     _LAYOUT_KEY = "operation_splitter_v2"
     _SIDE_LAYOUT_KEY = "operation_side_v2"
     _FOCUS_KEY = "focus_panel_visible"
+    _COLORMAP_KEY = "value_colormap"
     _SPECTRUM_KEY = "operation_spectrum_visible_v2"
 
+    _SENSOR_LAYOUT_KEY = "sensor_splitter_v1"
+
     def _preview_collapsed(self) -> bool:
-        """Technical camera preview is rendered only on its visible workspace."""
-        return not self._raw_label.isVisible()
+        """Technical camera preview is rendered only on its visible workspace (and not when the
+        Sensor page's frame pane is closed)."""
+        return not self._raw_label.isVisible() or self._sensor_frame_closed()
+
+    def _sensor_frame_closed(self) -> bool:
+        return self._sensor_splitter.sizes()[0] == 0 and sum(self._sensor_splitter.sizes()) > 0
+
+    def _toggle_sensor_frame(self) -> None:
+        """Double-click on the Sensor page's handle: close the camera frame, or open it again."""
+        sizes = self._sensor_splitter.sizes()
+        total = sum(sizes)
+        if total == 0:
+            return
+        if sizes[0] > 0:
+            self._sensor_frame_height = sizes[0]
+            self._sensor_splitter.setSizes([0, total])
+        else:
+            frame = self._sensor_frame_height or total * 3 // 5
+            self._sensor_splitter.setSizes([frame, max(0, total - frame)])
 
     def _set_preview_visible(self, visible: bool) -> None:
         self._raw_label.setVisible(visible)
@@ -902,6 +1056,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         if not visible and spectrum:
             self._spectrum_height = spectrum
         self.spectrum_panel.setVisible(visible)
+        self._spectrum_bar.setVisible(not visible)
         if visible:
             total = canvas + spectrum
             height = self._spectrum_height or max(self.spectrum_panel.minimumHeight(), total // 3)
@@ -943,6 +1098,9 @@ class PushbroomScannerMainWindow(QMainWindow):
     def _sync_spectrum_button(self) -> None:
         """Dragging the spectrum closed also releases its history buffer."""
         visible = self._splitter.sizes()[1] > 0 and not self.spectrum_panel.isHidden()
+        if self._spectrum_button.isChecked() and not visible:
+            self._spectrum_button.setChecked(False)        # dragged shut: closed like the button closes it
+            return
         if self._spectrum_button.isChecked() != visible:
             self._spectrum_button.blockSignals(True)
             self._spectrum_button.setChecked(visible)
@@ -978,6 +1136,9 @@ class PushbroomScannerMainWindow(QMainWindow):
         restored = state is not None and self._splitter.restoreState(state)
         side_state = self._settings().value(self._SIDE_LAYOUT_KEY)
         side_restored = side_state is not None and self._side_splitter.restoreState(side_state)
+        sensor_state = self._settings().value(self._SENSOR_LAYOUT_KEY)
+        if sensor_state is not None:
+            self._sensor_splitter.restoreState(sensor_state)
         focus = self._settings().value(self._FOCUS_KEY, True)
         self._focus_button.setChecked(focus not in (False, 'false', '0', 0))
         spectrum = self._settings().value(self._SPECTRUM_KEY, True)
@@ -1007,6 +1168,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         settings = self._settings()
         settings.setValue(self._LAYOUT_KEY, self._splitter.saveState())
         settings.setValue(self._SIDE_LAYOUT_KEY, self._side_splitter.saveState())
+        settings.setValue(self._SENSOR_LAYOUT_KEY, self._sensor_splitter.saveState())
         settings.setValue(self._FOCUS_KEY, self._focus_button.isChecked())
         settings.setValue(self._SPECTRUM_KEY, self._spectrum_button.isChecked())
 
@@ -1402,6 +1564,19 @@ class PushbroomScannerMainWindow(QMainWindow):
         session = [session_entry(c, self.config, self._pipeline.plans) for c in self._session_models]
         self.model_selector.set_entries(self._scanned_entries + session)
         self._select_current_model()
+        self._background_entries = {}
+        for entry in self._scanned_entries + session:
+            if not entry.usable or entry.classifier is None:
+                continue
+            try:
+                background_class_ids(entry.classifier)
+            except ValueError:
+                continue                               # a regression, or no background class
+            self._background_entries[str(entry.path)] = (entry, display_name(entry.path))
+        items = [(key, label) for key, (_, label) in self._background_entries.items()]
+        self.regression_panel.set_background_models(items)
+        self.class_background.set_models(items)
+        self._apply_background_model()
 
     def _open_quick_model_dialog(self) -> None:
         """Train…: label the newest lines, train a session model (see widgets/quick_model_dialog.py)."""
@@ -1448,6 +1623,7 @@ class PushbroomScannerMainWindow(QMainWindow):
             return
         try:
             generation = self._pipeline.set_classifier(entry.classifier)
+            self._apply_background_model(entry.classifier)        # the panel's choice goes on with the model
         except ValueError as exc:                      # the input changed since the scan
             logger.warning("Model %s not used: %s", entry.path, exc)
             QMessageBox.warning(self, "Model", f"{entry.path.name} does not fit the current input:\n{exc}")
@@ -1483,12 +1659,17 @@ class PushbroomScannerMainWindow(QMainWindow):
         for cid, name in classifier.category_names.items():
             if str(name).casefold() in hidden and int(cid) not in colors and 0 <= int(cid) < 255:
                 self._lut[int(cid)] = (0, 0, 0)
+        if CUT_CLASS not in np.asarray(classifier.classes_, dtype=np.int64):
+            self._lut[CUT_CLASS] = (0, 0, 0)        # cut out by the background model: belt, no class
         self._show_training_spectra(classifier)
         self.class_legend_widget.setup_classes_from_model(
             category_names=classifier.category_names, lut=self._lut, classes=classifier.classes_,
             hidden=self.config.display.hidden_classes)
         self._prev_counts = np.zeros(256, np.int64)
         self._prev_counted_lines = 0
+        self._apply_background_model(classifier)     # also after a pipeline restart (sensor settings)
+        if self._pipeline.object_min_mean != self.class_background.mask():
+            self._on_class_object_mask_changed(self.class_background.mask())
 
     # ------------------------------------------------------------------- regression display ---
 
@@ -1499,7 +1680,9 @@ class PushbroomScannerMainWindow(QMainWindow):
         """A regression model (``task == 'regression'``): value colours, colour bar, the Prediction tab."""
         self._regression = model
         display = self._regression_display_range(model)
-        self._lut = value_lut(model.value_range, display)
+        self._lut = value_lut(model.value_range, display, cmap=self._cmap)
+        self.color_bar.set_colormap(self._cmap)
+        self.regression_panel.set_colormap(self._cmap)
         self.color_bar.set_scale(model.target.label, display, model.value_range)
         self.color_bar.setVisible(True)
         self.regression_panel.setup(model.target, model.value_range, display, model.object_min_mean)
@@ -1517,6 +1700,7 @@ class PushbroomScannerMainWindow(QMainWindow):
                                       "New lines enter the RAW zone on the right (grey) and continue into the "
                                       "PREDICTED zone")
         self._show_training_spectra(model)
+        self._apply_background_model(model)          # also after a pipeline restart (sensor settings)
 
     def _leave_regression(self) -> None:
         """Back to the class display (a classification model runs)."""
@@ -1544,7 +1728,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         if model is None or not hi > lo:
             return
         self._display_ranges[str(model.path)] = (float(lo), float(hi))
-        self._lut = value_lut(model.value_range, (lo, hi))
+        self._lut = value_lut(model.value_range, (lo, hi), cmap=self._cmap)
         self.color_bar.set_scale(model.target.label, (lo, hi), model.value_range)
         self._repaint_belt()
 
@@ -1560,6 +1744,74 @@ class PushbroomScannerMainWindow(QMainWindow):
         if hi <= lo:
             hi = lo + (model.value_range[1] - model.value_range[0]) / 100.0
         self.regression_panel.set_display_range(lo, hi, emit=True)
+
+    def _apply_background_model(self, model=None) -> None:
+        """Give the running model the background mask its panel chose (or none): the Moisture panel's
+        for a regression model, the Materials tab's for a classification model. ``model``: the model
+        just shown or chosen (nothing happens when it is no longer the running one)."""
+        pipeline = self._pipeline
+        running = pipeline.classifier
+        if model is not None and model is not running:
+            return
+        regression = getattr(running, 'task', 'classification') == 'regression'
+        box = self.regression_panel.background_box if regression else self.class_background
+        key = box.model()
+        entry = self._background_entries.get(key, (None, ''))[0] if key is not None else None
+        current = pipeline.background_model
+        if entry is None:
+            if current is not None:
+                pipeline.set_background_model(None)
+            box.set_state(False)
+            return
+        if current is not None and current.classifier is entry.classifier:
+            return                                     # already in use
+        try:
+            mask = pipeline.set_background_model(entry.classifier)
+        except ValueError as exc:
+            logger.warning("Background model %s not used: %s", key, exc)
+            box.set_state(False, f"Not used: {exc}")
+            return
+        resampled = ' (resampled)' if any(isinstance(c, Resampled) for c in mask.columns) else ''
+        cut = f"Cut out: class {' / '.join(mask.background_names)} of {display_name(entry.path)}{resampled}. "
+        if regression:
+            box.set_state(True, cut + "It runs on every line beside the regression.")
+            return
+        names = getattr(running, 'category_names', {}) or {}
+        into = (f"those pixels count as {names.get(mask.cut_id, mask.cut_id)}" if mask.cut_id != CUT_CLASS
+                else "those pixels are black and not counted")
+        box.set_state(True, cut + f"It runs on every line beside the model; {into}.")
+
+    def _on_colormap_changed(self, cmap: str) -> None:
+        """Another colour map for value maps: the whole map recolours (it holds value codes); remembered."""
+        self._cmap = cmap
+        self._settings().setValue(self._COLORMAP_KEY, cmap)
+        self.color_bar.set_colormap(cmap)
+        model = self._regression
+        if model is None:
+            return
+        self._lut = value_lut(model.value_range, self._regression_display_range(model), cmap=cmap)
+        self._show_training_spectra(model)
+        self._repaint_belt()
+
+    def _next_colormap(self) -> None:
+        """Click on the colour bar: the next colour map (same direction)."""
+        base, reverse = colormap_name(self._cmap)
+        names = list(COLORMAPS)
+        cmap = names[(names.index(base) + 1) % len(names)] + ('_r' if reverse else '')
+        self.regression_panel.set_colormap(cmap)
+        self._on_colormap_changed(cmap)
+
+    def _on_class_object_mask_changed(self, min_mean) -> None:
+        """Object mask of classification models (Materials tab; applies from the next line)."""
+        from pipeline import cut_class
+        try:
+            if min_mean is not None:
+                cut_class(self._pipeline.classifier)          # refused: a class 254 and no background
+            self._pipeline.set_object_mask(min_mean)
+        except ValueError as exc:
+            logger.warning("Object mask not used: %s", exc)
+            self._pipeline.set_object_mask(None)
+            self.class_background.set_mask(None)
 
     def _on_object_mask_changed(self, min_mean) -> None:
         """Object mask of the running regression model (applies from the next line)."""
@@ -1655,6 +1907,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         legend_due = self._tick % max(1, round(hz / 10)) == 0
         if legend_due:
             self.throughput_strip.update_snapshot(s)
+            self._show_camera_temperature(s)
         charts_due = self._tick % max(1, round(hz / 5)) == 0
         focus_due = self._tick % max(1, round(hz * FocusPanel.INTERVAL_S)) == 0
 
@@ -1901,7 +2154,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         def colour(row):
             target_mean = getattr(row, 'target_mean', None)
             if getattr(classifier, 'task', '') == 'regression' and target_mean is not None:
-                return colour_hex(target_mean, self._regression_display_range(classifier))
+                return colour_hex(target_mean, self._regression_display_range(classifier), self._cmap)
             return '#%02X%02X%02X' % tuple(int(v) for v in self._lut[row.class_id])
 
         def bands(rows):
@@ -2291,6 +2544,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         self._restore_steps()
         self._setup_step_switches()
         self._build_sensor_form()
+        self._show_camera_temperature()
         self._forget_previous_counts()
         self._info_label.setText(self._plan_text())
         self._raw_range = None

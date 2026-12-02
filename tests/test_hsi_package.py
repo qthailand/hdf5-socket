@@ -61,11 +61,21 @@ def first_derivative(x, mode='interp', **parameters):
                          mode=mode, axis=-1)
 
 
+def l2_normalize(x):
+    """Every spectrum divided by its Euclidean norm over all bands (HSI MLOps use_l2)."""
+    return x / np.linalg.norm(x, axis=-1, keepdims=True)
+
+
 def preprocess(x, steps, ddof=0, derivative_mode='interp'):
     z = np.asarray(x, np.float64)
     for step in steps:
-        z = snv(z, ddof) if step == 'snv' else first_derivative(z, derivative_mode)
+        z = (snv(z, ddof) if step == 'snv' else l2_normalize(z) if step == 'l2_normalization'
+             else first_derivative(z, derivative_mode))
     return z
+
+
+_IMPLEMENTATIONS = {'snv': 'hsi_lab_core.preprocessing.snv', 'l2_normalization': 'hsi_lab_core.preprocessing.l2_normalize',
+                    'first_derivative': 'hsi_lab_core.preprocessing.savgol_derivative'}
 
 
 def dump_as(obj_state, module, name):
@@ -136,8 +146,7 @@ def build_package(folder, name='model', ddof=0, change=None, wrap=False, steps=(
         'wavelengths': WAVELENGTHS.tolist(), 'n_bands': int(WAVELENGTHS.size),
         'pipeline_audit': {
             'steps': [{'name': step, 'parameters': dict(DERIVATIVE) if step == 'first_derivative' else {},
-                       'implementation': 'hsi_lab_core.preprocessing.savgol_derivative'
-                       if step == 'first_derivative' else 'hsi_lab_core.preprocessing.snv'} for step in steps],
+                       'implementation': _IMPLEMENTATIONS[step]} for step in steps],
             'spectral_axis_transform': axis, 'pca': None, 'spectral_indices': None,
             'spectral_index_selection': None, 'spectral_index_discovery': None,
             'wavelength_selection': {'method': 'cars', 'selected_band_indices': SELECTED,
@@ -172,6 +181,8 @@ def reference_scores(package, x):
     z = snv(np.asarray(x, np.float64)) if package.snv else np.asarray(x, np.float64)
     if package.derivative is not None:
         z = first_derivative(z, **package.derivative_parameters)
+    if package.l2:
+        z = l2_normalize(z)
     f = (z[:, package.selected] - package.scaler_mean) / package.scaler_scale
     return np.stack([np.log(package.priors[k]) + multivariate_normal(package.means[k], package.covariances[k]).logpdf(f)
                      for k in range(package.classes.size)], axis=1)
@@ -608,3 +619,76 @@ def test_delivered_package_loads_and_meets_the_camera_grid(tmp_path, path, class
         if inside:                                                             # ... or resampled
             binding, how = model.bind(plan.wavelengths, plan.n_columns, 0.5)
             assert 'resampled' in how and binding.n_bands == 159
+
+
+@pytest.mark.parametrize('steps', [('first_derivative', 'l2_normalization'), ('l2_normalization',)])
+def test_l2_package_classes_are_those_of_the_training_chain(tmp_path, steps):
+    """reflectance -> [1st derivative] -> L2 normalization -> selected bands -> scaler -> MLC: the
+    classes of the float64 reference (the norm over every band of the derivative, as HSI MLOps)."""
+    path = build_package(tmp_path, name='l2', steps=steps)
+    package = load_package(path)
+    assert package.l2 and 'L2 norm -> 6 bands -> StandardScaler -> MLC 3 classes' in package.chain
+    text = package.describe()
+    assert f'L2 norm over all {WAVELENGTHS.size} bands' in text
+    assert ('first derivative before it NOT verified' in text) == ('first_derivative' in steps)
+    model = load_classifier(path)
+    columns, how = model.bind(WAVELENGTHS, WAVELENGTHS.size)
+    assert 'L2 norm' in how
+    rng = np.random.default_rng(12)
+    x, y = training_spectra(rng, n=1500)
+    x = np.vstack([x, rng.uniform(0.02, 0.9, (1500, WAVELENGTHS.size))]).astype(np.float32)
+    reference = reference_scores(package, x)
+    ids = model.predict(x, columns)
+    np.testing.assert_array_equal(ids, reference.argmax(axis=1))
+    assert (ids[:y.size] == y).mean() > 0.95
+    confident_ids, confidence = model.predict_confidence(x, columns)
+    np.testing.assert_array_equal(confident_ids, ids)
+    assert np.all((confidence > 0) & (confidence <= 1))
+    # the norm makes the classes independent of the brightness
+    np.testing.assert_array_equal(model.predict(x * np.float32(3.0), columns), ids)
+    # a pixel whose (derivative) spectrum has no norm, or is not finite, has no features: background
+    flat = np.vstack([np.full(WAVELENGTHS.size, 0.4 if 'first_derivative' in steps else 0.0),
+                      np.full(WAVELENGTHS.size, np.nan)]).astype(np.float32)
+    assert model.predict(flat, columns).tolist() == [0, 0]
+    assert model.predict_confidence(flat, columns)[1].tolist() == [0.0, 0.0]
+
+
+def test_l2_package_that_is_not_the_implemented_one_is_refused(tmp_path):
+    def other(manifest, files):
+        manifest['pipeline_audit']['steps'][-1]['implementation'] = 'other.l2'
+
+    def parameters(manifest, files):
+        manifest['pipeline_audit']['steps'][-1]['parameters'] = {'axis': 0}
+
+    for name, change in (('other', other), ('parameters', parameters)):
+        with pytest.raises(ValueError, match='l2_normalization'):
+            load_package(build_package(tmp_path, name=name, steps=('first_derivative', 'l2_normalization'),
+                                       change=change))
+    for steps in (('l2_normalization', 'first_derivative'), ('snv', 'l2_normalization')):
+        with pytest.raises(ValueError, match='not supported'):
+            load_package(build_package(tmp_path, name='order', steps=steps))
+
+    def not_unit(manifest, files):                 # the reference is not L2-normalized: another norm
+        reference = json.loads(files['training_spectral_reference.json'])
+        for c in reference['domains']['preprocessed_wavelength_selected']['classes']:
+            c['mean'] = [2.0 * v for v in c['mean']]
+        files['training_spectral_reference.json'] = json.dumps(reference).encode()
+    with pytest.raises(ValueError, match='not L2-normalized'):
+        load_package(build_package(tmp_path, name='notunit', steps=('first_derivative', 'l2_normalization'),
+                                   change=not_unit))
+
+
+def test_delivered_l2_package_runs_on_the_camera_grid():
+    """MLC_Crushed_Kratom-2 (1st derivative -> L2 norm, 141 bands 950-1650 nm); skipped where absent."""
+    path = ROOT / 'models' / 'MLC_Crushed_Kratom-2_20261202_1796195904.hsipkg'
+    if not path.is_file():
+        pytest.skip(f"{path} is not on this machine")
+    model = load_classifier(path)
+    assert model.package.l2 and model.n_bands == 141 and model.classes_.size == 5
+    assert 'L2 norm' in model.chain
+    assert any(text.startswith('training reference ok') for text in model.package.checks)
+    # the 159-band reflectance grid of the labelled test cubes: binds one column per training band
+    grid = np.linspace(905.0592, 1694.1191, 159)
+    columns, _ = model.bind(grid, grid.size)
+    x = np.random.default_rng(3).uniform(0.1, 0.6, (64, grid.size)).astype(np.float32)
+    assert model.predict(x, columns).shape == (64,)

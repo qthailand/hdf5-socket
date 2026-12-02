@@ -35,6 +35,8 @@ class LinePlot(QWidget):
         self.band: tuple | None = None             # (lo, hi, colour token, label)
         self.message = 'no data'
         self.y_min_span = 0.0                      # at least this y range (e.g. 2 °C)
+        self.x_range: tuple | None = None          # fixed (x0, x1) (e.g. a time window); None: the data's
+        self.x_ticks = 2                           # x labels (and grid lines between), evenly spaced
         self.setMinimumHeight(90)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
@@ -68,7 +70,7 @@ class LinePlot(QWidget):
         ys = [y for s in self.series for y in s[2] if y is not None and math.isfinite(y)]
         if self.band is not None:
             ys += [self.band[0], self.band[1]]
-        x0, x1 = min(xs), max(xs)
+        x0, x1 = self.x_range if self.x_range is not None else (min(xs), max(xs))
         y0, y1 = min(ys), max(ys)
         if y1 - y0 < self.y_min_span:
             mid = (y0 + y1) / 2
@@ -96,9 +98,20 @@ class LinePlot(QWidget):
         p.setPen(self._colour('text_faint'))
         for value, y in ((y1 - pad, plot.top()), (y0 + pad, plot.bottom() - 10)):
             p.drawText(QRectF(0, y, left - 4, 12), Qt.AlignRight, f"{value:.1f} {self.unit}".strip())
-        p.drawText(QRectF(plot.left(), plot.bottom() + 1, plot.width() / 2, 12), Qt.AlignLeft, self.x_format(x0))
-        p.drawText(QRectF(plot.center().x(), plot.bottom() + 1, plot.width() / 2, 12), Qt.AlignRight,
-                   self.x_format(x1))
+        ticks = max(2, int(self.x_ticks))
+        slot = plot.width() / (ticks - 1)
+        for i in range(ticks):
+            x = plot.left() + i * slot
+            if 0 < i < ticks - 1:
+                p.setPen(QPen(self._colour('chart_grid'), 1, Qt.DotLine))
+                p.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
+            p.setPen(self._colour('text_faint'))
+            align, box = ((Qt.AlignLeft, QRectF(x, plot.bottom() + 1, slot, 12)) if i == 0 else
+                          (Qt.AlignRight, QRectF(x - slot, plot.bottom() + 1, slot, 12)) if i == ticks - 1 else
+                          (Qt.AlignHCenter, QRectF(x - slot / 2, plot.bottom() + 1, slot, 12)))
+            p.drawText(box, align, self.x_format(x0 + (x1 - x0) * i / (ticks - 1)))
+        p.save()
+        p.setClipRect(plot)                                   # data older than a fixed window stays inside
         for label, sx, sy, colour, dashed in self.series:
             path = None
             for x, y in zip(sx, sy):
@@ -113,6 +126,7 @@ class LinePlot(QWidget):
                 p.setPen(QPen(self._colour(colour), 1.6, Qt.DashLine if dashed else Qt.SolidLine))
                 p.setBrush(Qt.NoBrush)
                 p.drawPath(path)
+        p.restore()
         x = plot.left()
         legend_y = h - legend_h
         items = [(s[0], s[3]) for s in self.series] + ([(self.band[3], self.band[2])] if self.band and self.band[3] else [])

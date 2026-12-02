@@ -130,42 +130,85 @@ def objects(values: np.ndarray, min_pixels: int = 20, max_objects: int = 50) -> 
 
 # ----------------------------------------------------------------------------- colours ---
 
-#: perceptually ordered dry -> wet colour map (anchor colours, linearly interpolated):
-#: from a sand brown through green to a deep blue
-_ANCHORS = np.array([
-    (0.00, (140, 81, 10)),
-    (0.20, (216, 179, 101)),
-    (0.40, (246, 232, 195)),
-    (0.55, (199, 234, 229)),
-    (0.75, (90, 180, 172)),
-    (0.90, (1, 102, 94)),
-    (1.00, (0, 60, 48)),
-], dtype=object)
+def _even(*colours) -> tuple:
+    """Anchor colours at even positions 0 .. 1."""
+    return tuple((k / (len(colours) - 1), c) for k, c in enumerate(colours))
 
 
-def colormap(t: np.ndarray) -> np.ndarray:
-    """RGB ``uint8`` of positions ``t`` in [0, 1] (clipped) on the dry -> wet colour map."""
+#: colour maps of a value map: name -> (label, anchors (position 0..1, RGB), linearly interpolated).
+#: Low values take the first colour. ``<name>_r`` is the same map reversed. Every map keeps its low
+#: end away from black: black is the belt (no object).
+COLORMAPS = {
+    # ColorBrewer BrBG: dry sand brown -> cream -> deep teal (wet)
+    'brbg': ('Brown – teal (dry → wet)', (
+        (0.00, (140, 81, 10)), (0.20, (216, 179, 101)), (0.40, (246, 232, 195)), (0.55, (199, 234, 229)),
+        (0.75, (90, 180, 172)), (0.90, (1, 102, 94)), (1.00, (0, 60, 48)))),
+    # ColorBrewer YlGnBu: pale yellow -> deep blue (water)
+    'ylgnbu': ('Yellow – blue', _even(
+        (255, 255, 217), (237, 248, 177), (198, 233, 180), (126, 205, 187), (64, 181, 196), (29, 144, 192),
+        (34, 93, 168), (36, 51, 146), (8, 29, 88))),
+    # matplotlib viridis: perceptually uniform
+    'viridis': ('Viridis (perceptually uniform)', _even(
+        (68, 1, 84), (71, 45, 123), (59, 82, 139), (44, 114, 142), (33, 145, 140), (40, 174, 128),
+        (94, 201, 98), (173, 220, 48), (253, 231, 37))),
+    # matplotlib cividis: readable with colour-vision deficiency
+    'cividis': ('Cividis (colour-blind safe)', _even(
+        (0, 34, 78), (26, 56, 111), (67, 78, 108), (97, 101, 111), (125, 124, 120), (155, 148, 118),
+        (188, 174, 108), (222, 201, 88), (254, 232, 56))),
+    # Google turbo: rainbow with most contrast between near values (not for reading magnitudes)
+    'turbo': ('Turbo (most contrast)', _even(
+        (48, 18, 59), (64, 64, 162), (70, 107, 227), (66, 148, 255), (40, 188, 235), (24, 221, 194),
+        (50, 242, 152), (109, 254, 98), (164, 252, 60), (205, 236, 52), (238, 207, 58), (253, 172, 52),
+        (251, 126, 33), (235, 80, 14), (208, 47, 5), (169, 22, 1), (122, 4, 3))),
+}
+DEFAULT_COLORMAP = 'brbg'
+
+
+def colormap_name(cmap: str | None) -> tuple:
+    """``(base name, reversed)`` of a colour map name (``'viridis_r'`` -> ``('viridis', True)``);
+    an unknown name is the default map."""
+    name = str(cmap or DEFAULT_COLORMAP).strip().lower()
+    reverse = name.endswith('_r')
+    base = name[:-2] if reverse else name
+    if base not in COLORMAPS:
+        return DEFAULT_COLORMAP, False
+    return base, reverse
+
+
+def canonical_colormap(cmap: str | None) -> str:
+    """``cmap`` as a known name (``'Viridis_R'`` -> ``'viridis_r'``; unknown -> the default)."""
+    base, reverse = colormap_name(cmap)
+    return f"{base}_r" if reverse else base
+
+
+def colormap(t: np.ndarray, cmap: str = DEFAULT_COLORMAP) -> np.ndarray:
+    """RGB ``uint8`` of positions ``t`` in [0, 1] (clipped) on the colour map ``cmap`` (see :data:`COLORMAPS`)."""
+    base, reverse = colormap_name(cmap)
     t = np.clip(np.asarray(t, np.float64), 0.0, 1.0)
-    stops = np.array([a for a, _ in _ANCHORS], np.float64)
-    colours = np.array([c for _, c in _ANCHORS], np.float64)
+    if reverse:
+        t = 1.0 - t
+    anchors = COLORMAPS[base][1]
+    stops = np.array([a for a, _ in anchors], np.float64)
+    colours = np.array([c for _, c in anchors], np.float64)
     out = np.empty(t.shape + (3,), np.float64)
     for ch in range(3):
         out[..., ch] = np.interp(t, stops, colours[:, ch])
     return np.rint(out).astype(np.uint8)
 
 
-def value_lut(value_range: tuple, display_range: tuple, background=(0, 0, 0), lost=(255, 0, 255)) -> np.ndarray:
-    """``(256, 3)`` belt-map LUT: codes over ``value_range`` coloured over ``display_range``."""
+def value_lut(value_range: tuple, display_range: tuple, background=(0, 0, 0), lost=(255, 0, 255),
+              cmap: str = DEFAULT_COLORMAP) -> np.ndarray:
+    """``(256, 3)`` belt-map LUT: codes over ``value_range`` coloured over ``display_range`` on ``cmap``."""
     lo, hi = float(display_range[0]), float(display_range[1])
     t = (code_values(value_range) - lo) / max(hi - lo, 1e-12)
     lut = np.zeros((256, 3), np.uint8)
-    lut[:LEVELS] = colormap(t)
+    lut[:LEVELS] = colormap(t, cmap)
     lut[BACKGROUND_CODE] = background
     lut[LOST_CODE] = lost
     return lut
 
 
-def colour_hex(value: float, display_range: tuple) -> str:
+def colour_hex(value: float, display_range: tuple, cmap: str = DEFAULT_COLORMAP) -> str:
     lo, hi = float(display_range[0]), float(display_range[1])
-    r, g, b = colormap((value - lo) / max(hi - lo, 1e-12))
+    r, g, b = colormap((value - lo) / max(hi - lo, 1e-12), cmap)
     return f"#{int(r):02X}{int(g):02X}{int(b):02X}"

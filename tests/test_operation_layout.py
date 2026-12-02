@@ -60,6 +60,27 @@ def test_spectrum_toggle_does_not_open_camera_preview(window):
     assert not w._raw_label.isVisible()
 
 
+def test_sensor_frame_splits_off_and_closes(window):
+    """Sensor page: the camera frame and the settings + temperature share a splitter; a double-click
+    on its handle closes the frame (not drawn then) and opens it again at its old height."""
+    app, w, _ = window
+    w._workspace.setCurrentIndex(1)
+    w.pipeline_view.select('sensor')
+    app.processEvents()
+    splitter = w._sensor_splitter
+    assert splitter.count() == 2 and w._preview_row.parentWidget() is splitter.widget(0)
+    assert w.temperature_plot.parentWidget() is splitter.widget(1)
+    frame, rest = splitter.sizes()
+    assert frame > 0 and rest > 0 and not w._preview_collapsed()
+    splitter.handle_double_clicked.emit(1)
+    app.processEvents()
+    assert splitter.sizes()[0] == 0 and w._sensor_frame_closed() and w._preview_collapsed()
+    assert w.temperature_plot.isVisible()
+    splitter.handle_double_clicked.emit(1)
+    app.processEvents()
+    assert splitter.sizes()[0] == frame and not w._preview_collapsed()
+
+
 def test_setup_and_diagnostics_keep_the_existing_tools(window):
     app, w, _ = window
     w._workspace.setCurrentIndex(1)
@@ -285,6 +306,15 @@ def test_temperature_history_is_plotted_with_the_calibration_band(window):
     label, xs, ys, _, _ = w.temperature_plot.series[0]
     assert ys == [31.0, 31.4, 32.0] and xs[0] < xs[-1] <= 0
     assert w.temperature_plot.band[:2] == (25.0, 35.0) and '30.0 °C' in w.temperature_plot.band[3]
+    plot = w.temperature_plot                                    # the same clock axis as the CAMERA TEMP graph
+    assert plot.x_range == (-10.0, 0.0) and plot.x_ticks == 6
+    assert plot.x_format(-10.0) != plot.x_format(0.0) and plot.x_format(0.0)[2] == ':'
+    w._temperature_history.appendleft((time.time() - 1800, 29.0))  # 30 min ago: only in the 1 h window
+    w._refresh_workspace()
+    assert w.temperature_plot.series[0][2] == [31.0, 31.4, 32.0]
+    w.temperature_range_buttons[1].click()
+    assert plot.x_range == (-60.0, 0.0) and plot.x_ticks == 7 and plot.series[0][2][0] == 29.0
+    w.temperature_range_buttons[0].click()
     assert w._temperature_value.text() == '32.0 °C' and w._temperature_value.property('state') == 'ok'
     assert '+2.0 °C from the reflectance calibration' in w._temperature_note.text()
     assert 's ago' in w._temperature_note.text()
@@ -384,3 +414,116 @@ def test_flatfield_taken_out_keeps_the_white_target_at_its_reflectance():
     plain = (counts * factors * flat)[rows].mean(axis=0)         # factors x F alone: R x F_ROI
     assert not np.allclose(plain, reflectance, rtol=1e-3)
     assert np.allclose((counts * out) / (counts * out)[rows].mean(axis=0), flat / flat[rows].mean(axis=0))
+
+
+def test_spectrum_closes_by_drag_or_double_click_and_the_strip_opens_it(window):
+    from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt
+    from PyQt5.QtGui import QMouseEvent
+    from PyQt5.QtTest import QTest
+    app, w, _ = window
+    assert w.spectrum_panel.isVisible() and not w._spectrum_bar.isVisible()
+    assert w._pipeline.spectrum_lines > 0
+    # drag the handle to the bottom: the pane closes like the Spectrum button closes it
+    w._splitter.moveSplitter(sum(w._splitter.sizes()) + 10, 1)
+    app.processEvents()
+    assert not w._spectrum_button.isChecked() and not w.spectrum_panel.isVisible()
+    assert w._spectrum_bar.isVisible() and w._pipeline.spectrum_lines == 0
+    # the strip at the bottom: a click opens it again
+    QTest.mouseClick(w._spectrum_bar, Qt.LeftButton)
+    app.processEvents()
+    assert w._spectrum_button.isChecked() and w.spectrum_panel.isVisible() and not w._spectrum_bar.isVisible()
+    assert w._splitter.sizes()[1] >= w.spectrum_panel.minimumHeight()
+    # ... and so does dragging the strip up
+    w._spectrum_button.setChecked(False)
+    app.processEvents()
+    bar = w._spectrum_bar
+    centre = bar.rect().center()
+    QTest.mousePress(bar, Qt.LeftButton, pos=centre)
+    move = QMouseEvent(QEvent.MouseMove, QPointF(centre - QPoint(0, 12)), Qt.NoButton, Qt.LeftButton, Qt.NoModifier)
+    app.sendEvent(bar, move)
+    app.processEvents()
+    assert w._spectrum_button.isChecked() and w.spectrum_panel.isVisible()
+    QTest.mouseRelease(bar, Qt.LeftButton, pos=centre)
+    # a double-click on the handle closes it
+    handle = w._splitter.handle(1)
+    QTest.mouseDClick(handle, Qt.LeftButton, pos=handle.rect().center())
+    app.processEvents()
+    assert not w._spectrum_button.isChecked() and w._spectrum_bar.isVisible()
+    assert not handle.grab().isNull()
+
+
+def test_camera_temperature_card_opens_a_graph_that_exports_a_png(window, tmp_path):
+    from PyQt5.QtCore import QEvent, QPoint, Qt
+    from PyQt5.QtGui import QImage, QKeyEvent, QMouseEvent
+    from types import SimpleNamespace
+    app, w, _ = window
+    card, peek = w.throughput_strip.temperature, w._temperature_peek
+    w._live = True
+    w._pipeline.sources[0].cooling = {'supported': True, 'requested': -5.0, 'target_c': -5.0, 'state': 'stable',
+                                      'error': None}
+    now = time.time()
+    for ago, value in ((1200, -1.0), (900, -3.0), (500, -4.6), (250, -5.1), (5, -5.0)):
+        w._temperature_history.append((now - ago, value))                 # 20 min ago .. now
+    w._show_camera_temperature(SimpleNamespace(sensor_temperature_c=-5.0))
+    assert card.value.text() == '-5.0 °C' and card.symbol == '● -5.0' and card.state == 'good'
+
+    card.clicked.emit()
+    app.processEvents()
+    assert peek.isVisible() and card.arrow.name == 'fa5s.chevron-down'
+    assert peek.status_label.text() == 'TEC on, target -5.0 °C · stable' and 'cooler set to' in peek.status_label.toolTip()
+    assert peek.plot.x_range == (-10.0, 0.0) and peek.plot.x_ticks == 6      # the whole window, every 2 min
+    labels = [peek.plot.x_format(x) for x in (-10.0, 0.0)]
+    assert labels[0] != labels[1] and all(len(t) == 5 and t[2] == ':' for t in labels)   # clock times
+    assert peek.geometry().bottom() < card.mapTo(w, QPoint(0, 0)).y()          # above the card
+    assert peek.geometry().left() == card.mapTo(w, QPoint(0, 0)).x()
+    sensor, target = peek.plot.series
+    assert sensor[2] == [-4.6, -5.1, -5.0]                                    # last 10 min only
+    assert target[2] == [-5.0, -5.0] and target[4] is True                    # dashed target line
+    assert 'min -5.1' in peek.summary.text() and 'max -4.6' in peek.summary.text()
+    peek.range_buttons[1].click()                                             # 1 h: every reading
+    assert peek.plot.series[0][2] == [-1.0, -3.0, -4.6, -5.1, -5.0]
+
+    w._pipeline.sources[0].metadata = {'camera_model': 'Apollo-M MAX', 'camera_serial': '1234'}
+    w._feed_temperature_peek(w._temperature_context())
+    title, subtitle = peek.export_title()
+    assert title == 'Camera temperature  ·  Apollo-M MAX (S/N 1234)'
+    from widgets.temperature_peek import host_name
+    assert subtitle.startswith(host_name() + '  ·  ') and subtitle.endswith('TEC on, target -5.0 °C · stable')
+    assert host_name().replace(' ', '_') in peek.default_name()
+    path = peek.export_png(str(tmp_path / 'temp'))
+    assert path.endswith('temp.png')
+    image = QImage(path)
+    assert not image.isNull() and image.width() >= 960                        # 2x the plot width
+    assert peek.default_name().startswith('camera_temperature_') and peek.default_name().endswith('.png')
+
+    app.sendEvent(peek, QKeyEvent(QEvent.KeyPress, Qt.Key_Escape, Qt.NoModifier))
+    assert not peek.isVisible() and card.arrow.name == 'fa5s.chevron-up'
+    card.clicked.emit()
+    assert peek.isVisible()
+    card.clicked.emit()                                                       # the card again closes it
+    assert not peek.isVisible()
+
+    card.clicked.emit()                                                       # a click elsewhere closes it ...
+    elsewhere = w._canvas_label
+    press = QMouseEvent(QEvent.MouseButtonPress, QPoint(5, 5), elsewhere.mapToGlobal(QPoint(5, 5)), Qt.LeftButton,
+                        Qt.LeftButton, Qt.NoModifier)
+    peek.eventFilter(elsewhere, press)
+    assert not peek.isVisible()
+    card.clicked.emit()
+    peek.pin_button.setChecked(True)                                          # ... unless it is pinned
+    peek.eventFilter(elsewhere, press)
+    assert peek.isVisible()
+    w._workspace.setCurrentIndex(1)                                           # another tab closes it
+    assert not peek.isVisible()
+
+
+def test_camera_temperature_card_in_file_playback_shows_the_recorded_value(window):
+    app, w, _ = window
+    w._live = False
+    w._pipeline.plans[0].temperature_c = 24.5
+    w._show_camera_temperature()
+    card = w.throughput_strip.temperature
+    assert card.value.text() == '24.5 °C' and card.symbol == 'rec' and card.state == 'normal'
+    card.clicked.emit()
+    assert 'file playback' in w._temperature_peek.plot.message
+    w._temperature_peek.close_peek()

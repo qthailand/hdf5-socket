@@ -50,6 +50,7 @@ CLIP_FRACTION = 0.95
 logger = logging.getLogger(__name__)
 
 LOST_CLASS = 255                     # class id drawn for lines lost to overrun
+CUT_CLASS = 254                      # classification: cut out by the background model (= regression.BACKGROUND_CODE)
 BACKENDS = ('auto', 'cpu_fused', 'cpu', 'cupy_cuda', 'opencv_cuda')
 _LATENCY_WINDOW = 4096
 _RATE_PERIOD_S = 0.5
@@ -100,6 +101,28 @@ def bin_2x2(lines: list) -> np.ndarray:
         out[-1] = x[-1]
     return out
 
+
+
+def cut_class(model) -> int:
+    """Class a classification model's belt pixel gets when the belt is cut out (object mask or
+    background model): the model's own background class, as it would have called it (counted as
+    background), else :data:`CUT_CLASS` (drawn black, counted as no class). ``ValueError`` when the
+    model has no background class and a class :data:`CUT_CLASS` of its own."""
+    from inference_engine import background_class_ids
+    try:
+        return int(background_class_ids(model)[0])
+    except ValueError:
+        if CUT_CLASS in np.asarray(getattr(model, 'classes_', ()), dtype=np.int64):
+            raise ValueError(f"{model.path} has a class {CUT_CLASS} and no background class: the cut-out "
+                             "pixels would look like that class") from None
+        return CUT_CLASS
+
+
+def input_mean(x: np.ndarray, columns) -> np.ndarray:
+    """``(n,)`` mean of the model input bands of every pixel (all bands of ``x`` for a resampled binding)."""
+    if isinstance(columns, np.ndarray):
+        return x[:, columns].mean(axis=1, dtype=np.float32)
+    return x.mean(axis=1, dtype=np.float32)
 
 class HighResTimer:
     """Windows: 1 ms scheduler tick while the simulation runs (default is 15.6 ms)."""
@@ -351,8 +374,11 @@ class Pipeline:
         self.plans = plans
         self.classifier = classifier
         # The model of a line travels with the line (the camera thread stamps it), so
-        # set_classifier() changes it at one line: (generation, classifier, columns per plan).
-        self._model = (0, classifier, [plan.columns for plan in plans])
+        # set_classifier() changes it at one line: (generation, classifier, columns per plan, background
+        # mask). The mask (inference_engine.BackgroundMask, or None) cuts the belt out of the map
+        # with a classification model's background class (set_background_model).
+        self._model = (0, classifier, [plan.columns for plan in plans], None)
+        self.object_min_mean: float | None = None      # classification belt cut by brightness (set_object_mask)
         self._drawn_generation = 0               # generation of the lines in counts / canvas (lock)
         self._task = getattr(classifier, 'task', 'classification')   # of the drawn model (lock)
         self.camera = camera
@@ -602,9 +628,60 @@ class Pipeline:
                 plan.columns = columns
                 _describe_model(plan, classifier, binding, src.name)
             self.classifier = classifier
-            self._model = (generation, classifier, [columns for columns, _ in bound])   # one reference swap
+            # one reference swap; a background mask belongs to the model it was set for: a new one has none
+            self._model = (generation, classifier, [columns for columns, _ in bound], None)
         logger.info("Model -> %s (generation %d)", classifier.path, generation)
         return generation
+
+    @property
+    def background_model(self):
+        """The ``BackgroundMask`` of the running model, or ``None``."""
+        return self._model[3]
+
+    def set_background_model(self, classifier, tolerance_nm: float | None = None):
+        """Cut the background out with a classification model, from the next line.
+
+        Every pixel ``classifier`` gives one of its background classes (see
+        ``inference_engine.background_class_ids``) is belt, whatever the running model says:
+
+        * a regression model's pixel is no object: it gets no value and is not counted, like a pixel
+          below its object mask (``set_object_mask``: both apply when both are set);
+        * a classification model's pixel gets that model's own background class (counted as
+          background, as the model would have called it), or :data:`CUT_CLASS` when it has none
+          (drawn black, not counted as any class); ``mask.cut_id`` says which.
+
+        The classifier is bound to every plan first; ``ValueError`` (nothing changes) when it does
+        not fit one, has no background class or is a regression model. ``None`` turns it off. The
+        model generation (counts, map) stays: a pixel that was counted stays counted.
+
+        Returns:
+            The ``BackgroundMask``, or ``None``.
+        """
+        from inference_engine import BackgroundMask
+        mask = None
+        if classifier is not None:
+            if tolerance_nm is None:
+                tolerance_nm = self.config.model.band_tolerance_nm
+            columns = [classifier.bind(plan.wavelengths, plan.n_columns, tolerance_nm, self.config.model.resample)[0]
+                       for plan in self.plans]
+            mask = BackgroundMask(classifier, columns)
+            model = self._model[1]
+            if getattr(model, 'task', 'classification') != 'regression':
+                mask.cut_id = cut_class(model)
+        with self._lock:
+            generation, model, columns, _ = self._model
+            self._model = (generation, model, columns, mask)
+        logger.info("Background mask -> %s", 'off' if mask is None else
+                    f"{mask.path} (background: {', '.join(mask.background_names)})")
+        return mask
+
+    def set_object_mask(self, min_mean: float | None) -> None:
+        """Cut the belt out of a classification model's lines by brightness, from the next line: a
+        pixel whose mean of the model input bands is below ``min_mean`` gets the class of
+        :func:`cut_class` (``None``: off). With a background model as well, a pixel either one calls
+        belt is belt. A regression model has its own (``HsiRegressor.set_object_mask``)."""
+        self.object_min_mean = None if min_mean is None else float(min_mean)
+        logger.info("Object mask (classes): %s", 'off' if min_mean is None else f"mean input >= {min_mean:g}")
 
     def set_backend(self, name: str) -> None:
         """Switch the correction backend (``auto``, ``cpu``, ``cupy_cuda``, ``opencv_cuda``) while running.
@@ -1360,16 +1437,29 @@ class Pipeline:
                 t0 = time.perf_counter()
                 x = bin_2x2(inputs) if job.spatial_bin == 2 else inputs[0]    # (ceil(slit / 2), bands)
                 t1 = time.perf_counter()
-                _, classifier, columns = job.model
+                _, classifier, columns, background = job.model
                 values = valid = None
                 if getattr(classifier, 'task', 'classification') == 'regression':
                     if reg_generation != self._reg_generation or self._reg_runtimes[k] is None:
                         reg_generation = self._reg_generation
                         self._new_regression_runtime(k)
                     values, valid = classifier.predict_values(x, columns[job.source], self._reg_runtimes[k])
+                    if background is not None:                 # the classifier's background is no object
+                        objects = background.objects(x, job.source)
+                        valid &= objects
+                        values[~objects] = np.nan
                     ids = classifier.encode(values, valid)
                 else:
                     ids = classifier.predict(x, columns[job.source])
+                    threshold = self.object_min_mean
+                    belt = None
+                    if threshold is not None:                  # too dark: the belt
+                        belt = input_mean(x, columns[job.source]) < threshold
+                    if background is not None:                 # the background model's belt
+                        cut = ~background.objects(x, job.source)
+                        belt = cut if belt is None else belt | cut
+                    if belt is not None and belt.any():
+                        ids[belt] = background.cut_id if background is not None else cut_class(classifier)
                 t2 = time.perf_counter()
                 for _line in lines:                                  # stage times per line, as 'total'
                     if job.spatial_bin == 2:
