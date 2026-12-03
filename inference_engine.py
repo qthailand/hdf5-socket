@@ -352,6 +352,60 @@ def _xgb_margins(features, feature, threshold, left, default_left, value, roots,
             out[r, tree_class[t]] += value[i]
 
 
+_XGB_ROWS = 16        # slit pixels per parallel task of the blocked XGBoost kernel (at most)
+_XGB_MIN_ROWS = 4     # ... and at least (fewer: the walk no longer overlaps enough pixels)
+
+
+def _xgb_block_rows(n: int) -> int:
+    """Pixels per task: ``_XGB_ROWS``, fewer when that would leave threads idle."""
+    from numba import get_num_threads
+    per_thread = -(-n // max(1, get_num_threads()))
+    return int(min(_XGB_ROWS, max(_XGB_MIN_ROWS, per_thread)))
+
+
+@njit(parallel=True, cache=True, nogil=True)
+def _xgb_margins_blocked(features, feature, threshold, left, value, roots, tree_class, base, depth, rows, out):
+    """The margins of :func:`_xgb_margins` for features **without NaN**, faster, the same values.
+
+    A task takes ``rows`` pixels (see :func:`_xgb_block_rows`) through one tree after the other: the tree's nodes stay in
+    the L1 cache for all of them, and every pixel takes exactly ``depth`` steps without a branch
+    (``left[i] + (x >= threshold[i])``; a leaf points to itself with threshold +inf, so a pixel
+    that reached one stays). The steps of the block's pixels are independent, so the CPU overlaps
+    their loads. Leaf values add to ``base`` in tree order, as in :func:`_xgb_margins`.
+    """
+    n = features.shape[0]
+    k = base.shape[0]
+    n_trees = roots.shape[0]
+    n_blocks = (n + rows - 1) // rows
+    # every block's scratch on cache lines of its own (blocks of other threads write next to it)
+    node_stride = (rows + 15) // 16 * 16 + 16
+    acc_stride = (rows * k + 7) // 8 * 8 + 8
+    nodes = np.empty(n_blocks * node_stride, np.int32)
+    accs = np.empty(n_blocks * acc_stride)
+    for block in prange(n_blocks):
+        start = block * rows
+        m = min(n - start, rows)
+        node = nodes[block * node_stride:block * node_stride + rows]
+        acc = accs[block * acc_stride:block * acc_stride + rows * k].reshape((rows, k))
+        for j in range(m):
+            for c in range(k):
+                acc[j, c] = base[c]
+        for t in range(n_trees):
+            root = roots[t]
+            for j in range(m):
+                node[j] = root
+            for _ in range(depth):
+                for j in range(m):
+                    i = node[j]
+                    node[j] = left[i] + (features[start + j, feature[i]] >= threshold[i])
+            c = tree_class[t]
+            for j in range(m):
+                acc[j, c] += value[node[j]]
+        for j in range(m):
+            for c in range(k):
+                out[start + j, c] = acc[j, c]
+
+
 _MLP_ROWS = 16        # slit pixels per parallel task of the MLP kernel
 #: hidden-layer activations of the MLP kernel, by code (hsi_package.MLP_ACTIVATIONS)
 _MLP_ACTIVATION_CODES = {'relu': 0, 'tanh': 1, 'logistic': 2, 'identity': 3}
@@ -1338,7 +1392,9 @@ class HsiXgbClassifier(_HsiPackageBase):
     Two engines give the very same margins: ``engine = 'numpy'`` is the reference walk
     (``hsi_package.XgbModel.margins``: one level per step for all pixels and trees at once, plain
     numpy, numpy 1.26 or 2.x; ~30 ms per 640-pixel line with 500 trees) and ``'numba'`` (the
-    default, :func:`_xgb_margins`: one pixel at a time over parallel rows; ~1-2 ms per line).
+    default, :func:`_xgb_margins_blocked`: blocks of pixels through one tree after the other,
+    branch-free; ~0.45 ms per 608-pixel line with 500 trees on 6 threads, ~2.4 ms on one;
+    features with NaN take :func:`_xgb_margins`, one pixel at a time with the missing-value branch).
 
     A pixel without features gets the package's background class (else the class of z = 0) and
     confidence 0. ``mlc_reg_covar`` does not apply. Read-only after construction (workers share it).
@@ -1359,6 +1415,11 @@ class HsiXgbClassifier(_HsiPackageBase):
                        np.ascontiguousarray(xgb.value), np.ascontiguousarray(xgb.roots, dtype=np.intp),
                        np.ascontiguousarray(xgb.tree_class, dtype=np.intp),
                        np.ascontiguousarray(xgb.base_score, dtype=np.float64))
+        # the blocked kernel's copy: int32 / float32 nodes (half the cache of the reference arrays)
+        self._blocked = (xgb.feature.astype(np.int32), xgb.threshold.astype(np.float32),
+                         xgb.left.astype(np.int32), xgb.value.astype(np.float32), xgb.roots.astype(np.int32),
+                         xgb.tree_class.astype(np.int32), np.ascontiguousarray(xgb.base_score, dtype=np.float64),
+                         int(xgb.depth))
         self.engine = 'numba'                             # 'numpy': XgbModel.margins (the reference walk)
         # compile (or load from the Numba cache) now, not on the first camera line
         self.predict(np.zeros((1, self.n_bands), np.float32), self.selected_bands)
@@ -1375,7 +1436,10 @@ class HsiXgbClassifier(_HsiPackageBase):
         if self.engine == 'numpy':
             return self.package.xgb.margins(f)
         out = np.empty((f.shape[0], self.classes_.size))
-        _xgb_margins(f, *self._trees, out)
+        if np.isfinite(f).all():                         # always, from features(): the blocked kernel
+            _xgb_margins_blocked(f, *self._blocked, _xgb_block_rows(f.shape[0]), out)
+        else:                                            # NaN takes each node's default branch
+            _xgb_margins(f, *self._trees, out)
         return out
 
     def features(self, binned: np.ndarray, columns) -> tuple[np.ndarray, np.ndarray]:
