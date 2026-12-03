@@ -326,6 +326,32 @@ def _linear_classify(x, columns, weights, bias, class_ids, invalid, out):
             out[r0 + i] = class_ids[best]
 
 
+@njit(parallel=True, cache=True, nogil=True)
+def _xgb_margins(features, feature, threshold, left, default_left, value, roots, tree_class, base, out):
+    """``out (n, K)`` margins of gradient-boosted trees (see ``hsi_package.XgbModel``), float64.
+
+    Per row and tree: from the root, go to ``left[i]`` when the feature (float32) is below
+    ``threshold[i]`` (a NaN: when ``default_left[i]``), else to ``left[i] + 1``, until a leaf
+    (``left[i] == i``); its ``value`` adds to the margin of class ``tree_class[t]``. The same
+    walk as ``XgbModel.leaves`` (numpy), one pixel at a time.
+    """
+    n = features.shape[0]
+    k = base.shape[0]
+    for r in prange(n):
+        for c in range(k):
+            out[r, c] = base[c]
+        for t in range(roots.shape[0]):
+            i = roots[t]
+            while left[i] != i:
+                v = features[r, feature[i]]
+                if v != v:
+                    go_left = default_left[i]
+                else:
+                    go_left = v < threshold[i]
+                i = left[i] if go_left else left[i] + 1
+            out[r, tree_class[t]] += value[i]
+
+
 _MLP_ROWS = 16        # slit pixels per parallel task of the MLP kernel
 #: hidden-layer activations of the MLP kernel, by code (hsi_package.MLP_ACTIVATIONS)
 _MLP_ACTIVATION_CODES = {'relu': 0, 'tanh': 1, 'logistic': 2, 'identity': 3}
@@ -449,6 +475,7 @@ class Resampled:
         self.right = np.ascontiguousarray(right, dtype=np.intp)
         self.weight = np.ascontiguousarray(weight, dtype=np.float32)
         self.n_bands = int(wanted.size)
+        self.n_input = int(wavelengths.size)            # input columns the binding was made for
         self.max_shift_nm = float(np.abs(wavelengths[None, :] - wanted[:, None]).min(axis=1).max())
         # the same interpolation as a matrix over the input columns it reads (for linear models)
         self.columns = np.unique(np.concatenate([self.left, self.right]))
@@ -617,7 +644,32 @@ class PushbroomLineClassifier:
                     "(another spectral resolution, not a shifted calibration)")
         return None
 
+    def _check_columns(self, binned: np.ndarray, columns) -> None:
+        """Refuse ``columns`` that are not a binding of this model to an input this wide.
+
+        The kernels read ``binned[:, columns[b]]`` for model band ``b`` without bounds checks, so
+        columns of another model or another input (e.g. all 159 bands handed to a package whose
+        spectral range keeps 141) would give classes silently, or read outside the line. Columns
+        come from :meth:`bind`; this costs a size and a min / max of them per call.
+        """
+        expected = int(np.size(self.selected_bands))
+        n_input = int(np.shape(binned)[-1])
+        if isinstance(columns, Resampled):
+            if columns.n_bands != expected or columns.n_input != n_input:
+                raise ValueError(f"The resampled binding gives {columns.n_bands} model bands from {columns.n_input} "
+                                 f"input columns; this model takes {expected} bands and the input has {n_input} "
+                                 "columns: bind() the model to this input")
+            return
+        got = int(np.size(columns))
+        if got != expected:
+            raise ValueError(f"{got} input columns given, the model takes {expected} bands: pass the columns "
+                             "bind() returns for this model")
+        if got and (int(np.min(columns)) < 0 or int(np.max(columns)) >= n_input):
+            raise ValueError(f"Input columns {int(np.min(columns))}..{int(np.max(columns))} do not lie in the "
+                             f"input's {n_input} columns: bind() the model to this input")
+
     def _scores(self, binned: np.ndarray, columns) -> np.ndarray:
+        self._check_columns(binned, columns)
         if isinstance(columns, Resampled):                 # interpolation folded into the weights
             scores = binned[:, columns.columns].astype(np.float32) @ columns.linear_weights
         else:
@@ -632,6 +684,7 @@ class PushbroomLineClassifier:
         the line. The classes are those of ``argmax(_scores)`` except where two scores tie to
         float32 rounding (the sums run in another order).
         """
+        self._check_columns(binned, columns)
         out = np.empty(binned.shape[0], np.uint8)
         if isinstance(columns, Resampled):                 # interpolation folded into the weights
             _linear_classify(binned, columns.columns, columns.linear_weights, self.b_fused, self._class_ids,
@@ -693,6 +746,8 @@ def load_classifier(model_artifact_path, mlc_reg_covar: float = 0.0) -> Pushbroo
             return HsiLinearClassifier(model_artifact_path, mlc_reg_covar, package=package)
         if package.mlp is not None:
             return HsiMlpClassifier(model_artifact_path, mlc_reg_covar, package=package)
+        if package.xgb is not None:
+            return HsiXgbClassifier(model_artifact_path, mlc_reg_covar, package=package)
         return HsiPackageClassifier(model_artifact_path, mlc_reg_covar, package=package)
     return PushbroomLineClassifier(model_artifact_path)
 
@@ -738,10 +793,15 @@ class _HsiPackageBase(PushbroomLineClassifier):
         # features before the scaler, from the (SNV) spectrum z: z @ to_features.T + offset. Rows of the
         # identity = band selection; rows of the Savitzky-Golay matrix = first derivative at those bands;
         # a PCA after them is linear too: its components times those rows, its mean into the offset
-        to_features = (np.eye(self.n_bands) if package.derivative is None else package.derivative)[package.selected]
-        offset = np.zeros(to_features.shape[0])
+        # a per-band min-max after the derivative is linear too: its scale on those rows, its min the offset
+        to_features = np.eye(self.n_bands) if package.derivative is None else package.derivative
+        offset = np.zeros(self.n_bands)
+        if getattr(package, 'minmax_scale', None) is not None:
+            to_features = package.minmax_scale[:, None] * to_features
+            offset = package.minmax_min.astype(np.float64)
+        to_features, offset = to_features[package.selected], offset[package.selected]
         if package.pca_components is not None:
-            offset = -package.pca_mean @ package.pca_components.T                 # (P,)
+            offset = (offset - package.pca_mean) @ package.pca_components.T       # (P,)
             to_features = package.pca_components @ to_features                    # (P, B)
         return to_features, offset
 
@@ -762,6 +822,7 @@ class _HsiPackageBase(PushbroomLineClassifier):
         """``(spectra, columns)`` the preprocessing starts from: a resampled input on the training
         bands; with the package's L2 normalization every pixel's training bands divided by the norm
         of its (derivative) spectrum (see :func:`_l2_rows`), as an ``(n, B)`` array."""
+        self._check_columns(binned, columns)
         if isinstance(columns, Resampled):
             binned, columns = columns.apply(binned), self.selected_bands
         if not self._l2:
@@ -1264,6 +1325,105 @@ class HsiMlpClassifier(_HsiPackageBase):
         return ids, confidence
 
 
+class HsiXgbClassifier(_HsiPackageBase):
+    """Gradient-boosted trees trained in HSI MLOps (``xgboost.sklearn.XGBClassifier`` in a
+    ``.hsipkg``), run in numpy without xgboost.
+
+    Per slit pixel the package's preprocessing, selected bands, optional PCA and StandardScaler give
+    the features ``f`` (linear from the bands on: one ``(bands, F)`` product in float64, then float32
+    as xgboost compares them); every tree is walked from its root to a leaf; the class is the
+    largest margin, its confidence the softmax probability (``XGBClassifier.predict`` /
+    ``predict_proba``, not calibrated further).
+
+    Two engines give the very same margins: ``engine = 'numpy'`` is the reference walk
+    (``hsi_package.XgbModel.margins``: one level per step for all pixels and trees at once, plain
+    numpy, numpy 1.26 or 2.x; ~30 ms per 640-pixel line with 500 trees) and ``'numba'`` (the
+    default, :func:`_xgb_margins`: one pixel at a time over parallel rows; ~1-2 ms per line).
+
+    A pixel without features gets the package's background class (else the class of z = 0) and
+    confidence 0. ``mlc_reg_covar`` does not apply. Read-only after construction (workers share it).
+    """
+
+    def __init__(self, model_artifact_path, mlc_reg_covar: float = 0.0, package=None) -> None:
+        """``package``: the already loaded ``hsi_package.HsiPackage`` of the file (else it is loaded)."""
+        to_features, offset = self._setup(model_artifact_path, mlc_reg_covar, package)
+        package = self.package
+        if package.xgb is None:
+            raise ValueError(f"{self.path}: {package.algorithm} package, not an XGBoost (use load_classifier)")
+        # f = z @ affine + shift: the selected bands (or their derivative, or PCA scores) through the scaler
+        self._affine = np.ascontiguousarray((to_features / package.scaler_scale[:, None]).T)          # (B, F)
+        self._shift = (offset - package.scaler_mean) / package.scaler_scale
+        xgb = package.xgb
+        self._trees = (np.ascontiguousarray(xgb.feature, dtype=np.intp), np.ascontiguousarray(xgb.threshold),
+                       np.ascontiguousarray(xgb.left, dtype=np.intp), np.ascontiguousarray(xgb.default_left),
+                       np.ascontiguousarray(xgb.value), np.ascontiguousarray(xgb.roots, dtype=np.intp),
+                       np.ascontiguousarray(xgb.tree_class, dtype=np.intp),
+                       np.ascontiguousarray(xgb.base_score, dtype=np.float64))
+        self.engine = 'numba'                             # 'numpy': XgbModel.margins (the reference walk)
+        # compile (or load from the Numba cache) now, not on the first camera line
+        self.predict(np.zeros((1, self.n_bands), np.float32), self.selected_bands)
+
+    @property
+    def chain(self) -> str:
+        if not self.mlc_reg_covar:
+            return self.package.chain
+        return f"{self.package.chain} (model.mlc_reg_covar {self.mlc_reg_covar:g} ignored: not an MLC)"
+
+    def margins(self, features: np.ndarray) -> np.ndarray:
+        """``(n, K)`` float64 margins of features ``(n, F)`` (compared as float32, as xgboost does)."""
+        f = np.ascontiguousarray(features, dtype=np.float32)
+        if self.engine == 'numpy':
+            return self.package.xgb.margins(f)
+        out = np.empty((f.shape[0], self.classes_.size))
+        _xgb_margins(f, *self._trees, out)
+        return out
+
+    def features(self, binned: np.ndarray, columns) -> tuple[np.ndarray, np.ndarray]:
+        """``(scaled features (n, F) float64, valid (n,))`` the trees are given."""
+        binned, columns = self._inputs(binned, columns)
+        z, good = self._spectra(binned, columns, np.float64)
+        with np.errstate(over='ignore', invalid='ignore'):
+            features = z @ self._affine + self._shift
+        good &= np.isfinite(features).all(axis=1)
+        features[~good] = self._shift                     # z = 0: finite, the class of an empty spectrum
+        return features, good
+
+    def _margins(self, binned: np.ndarray, columns) -> tuple[np.ndarray, np.ndarray]:
+        features, good = self.features(binned, columns)
+        margins = np.empty((features.shape[0], self.classes_.size))
+        for start in range(0, features.shape[0], self._CHUNK):          # bounds the (pixels, trees) scratch
+            stop = start + self._CHUNK
+            margins[start:stop] = self.margins(features[start:stop])
+        return margins, good
+
+    def predict(self, binned: np.ndarray, columns: np.ndarray) -> np.ndarray:
+        """Class id (uint8) of every slit pixel of one ``(slit, n_bins)`` frame (``XGBClassifier.predict``)."""
+        margins, good = self._margins(binned, columns)
+        ids = self._class_ids[margins.argmax(axis=1)]
+        if self._invalid_class is not None and not good.all():
+            ids[~good] = self._invalid_class
+        return ids
+
+    def probabilities(self, binned: np.ndarray, columns: np.ndarray) -> np.ndarray:
+        """``(n, classes)`` ``XGBClassifier.predict_proba`` (float64); offline checks only."""
+        from hsi_package import mlp_probabilities
+        return mlp_probabilities(self._margins(binned, columns)[0])
+
+    def predict_confidence(self, binned: np.ndarray, columns: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """``(class ids, confidence)``: the largest margin and its softmax probability; invalid pixels 0."""
+        from hsi_package import mlp_probabilities
+        margins, good = self._margins(binned, columns)
+        winner = margins.argmax(axis=1)
+        confidence = mlp_probabilities(margins)[np.arange(winner.size), winner].astype(np.float32)
+        confidence[~np.isfinite(confidence)] = 0.0
+        ids = self._class_ids[winner]
+        if not good.all():
+            confidence[~good] = 0.0
+            if self._invalid_class is not None:
+                ids[~good] = self._invalid_class
+        return ids, confidence
+
+
 class HsiRegressor(_HsiPackageBase):
     """A regression package (``task_type`` "regression", e.g. moisture): one value per slit pixel.
 
@@ -1338,6 +1498,7 @@ class HsiRegressor(_HsiPackageBase):
         """:meth:`predict_values` of many pixels ``(..., C)`` (e.g. a spectrum history), in chunks."""
         from regression_engines import predict_bulk
         spectra = np.asarray(spectra)
+        self._check_columns(spectra, columns)
         if isinstance(columns, Resampled):
             flat = columns.apply(spectra.reshape(-1, spectra.shape[-1]))
             spectra, columns = flat.reshape(spectra.shape[:-1] + (flat.shape[-1],)), self.selected_bands

@@ -407,6 +407,24 @@ def test_package_binds_every_training_band(package_path):
         model.bind(None, 11)
 
 
+def test_predict_refuses_columns_that_are_not_its_binding(package_path):
+    """The kernels index the line with the columns unchecked: wrong ones must raise, not classify."""
+    model = load_classifier(package_path)
+    wider = 890.0 + 5.0 * np.arange(16)
+    x = np.random.default_rng(5).uniform(0.1, 0.6, (8, wider.size)).astype(np.float32)
+    columns, _ = model.bind(wider, wider.size)
+    assert model.predict(x, columns).shape == (8,)
+    for call in (model.predict, model.predict_confidence):
+        with pytest.raises(ValueError, match='16 input columns given, the model takes 12 bands'):
+            call(x, np.arange(wider.size))                    # every input band, not the binding
+        with pytest.raises(ValueError, match='do not lie in the input'):
+            call(x[:, :10], columns)                          # the binding of a wider input
+    binding, _ = model.bind(WAVELENGTHS + 1.2, WAVELENGTHS.size)          # resampled, for 12 columns
+    assert model.predict(x[:, :WAVELENGTHS.size], binding).shape == (8,)
+    with pytest.raises(ValueError, match='bind'):
+        model.predict(x, binding)                             # ... handed a 16-column input
+
+
 def test_package_pixel_without_a_spectrum_is_background(package_path):
     """A constant, NaN or infinite spectrum has no SNV (the pipeline's warm-up frame is all zero)."""
     model = load_classifier(package_path)
@@ -692,3 +710,6 @@ def test_delivered_l2_package_runs_on_the_camera_grid():
     columns, _ = model.bind(grid, grid.size)
     x = np.random.default_rng(3).uniform(0.1, 0.6, (64, grid.size)).astype(np.float32)
     assert model.predict(x, columns).shape == (64,)
+    # all 159 columns are not its binding (its spectral range keeps 141): refused, never classified
+    with pytest.raises(ValueError, match='159 input columns given, the model takes 141 bands'):
+        model.predict(x, np.arange(grid.size))

@@ -13,6 +13,7 @@ package: a zip named ``*.hsipkg`` (often inside another ``.zip``) holding ``mani
     reflectance (159 bands) -> [SNV | 1st derivative] -> band selection -> [PCA] -> StandardScaler -> SGD | PLS-DA
     reflectance (159 bands) -> [SNV | 1st derivative] -> band selection -> [PCA] -> StandardScaler -> MLP
     reflectance (159 bands) -> [1st derivative] -> L2 normalization -> band selection -> ... (classification)
+    reflectance (159 bands) -> [SNV | 1st derivative] -> band selection -> [PCA] -> StandardScaler -> XGBoost
 
 What is read, and how it is kept honest:
 
@@ -39,6 +40,14 @@ What is read, and how it is kept honest:
   ``inference_engine.HsiMlpClassifier`` folds the band selection / PCA / scaler into the first
   layer. Its weights cannot be compared with the training reference (the scaler and PCA are, as
   for an SVM); the classes the MLP gives the reference's class means are reported.
+* An XGBoost package is ``xgboost.sklearn.XGBClassifier``: its booster is pickled as the bytes of
+  xgboost's own serialization (UBJSON: config + trees), which :func:`_ubjson` reads as plain
+  values - xgboost is not needed and nothing of it runs. The trees (numerical splits only, one
+  output per tree) become flat arrays (:class:`XgbModel`); a split goes left when the feature,
+  as float32, is below its float32 threshold, as xgboost compares. The starting margin
+  (``base_score``) must be the log class prior of the reference's class counts (xgboost's
+  boost-from-average), which also says it is a margin; the classes the trees give the
+  reference's class means are reported.
 * ``artifact_sha256`` of the manifest is checked for every file that is read.
 * ``training_spectral_reference.json`` (class means of the training spectra after the
   preprocessing) is the package's own evidence: the class means of the model must equal those
@@ -78,7 +87,7 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_ALGORITHMS = ('MLC', 'SVM', 'SGD', 'PLS-DA', 'MLP')
+SUPPORTED_ALGORITHMS = ('MLC', 'SVM', 'SGD', 'PLS-DA', 'MLP', 'XGBoost')
 # classes of other libraries a package may pickle, read as attribute holders like hsi_lab_core's
 _SVM_HOLDERS = {('sklearn.svm._classes', 'SVC'), ('sklearn.svm.classes', 'SVC')}
 _SGD_HOLDERS = {('sklearn.linear_model._stochastic_gradient', 'SGDClassifier'),
@@ -109,10 +118,22 @@ _RANDOM_STATE_GLOBALS = {('numpy.random._pickle', '__randomstate_ctor'),
                          ('numpy.random._pickle', '__bit_generator_ctor'),
                          ('numpy.random._pickle', '__generator_ctor'),
                          ('numpy.random._mt19937', 'MT19937'), ('numpy.random._pcg64', 'PCG64')}
+# an XGBClassifier and its Booster (whose state is the bytes of xgboost's serialization, a bytearray)
+_XGB_HOLDERS = {('xgboost.sklearn', 'XGBClassifier'), ('xgboost.core', 'Booster')}
+# pipeline.joblib (read for a per-band min-max, whose fitted state is only there): the sklearn Pipeline
+# around Studio's own steps (module spectral_pipeline, wrappers of hsi_lab_core classes)
+_PIPELINE_HOLDERS = {('sklearn.pipeline', 'Pipeline')}
+_STUDIO_MODULE = 'spectral_pipeline'
+#: XGBoost objectives this reader runs: one margin per class, the class is the largest
+XGB_OBJECTIVES = ('multi:softprob', 'multi:softmax')
+_XGB_HESSIAN_TOLERANCE = 1e-3         # tree integrity: a node's hessian sum = its children's (float32 sums)
+_XGB_PRIOR_TOLERANCE = 1e-4           # base_score vs the log class prior of the reference (after centring)
+_UBJSON_MAX_DEPTH = 64                # nesting of the booster's UBJSON (xgboost's is < 10)
 #: MLPClassifier activations of the hidden layers this reader runs
 MLP_ACTIVATIONS = ('relu', 'tanh', 'logistic', 'identity')
 _FOREIGN_HOLDERS = (_SVM_HOLDERS | _SGD_HOLDERS | _SGD_LOSS_HOLDERS | _PCA_HOLDERS | _PLS_HOLDERS
-                    | _LINEAR_REGRESSION_HOLDERS | _SCALER_HOLDERS | _MLP_HOLDERS | _MLP_STATE_HOLDERS)
+                    | _LINEAR_REGRESSION_HOLDERS | _SCALER_HOLDERS | _MLP_HOLDERS | _MLP_STATE_HOLDERS
+                    | _XGB_HOLDERS | _PIPELINE_HOLDERS)
 #: regression algorithms (``task_type`` "regression"): one continuous target per pixel
 SUPPORTED_REGRESSIONS = ('PLSR', 'Ridge', 'LinearRegression', 'MLE')
 # HSI MLOps exports a PLSRegression of one target as algorithm 'PLS-DA' with task_type 'regression'
@@ -132,13 +153,21 @@ _SGD_LOSSES = ('hinge', 'log_loss', 'log', 'modified_huber', 'squared_hinge', 'p
 _SCALER_TOLERANCE = 1e-8              # scaler mean / variance vs the ones the reference gives (relative)
 _GAMMA_TOLERANCE = 1e-8               # SVM gamma 'scale' vs the one the reference gives (relative)
 # preprocessing step lists of pipeline_audit this reader implements (in this order, nothing else)
-SUPPORTED_STEPS = ('snv', 'first_derivative', 'savitzky_golay', 'l2_normalization')
+SUPPORTED_STEPS = ('snv', 'first_derivative', 'savitzky_golay', 'l2_normalization', 'per_band_minmax')
 # savitzky_golay then first_derivative (HSI MLOps use_sg + use_d1): Savitzky-Golay smoothing, then the
 # Savitzky-Golay first derivative of the smoothed spectrum (both linear: one matrix)
 # l2_normalization last (HSI MLOps use_l2): every spectrum divided by its Euclidean norm over all bands
-_SUPPORTED_CHAINS = ((), ('snv',), ('first_derivative',), ('savitzky_golay', 'first_derivative'),
-                     ('l2_normalization',), ('first_derivative', 'l2_normalization'),
-                     ('savitzky_golay', 'first_derivative', 'l2_normalization'))
+# per_band_minmax last (HSI Studio use_norm01): every band x * scale + min, fitted on the training rows
+# (sklearn MinMaxScaler, range [0, 1], no clipping), after any of the chains above
+_BASE_CHAINS = ((), ('snv',), ('first_derivative',), ('savitzky_golay', 'first_derivative'),
+                ('l2_normalization',), ('first_derivative', 'l2_normalization'),
+                ('savitzky_golay', 'first_derivative', 'l2_normalization'))
+_SUPPORTED_CHAINS = _BASE_CHAINS + tuple(chain + ('per_band_minmax',) for chain in _BASE_CHAINS)
+_MINMAX_IMPLEMENTATION = 'hsi_lab_core.preprocessing.PerBandMinMaxTransformer'
+_MINMAX_HOLDER = ('hsi_lab_core.preprocessing.scaling', 'PerBandMinMaxTransformer')
+_MINMAX_TOLERANCE = 1e-12             # scale_ / min_ vs 1 / data_range_ and -data_min_ * scale_ (relative)
+_MINMAX_MEAN_TOLERANCE = 1e-9         # class means of min-max scaled training spectra lie in [0, 1]
+_IDENTITY_SCALER = 'IdentityScaler'
 _L2_IMPLEMENTATION = 'hsi_lab_core.preprocessing.l2_normalize'
 _L2_TOLERANCE = 0.005                 # preprocessed class means: sum(mean^2 + sd^2) = 1 within this
 _DERIVATIVE_IMPLEMENTATION = 'hsi_lab_core.preprocessing.savgol_derivative'
@@ -241,6 +270,61 @@ class MlpModel:
         return (s[:, 0] > 0).astype(np.intp) if s.shape[1] == 1 else s.argmax(axis=1)
 
 
+@dataclass
+class XgbModel:
+    """An ``xgboost.sklearn.XGBClassifier`` (gbtree, numerical splits, one output per tree) as
+    flat arrays over the nodes of all its trees.
+
+    Tree ``t`` starts at node ``roots[t]``; at an inner node ``i`` a pixel goes to ``left[i]``
+    when its feature ``feature[i]`` (as float32) is below ``threshold[i]`` (float32), else to
+    ``left[i] + 1`` (xgboost keeps the two children together); a missing value (NaN) goes left
+    when ``default_left[i]``. A leaf points to itself with threshold +inf, so a pixel stays there
+    however many steps run. The margin of class ``k`` is ``base_score[k]`` plus the leaf values
+    ``value`` of the trees with ``tree_class == k``; the class is the largest margin
+    (``XGBClassifier.predict``), its probability the softmax (``predict_proba``).
+    """
+    feature: np.ndarray              # (N,) intp, 0 at leaves
+    threshold: np.ndarray            # (N,) float32, +inf at leaves
+    left: np.ndarray                 # (N,) intp: left child (right = left + 1); a leaf: itself
+    default_left: np.ndarray         # (N,) bool: where NaN goes (True at leaves)
+    value: np.ndarray                # (N,) float32 leaf value (0 at inner nodes)
+    roots: np.ndarray                # (T,) intp
+    tree_class: np.ndarray           # (T,) intp: the class (output) each tree adds to
+    base_score: np.ndarray           # (K,) float32 starting margin
+    depth: int                       # deepest leaf (steps a pixel takes at most)
+    rounds: int                      # boosting rounds (T / K)
+    objective: str
+    version: str                     # xgboost version that wrote it
+
+    def leaves(self, features: np.ndarray) -> np.ndarray:
+        """``(n, T)`` node index of the leaf every pixel reaches in every tree (numpy)."""
+        x = np.ascontiguousarray(features, dtype=np.float32)
+        node = np.broadcast_to(self.roots, (x.shape[0], self.roots.size)).copy()
+        missing = bool(np.isnan(x).any())
+        for _ in range(self.depth):
+            v = np.take_along_axis(x, self.feature[node], axis=1)
+            right = v >= self.threshold[node]
+            if missing:
+                right |= np.isnan(v) & ~self.default_left[node]
+            node = self.left[node] + right
+        return node
+
+    def margins(self, features: np.ndarray) -> np.ndarray:
+        """``(n, K)`` float64 margins (``XGBClassifier.predict(output_margin=True)``)."""
+        leaf_values = self.value[self.leaves(features)].astype(np.float64)
+        onehot = np.zeros((self.roots.size, self.base_score.size))
+        onehot[np.arange(self.roots.size), self.tree_class] = 1.0
+        return leaf_values @ onehot + self.base_score
+
+    def probabilities(self, features: np.ndarray) -> np.ndarray:
+        """``(n, classes)``: ``XGBClassifier.predict_proba`` (softmax of the margins)."""
+        return mlp_probabilities(self.margins(features))
+
+    def predict_index(self, features: np.ndarray) -> np.ndarray:
+        """Index (into the classes) of ``XGBClassifier.predict``."""
+        return self.margins(features).argmax(axis=1)
+
+
 def mlp_activation(x: np.ndarray, kind: str) -> np.ndarray:
     """The hidden-layer activation of ``MLPClassifier`` (sklearn ``ACTIVATIONS``)."""
     if kind == 'relu':
@@ -337,6 +421,7 @@ class HsiPackage:
     scaler_samples: float | None = None       # rows the scaler was fitted on, if stored
     linear: LinearModel | None = None         # the model of an SGD package
     mlp: MlpModel | None = None               # the model of an MLP package
+    xgb: XgbModel | None = None               # the model of an XGBoost package
     # PCA between the selected bands and the scaler (not before an SVM): p = (x[selected] - pca_mean)
     # @ pca_components.T, then the scaler works on p (scaler_mean / scaler_scale are then (P,))
     pca_mean: np.ndarray | None = None        # (F,)
@@ -351,6 +436,10 @@ class HsiPackage:
     # L2 normalization after the (derivative) step: every spectrum divided by the Euclidean norm of
     # ``derivative @ x`` (of ``x`` without a derivative) over all bands
     l2: bool = False
+    # per-band min-max after the steps above, at every band: x * minmax_scale + minmax_min (B,); None = not used
+    minmax_scale: np.ndarray | None = None
+    minmax_min: np.ndarray | None = None
+    scaler_kind: str = 'StandardScaler'        # 'StandardScaler' | 'IdentityScaler' (mean 0, scale 1)
 
     @property
     def is_regression(self) -> bool:
@@ -372,6 +461,9 @@ class HsiPackage:
         if self.mlp is not None:
             layers = ' x '.join(str(h) for h in self.mlp.hidden) or 'no'
             return f"MLP {self.classes.size} classes (hidden {layers}, {self.mlp.activation})"
+        if self.xgb is not None:
+            return (f"XGBoost {self.classes.size} classes ({self.xgb.roots.size} trees = {self.xgb.rounds} rounds x "
+                    f"{self.classes.size}, depth <= {self.xgb.depth}, largest margin)")
         return f"{self.algorithm} {self.classes.size} classes"
 
     @property
@@ -386,11 +478,13 @@ class HsiPackage:
             steps.append(f"1st derivative (Savitzky-Golay {p['window']}/{p['polyorder']})")
         if self.l2:
             steps.append('L2 norm')
+        if self.minmax_scale is not None:
+            steps.append('per-band min-max')
         if self.selected.size != self.wavelengths.size:
             steps.append(f"{self.selected.size} bands")
         if self.pca_components is not None:
             steps.append(f"PCA {self.pca_components.shape[0]}")
-        steps += ['StandardScaler', self.model_text]
+        steps += [self.scaler_kind, self.model_text]
         return ' -> '.join(steps)
 
     def describe(self) -> str:
@@ -433,7 +527,7 @@ def load_package(path) -> HsiPackage:
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"{path.name}: manifest.json is not readable JSON ({exc})") from exc
     checks = [_check_sha256(path, manifest, files, ('model.joblib', 'scaler.joblib', 'pca.joblib',
-                                                    'training_spectral_reference.json'))]
+                                                    'pipeline.joblib', 'training_spectral_reference.json'))]
 
     if manifest.get('task_type') == 'regression':
         return _load_regression(path, manifest, files, checks)
@@ -441,8 +535,12 @@ def load_package(path) -> HsiPackage:
     if algorithm not in SUPPORTED_ALGORITHMS or manifest.get('task_type') != 'classification':
         raise ValueError(f"{path.name}: algorithm {algorithm!r} ({manifest.get('task_type')}) is not supported; "
                          f"this reader runs {', '.join(SUPPORTED_ALGORITHMS)} classification packages")
-    wavelengths, snv, derivative_parameters, selected, l2 = _feature_chain(path, manifest)
+    wavelengths, snv, derivative_parameters, selected, l2, minmax = _feature_chain(path, manifest)
     derivative = derivative_matrix(derivative_parameters, wavelengths.size)
+    minmax_scale = minmax_min = None
+    if minmax:
+        minmax_scale, minmax_min, minmax_text = _minmax(path, manifest, files, wavelengths.size)
+        checks.append(minmax_text)
     pca_mean = pca_components = pca_variance = pca_samples = None
     if (manifest.get('pipeline_audit') or {}).get('pca') is not None:
         if algorithm == 'SVM':                  # its gamma check needs the band features
@@ -451,7 +549,8 @@ def load_package(path) -> HsiPackage:
         pca_mean, pca_components, pca_variance, pca_samples = _pca(path, manifest, files, selected.size)
     n_scaled = selected.size if pca_components is None else pca_components.shape[0]
     scaler_mean, scaler_scale, scaler_var, scaler_samples = _scaler(path, manifest, files, n_scaled)
-    svm = means = covariances = priors = linear = mlp = None
+    scaler_kind = _scaler_kind(manifest)
+    svm = means = covariances = priors = linear = mlp = xgb = None
     if algorithm == 'SVM':
         classes, svm = _svm(path, files, n_scaled)
     elif algorithm == 'SGD':
@@ -460,6 +559,8 @@ def load_package(path) -> HsiPackage:
         classes, linear = _plsda(path, files, n_scaled)
     elif algorithm == 'MLP':
         classes, mlp = _mlp(path, files, n_scaled)
+    elif algorithm == 'XGBoost':
+        classes, xgb = _xgboost(path, files, n_scaled)
     else:
         classes, means, covariances, priors = _mlc(path, files, n_scaled)
 
@@ -485,8 +586,9 @@ def load_package(path) -> HsiPackage:
         input_units=input_units, metric=_metric_text(manifest), exported_at=str(manifest.get('exported_at', '?')),
         lab_core_version=str(manifest.get('hsi_lab_core_version', '?')), checks=checks,
         derivative=derivative, derivative_parameters=derivative_parameters, svm=svm, scaler_var=scaler_var,
-        scaler_samples=scaler_samples, linear=linear, mlp=mlp, pca_mean=pca_mean,
-        pca_components=pca_components, pca_variance=pca_variance, pca_samples=pca_samples, l2=l2)
+        scaler_samples=scaler_samples, linear=linear, mlp=mlp, xgb=xgb, pca_mean=pca_mean,
+        pca_components=pca_components, pca_variance=pca_variance, pca_samples=pca_samples, l2=l2,
+        minmax_scale=minmax_scale, minmax_min=minmax_min, scaler_kind=scaler_kind)
     checks.append(_check_reference(path, package, files.get('training_spectral_reference.json')))
     package.training = _training_spectra(package, files.get('training_spectral_reference.json'))
     logger.info("Model package loaded\n%s", package.describe())
@@ -512,9 +614,10 @@ def _load_regression(path: Path, manifest: dict, files: dict, checks: list) -> H
     if algorithm is None:
         raise ValueError(f"{path.name}: regression algorithm {raw_algorithm!r} is not supported; this reader runs "
                          f"{', '.join(SUPPORTED_REGRESSIONS)} regression packages")
-    wavelengths, snv, derivative_parameters, selected, l2 = _feature_chain(path, manifest)
-    if l2:
-        raise ValueError(f"{path.name}: l2_normalization in a regression package is not implemented (it is for "
+    wavelengths, snv, derivative_parameters, selected, l2, minmax = _feature_chain(path, manifest)
+    if l2 or minmax:
+        step = 'l2_normalization' if l2 else 'per_band_minmax'
+        raise ValueError(f"{path.name}: {step} in a regression package is not implemented (it is for "
                          "classification packages)")
     derivative = derivative_matrix(derivative_parameters, wavelengths.size)
     pca_mean = pca_components = pca_variance = pca_samples = None
@@ -880,7 +983,8 @@ def _size_ok(info: zipfile.ZipInfo, where: str) -> None:
 
 
 def _members(package: zipfile.ZipFile, where: str) -> dict:
-    wanted = ('manifest.json', 'model.joblib', 'scaler.joblib', 'training_spectral_reference.json', 'pca.joblib')
+    wanted = ('manifest.json', 'model.joblib', 'scaler.joblib', 'training_spectral_reference.json', 'pca.joblib',
+              'pipeline.joblib')
     files = {}
     for name in wanted:
         if name in package.namelist():
@@ -993,12 +1097,16 @@ def _restricted_unpickler():
                 return found
             if (module, name) in _RANDOM_STATE_GLOBALS:          # an MLP's random state: inert, never built
                 return _inert_random_state
-            if module == 'hsi_lab_core' or module.startswith('hsi_lab_core.') or (module, name) in _FOREIGN_HOLDERS:
+            if (module, name) == ('builtins', 'bytearray'):      # an XGBoost booster's bytes (plain data)
+                return bytearray
+            if module in ('hsi_lab_core', _STUDIO_MODULE) or module.startswith('hsi_lab_core.') \
+                    or (module, name) in _FOREIGN_HOLDERS:
                 return type(name, (_Holder,), {'__module__': module})
             raise pickle.UnpicklingError(f"refused {module}.{name}: a model package may hold numpy arrays, "
                                          "hsi_lab_core objects and the sklearn SVC / SGDClassifier / "
-                                         "PLSRegression / MLPClassifier / Ridge / LinearRegression / PCA / "
-                                         "StandardScaler this reader runs only")
+                                         "PLSRegression / MLPClassifier / XGBClassifier / Ridge / "
+                                         "LinearRegression / PCA / StandardScaler / Pipeline this reader "
+                                         "runs only")
 
     return RestrictedUnpickler
 
@@ -1163,7 +1271,7 @@ def _derivative_parameters(path: Path, step: dict, n_bands: int, default_delta=N
 
 def _feature_chain(path: Path, manifest: dict) -> tuple:
     """``(wavelengths of every input band, SNV on?, first-derivative parameters ({} = none),
-    selected band indices, L2 normalization on?)`` from the manifest."""
+    selected band indices, L2 normalization on?, per-band min-max on?)`` from the manifest."""
     audit = manifest.get('pipeline_audit')
     if not isinstance(audit, dict):
         raise ValueError(f"{path.name}: the manifest has no pipeline_audit (which steps did the training use?)")
@@ -1223,7 +1331,90 @@ def _feature_chain(path: Path, manifest: dict) -> tuple:
         if step.get('parameters'):
             raise ValueError(f"{path.name}: l2_normalization with parameters {step['parameters']!r} is not "
                              "supported (the plain Euclidean norm over all bands is)")
-    return wavelengths, 'snv' in steps, derivative, selected, l2
+    minmax = 'per_band_minmax' in steps
+    if minmax:
+        step = step_list[steps.index('per_band_minmax')]
+        implementation = step.get('implementation', _MINMAX_IMPLEMENTATION)
+        if implementation != _MINMAX_IMPLEMENTATION:
+            raise ValueError(f"{path.name}: per_band_minmax by {implementation!r} is not supported "
+                             f"({_MINMAX_IMPLEMENTATION} is)")
+        span = (step.get('parameters') or {}).get('range', [0.0, 1.0])
+        try:
+            plain = isinstance(span, (list, tuple)) and [float(v) for v in span] == [0.0, 1.0]
+        except (TypeError, ValueError):
+            plain = False
+        if not plain:
+            raise ValueError(f"{path.name}: per_band_minmax to the range {span!r} is not supported ([0, 1] is)")
+    return wavelengths, 'snv' in steps, derivative, selected, l2, minmax
+
+
+def _fingerprint(value) -> str:
+    """hsi_lab_core's fingerprint of a fitted array: sha256 of dtype, shape and bytes."""
+    arr = np.ascontiguousarray(np.asarray(value))
+    digest = hashlib.sha256()
+    digest.update(str(arr.dtype).encode('utf-8'))
+    digest.update(str(tuple(arr.shape)).encode('utf-8'))
+    digest.update(arr.tobytes())
+    return digest.hexdigest()
+
+
+def _minmax(path: Path, manifest: dict, files: dict, n_bands: int) -> tuple:
+    """``(scale (B,), min (B,), check text)`` of the per-band min-max: HSI Studio keeps its fitted
+    state only in pipeline.joblib (the spectral step's ``minmax_scaler_``). The transform is sklearn's
+    MinMaxScaler ``x * scale_ + min_``; scale_ / min_ must follow from data_min_ / data_max_ as sklearn
+    computes them, and data_min_ / data_max_ must be the arrays the manifest fingerprints."""
+    what = f"{path.name}/pipeline.joblib"
+    if 'pipeline.joblib' not in files:
+        raise ValueError(f"{path.name}: the package uses per_band_minmax, whose fitted state is in pipeline.joblib, "
+                         "but pipeline.joblib is missing")
+    pipeline = _load_joblib(files['pipeline.joblib'], what)
+    steps = getattr(pipeline, 'steps', None)
+    if not isinstance(steps, list) or not all(isinstance(s, tuple) and len(s) == 2 for s in steps):
+        raise ValueError(f"{what}: not a pipeline of (name, step) pairs")
+    found = [getattr(step, 'minmax_scaler_', None) for _, step in steps]
+    found = [scaler for scaler in found if scaler is not None]
+    if len(found) != 1:
+        raise ValueError(f"{what}: expected one fitted per-band min-max (minmax_scaler_), found {len(found)}")
+    holder = found[0]
+    kind = (type(holder).__module__, type(holder).__name__)
+    if kind != _MINMAX_HOLDER:
+        raise ValueError(f"{what}: the min-max is a {kind[0]}.{kind[1]}, not {'.'.join(_MINMAX_HOLDER)}")
+    span = getattr(holder, 'feature_range', None)
+    clip = getattr(holder, 'clip', None)
+    if not isinstance(span, tuple) or [float(v) for v in span] != [0.0, 1.0] or clip is not False:
+        raise ValueError(f"{what}: the min-max has feature_range {span!r}, clip {clip!r} (this reader implements "
+                         "(0, 1) without clipping)")
+    if getattr(holder, 'n_features_in_', None) != n_bands:
+        raise ValueError(f"{what}: the min-max was fitted on {getattr(holder, 'n_features_in_', None)} bands, the "
+                         f"package's axis has {n_bands}")
+    shape = (n_bands,)
+    scale, low = _array(holder, 'scale_', what, shape), _array(holder, 'min_', what, shape)
+    data_min, data_max = _array(holder, 'data_min_', what, shape), _array(holder, 'data_max_', what, shape)
+    data_range = data_max - data_min
+    if np.any(data_range < 0):
+        raise ValueError(f"{what}: data_max_ is below data_min_ at some band")
+    # sklearn: a zero range scales by 1 (_handle_zeros_in_scale), min_ = 0 - data_min_ * scale_
+    expected_scale = 1.0 / np.where(data_range == 0.0, 1.0, data_range)
+    expected_min = -data_min * expected_scale
+    error = max(float(np.abs(scale / expected_scale - 1.0).max()),
+                float(np.abs(low - expected_min).max() / max(float(np.abs(expected_min).max()), 1e-300)))
+    if not error <= _MINMAX_TOLERANCE:
+        raise ValueError(f"{what}: the min-max's scale_ / min_ are not those of its data_min_ / data_max_ "
+                         f"(relative difference {error:.3g})")
+    stated = ((manifest.get('pipeline_audit') or {}).get('fitted_state_fingerprints') or {})
+    checked = []
+    for key, name in (('minmax_data_min', 'data_min_'), ('minmax_data_max', 'data_max_')):
+        if stated.get(key) is None:
+            continue
+        if _fingerprint(getattr(holder, name)) != str(stated[key]).lower():
+            raise ValueError(f"{what}: the min-max's {name} is not the one the manifest fingerprints ({key})")
+        checked.append(name)
+    seen = np.asarray(getattr(holder, 'n_samples_seen_', np.nan), dtype=np.float64)
+    rows = f", fitted on {int(seen):,} spectra" if seen.ndim == 0 and np.isfinite(seen) else ''
+    prints = (f"{' / '.join(checked)} match the manifest's fingerprints" if checked
+              else "NO fingerprint in the manifest")
+    return scale, low, (f"per-band min-max [0, 1] over {n_bands} bands from pipeline.joblib{rows}: scale / min "
+                        f"follow from data min / max to {error:.1e}, {prints}")
 
 
 def _scaler(path: Path, manifest: dict, files: dict, n_features: int) -> tuple:
@@ -1232,8 +1423,11 @@ def _scaler(path: Path, manifest: dict, files: dict, n_features: int) -> tuple:
     final = (manifest.get('pipeline_audit') or {}).get('final_scaler')
     if final is None:
         return np.zeros(n_features), np.ones(n_features), None, None
+    if final.get('type') == _IDENTITY_SCALER:
+        return _identity_scaler(path, final, files, n_features)
     if final.get('type') != 'StandardScaler':
-        raise ValueError(f"{path.name}: final scaler {final.get('type')!r} is not supported (StandardScaler is)")
+        raise ValueError(f"{path.name}: final scaler {final.get('type')!r} is not supported (StandardScaler, "
+                         f"{_IDENTITY_SCALER} are)")
     stated = final.get('input_features')
     if stated is not None and stated != n_features:       # e.g. a scaler before the PCA, not after it
         raise ValueError(f"{path.name}: the final scaler takes {stated} features, the package's chain gives "
@@ -1254,6 +1448,33 @@ def _scaler(path: Path, manifest: dict, files: dict, n_features: int) -> tuple:
         seen = np.asarray(getattr(holder, 'n_samples_seen_', np.nan), dtype=np.float64)
         samples = float(seen) if seen.ndim == 0 and np.isfinite(seen) and seen > 0 else None
     return mean, scale, variance, samples
+
+
+def _scaler_kind(manifest: dict) -> str:
+    final = (manifest.get('pipeline_audit') or {}).get('final_scaler') or {}
+    return _IDENTITY_SCALER if final.get('type') == _IDENTITY_SCALER else 'StandardScaler'
+
+
+def _identity_scaler(path: Path, final: dict, files: dict, n_features: int) -> tuple:
+    """HSI Studio's no-op final scaler (mean 0, scale 1; used when the per-band min-max is the
+    scale): the stored arrays, when there, must be exactly that and the manifest's fingerprints."""
+    stated = final.get('input_features')
+    if stated is not None and stated != n_features:
+        raise ValueError(f"{path.name}: the final scaler takes {stated} features, the package's chain gives "
+                         f"{n_features} at that point")
+    if 'scaler.joblib' in files:
+        what = f"{path.name}/scaler.joblib"
+        holder = _load_joblib(files['scaler.joblib'], what)
+        if type(holder).__name__ != _IDENTITY_SCALER:
+            raise ValueError(f"{what}: holds a {type(holder).__name__}, the manifest names an {_IDENTITY_SCALER}")
+        for name, value in (('mean_', 0.0), ('scale_', 1.0)):
+            stored = _array(holder, name, what, (n_features,))
+            if not np.all(stored == value):
+                raise ValueError(f"{what}: {name} is not all {value:g}: not a no-op scaler")
+            key = name.rstrip('_') + '_fingerprint'
+            if final.get(key) is not None and _fingerprint(getattr(holder, name)) != str(final[key]).lower():
+                raise ValueError(f"{what}: {name} is not the one the manifest fingerprints ({key})")
+    return np.zeros(n_features), np.ones(n_features), None, None
 
 
 def _mlc(path: Path, files: dict, n_features: int) -> tuple:
@@ -1470,6 +1691,243 @@ def _mlp(path: Path, files: dict, n_features: int) -> tuple:
     return classes.astype(np.int64), model
 
 
+_UBJ_NUMBERS = {b'i': '>i1', b'U': '>u1', b'I': '>i2', b'l': '>i4', b'L': '>i8', b'd': '>f4', b'D': '>f8'}
+
+
+def _ubjson(blob: bytes, what: str):
+    """The value of a UBJSON document (xgboost's model serialization): dicts, lists, text,
+    numbers and typed arrays (as numpy arrays). Plain data only; malformed input -> ValueError."""
+    view = memoryview(blob)
+
+    def number(code, pos):
+        dtype = np.dtype(_UBJ_NUMBERS[code])
+        end = pos + dtype.itemsize
+        if end > len(blob):
+            raise ValueError('truncated')
+        return np.frombuffer(blob, dtype, 1, pos)[0].item(), end
+
+    def length(pos):
+        code = blob[pos:pos + 1]
+        if code not in _UBJ_NUMBERS or code in (b'd', b'D'):
+            raise ValueError(f"no length at {pos}")
+        n, pos = number(code, pos + 1)
+        if n < 0 or n > len(blob):
+            raise ValueError(f"length {n} at {pos}")
+        return n, pos
+
+    def value(pos, code, depth):
+        if depth > _UBJSON_MAX_DEPTH:
+            raise ValueError('nested too deep')
+        if code is None:
+            code, pos = blob[pos:pos + 1], pos + 1
+        if code in _UBJ_NUMBERS:
+            return number(code, pos)
+        if code == b'S':
+            n, pos = length(pos)
+            if pos + n > len(blob):
+                raise ValueError('truncated text')
+            return bytes(view[pos:pos + n]).decode('utf-8'), pos + n
+        if code in (b'T', b'F', b'Z'):
+            return {b'T': True, b'F': False, b'Z': None}[code], pos
+        if code == b'[':
+            typed = count = None
+            if blob[pos:pos + 1] == b'$':
+                typed, pos = blob[pos + 1:pos + 2], pos + 2
+            if blob[pos:pos + 1] == b'#':
+                count, pos = length(pos + 1)
+            if typed in _UBJ_NUMBERS and count is not None:
+                dtype = np.dtype(_UBJ_NUMBERS[typed])
+                end = pos + count * dtype.itemsize
+                if end > len(blob):
+                    raise ValueError('truncated array')
+                return np.frombuffer(blob, dtype, count, pos).astype(dtype.newbyteorder('='), copy=True), end
+            if typed is not None and count is None:
+                raise ValueError('typed array without a count')
+            items = []
+            while count is None or len(items) < count:
+                if count is None and blob[pos:pos + 1] == b']':
+                    return items, pos + 1
+                if pos >= len(blob):
+                    raise ValueError('truncated list')
+                item, pos = value(pos, typed, depth + 1)
+                items.append(item)
+            return items, pos
+        if code == b'{':
+            if blob[pos:pos + 1] in (b'$', b'#'):
+                raise ValueError('typed objects are not used by xgboost')
+            out = {}
+            while blob[pos:pos + 1] != b'}':
+                if pos >= len(blob):
+                    raise ValueError('truncated object')
+                key, pos = value(pos, b'S', depth + 1)
+                out[key], pos = value(pos, None, depth + 1)
+            return out, pos + 1
+        raise ValueError(f"unknown marker {code!r} at {pos - 1}")
+
+    try:
+        result, end = value(0, None, 0)
+    except (ValueError, UnicodeDecodeError, IndexError) as exc:
+        raise ValueError(f"{what}: the booster is not readable UBJSON ({exc})") from exc
+    if end != len(blob):
+        raise ValueError(f"{what}: {len(blob) - end} bytes after the booster's UBJSON document")
+    return result
+
+
+def _xgb_base_score(text, k: int, what: str) -> np.ndarray:
+    """``learner_model_param.base_score``: '[a,b,...]' (xgboost >= 3.1, one per class) or one number."""
+    try:
+        values = json.loads(text) if str(text).strip().startswith('[') else [float(text)] * k
+        values = np.asarray(values, dtype=np.float64).reshape(-1)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{what}: base_score {text!r} is not a number or a list of numbers") from exc
+    if values.size != k or not np.isfinite(values).all():
+        raise ValueError(f"{what}: base_score {text!r} is not {k} finite margins")
+    return values.astype(np.float32)
+
+
+def _xgb_tree(tree: dict, t: int, n_features: int, what: str) -> tuple:
+    """``(feature, threshold, left, default_left, value, depth)`` of one tree, node ids local."""
+    where = f"{what}: tree {t}"
+    try:
+        lefts = np.asarray(tree['left_children'], dtype=np.int64)
+        rights = np.asarray(tree['right_children'], dtype=np.int64)
+        parents = np.asarray(tree['parents'], dtype=np.int64)
+        split = np.asarray(tree['split_indices'], dtype=np.int64)
+        cond = np.asarray(tree['split_conditions'], dtype=np.float32)
+        default_left = np.asarray(tree['default_left']).astype(bool)
+        split_type = np.asarray(tree.get('split_type', np.zeros(lefts.size)), dtype=np.int64)
+        hessian = np.asarray(tree['sum_hessian'], dtype=np.float64)
+        param = tree.get('tree_param') or {}
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"{where} is not an xgboost tree ({exc})") from exc
+    n = lefts.size
+    if n < 1 or any(a.shape != (n,) for a in (rights, parents, split, cond, default_left, split_type, hessian)):
+        raise ValueError(f"{where}: its node arrays differ in length")
+    if int(param.get('num_nodes', n)) != n or int(param.get('num_deleted', 0)) != 0:
+        raise ValueError(f"{where}: {param.get('num_nodes')} nodes stated, {n} stored, "
+                         f"{param.get('num_deleted')} deleted (a pruned-in-place tree is not read)")
+    if int(param.get('size_leaf_vector', 1)) > 1:
+        raise ValueError(f"{where}: leaves of {param.get('size_leaf_vector')} values (multi_output_tree) are not "
+                         "implemented")
+    if (split_type != 0).any() or np.size(tree.get('categories_nodes', [])):
+        raise ValueError(f"{where}: categorical splits are not implemented (numerical features only)")
+    leaf = lefts == -1
+    if not np.array_equal(leaf, rights == -1):
+        raise ValueError(f"{where}: a node with only one child")
+    inner = ~leaf
+    if inner.any():
+        kids = lefts[inner]
+        if (kids < 1).any() or (kids + 1 >= n).any() or not np.array_equal(rights[inner], kids + 1):
+            raise ValueError(f"{where}: children are not pairs (left, left + 1) inside the tree")
+        if not (np.array_equal(parents[kids], np.flatnonzero(inner))
+                and np.array_equal(parents[kids + 1], np.flatnonzero(inner))):
+            raise ValueError(f"{where}: parents and children disagree")
+        if (split[inner] < 0).any() or (split[inner] >= n_features).any():
+            raise ValueError(f"{where}: a split on feature {int(split[inner].max())}, the model has {n_features}")
+        if not np.isfinite(cond[inner]).all():
+            raise ValueError(f"{where}: a split threshold is not finite")
+        total = hessian[kids] + hessian[kids + 1]
+        if (np.abs(total - hessian[inner]) > _XGB_HESSIAN_TOLERANCE * np.maximum(np.abs(hessian[inner]), 1.0)).any():
+            raise ValueError(f"{where}: a node's hessian sum is not its children's (a damaged tree)")
+    if not np.isfinite(cond[leaf]).all():
+        raise ValueError(f"{where}: a leaf value is not finite")
+    depth = np.zeros(n, np.int64)
+    seen = np.zeros(n, bool)
+    seen[0] = True
+    for i in range(n):                              # children always come after their parent
+        if inner[i]:
+            for child in (lefts[i], lefts[i] + 1):
+                if child <= i or seen[child]:
+                    raise ValueError(f"{where}: node {child} is not a tree below node {i}")
+                seen[child] = True
+                depth[child] = depth[i] + 1
+    if not seen.all():
+        raise ValueError(f"{where}: {int((~seen).sum())} nodes are not reachable from the root")
+    feature = np.where(leaf, 0, split)
+    threshold = np.where(leaf, np.float32(np.inf), cond).astype(np.float32)
+    left = np.where(leaf, np.arange(n), lefts)
+    value = np.where(leaf, cond, np.float32(0.0)).astype(np.float32)
+    return feature, threshold, left, default_left | leaf, value, int(depth.max())
+
+
+def _xgboost(path: Path, files: dict, n_features: int) -> tuple:
+    """``(classes, XgbModel)`` of a pickled ``xgboost.sklearn.XGBClassifier`` (never run: its
+    booster's serialization is read as UBJSON, see :func:`_ubjson`)."""
+    if 'model.joblib' not in files:
+        raise ValueError(f"{path.name}: model.joblib is missing")
+    what = f"{path.name}/model.joblib"
+    holder = _load_joblib(files['model.joblib'], what)
+    kind = (type(holder).__module__, type(holder).__name__)
+    if kind != ('xgboost.sklearn', 'XGBClassifier'):
+        raise ValueError(f"{what}: holds a {'.'.join(kind)}; an XGBoost package must hold xgboost XGBClassifier")
+    booster = getattr(holder, '_Booster', None)
+    raw = getattr(booster, 'handle', None)
+    if booster is None or (type(booster).__module__, type(booster).__name__) != ('xgboost.core', 'Booster') \
+            or not isinstance(raw, (bytes, bytearray)):
+        raise ValueError(f"{what}: the XGBClassifier holds no fitted Booster (_Booster.handle)")
+    if bytes(raw[:1]) != b'{':
+        raise ValueError(f"{what}: the booster is not xgboost's UBJSON serialization (older binary format)")
+    doc = _ubjson(bytes(raw), what)
+    try:
+        learner = doc['Model']['learner']
+        config = doc['Config']['learner']
+        gbm = learner['gradient_booster']
+        model = gbm['model']
+        trees = model['trees']
+        tree_info = np.asarray(model['tree_info'], dtype=np.int64)
+        param = learner['learner_model_param']
+        objective = str(config['learner_train_param']['objective'])
+        version = '.'.join(str(int(v)) for v in doc['Model'].get('version', []))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"{what}: the booster lacks {exc} (not an xgboost model document)") from exc
+    if gbm.get('name') != 'gbtree' or config['learner_train_param'].get('booster', 'gbtree') != 'gbtree':
+        raise ValueError(f"{what}: booster {gbm.get('name')!r}; only gbtree is implemented (dart / gblinear are not)")
+    if objective not in XGB_OBJECTIVES:
+        raise ValueError(f"{what}: objective {objective!r} is not implemented ({', '.join(XGB_OBJECTIVES)} are)")
+    if config['learner_train_param'].get('multi_strategy', 'one_output_per_tree') != 'one_output_per_tree':
+        raise ValueError(f"{what}: multi_strategy {config['learner_train_param'].get('multi_strategy')!r} is not "
+                         "implemented (one_output_per_tree is)")
+    k = int(param.get('num_class', 0))
+    classes = np.asarray(getattr(holder, 'classes_', np.arange(k)))
+    n_classes = int(getattr(holder, 'n_classes_', k))
+    if k < 2 or n_classes != k or classes.ndim != 1 or classes.size != k or classes.dtype.kind not in 'iu':
+        raise ValueError(f"{what}: num_class {k}, n_classes_ {n_classes}, classes_ {classes!r} do not agree")
+    if int(param.get('num_target', 1)) != 1:
+        raise ValueError(f"{what}: {param.get('num_target')} targets; one is implemented")
+    if int(param.get('num_feature', -1)) != n_features:
+        raise ValueError(f"{what}: the booster takes {param.get('num_feature')} features, the package's chain "
+                         f"gives {n_features}")
+    tree_param = model.get('gbtree_model_param') or {}
+    if int(tree_param.get('num_parallel_tree', 1)) != 1:
+        raise ValueError(f"{what}: num_parallel_tree {tree_param.get('num_parallel_tree')} (random forest "
+                         "boosting) is not implemented")
+    if not isinstance(trees, list) or not trees or int(tree_param.get('num_trees', len(trees))) != len(trees) \
+            or tree_info.shape != (len(trees),) or tree_info.min() < 0 or tree_info.max() >= k:
+        raise ValueError(f"{what}: {len(trees) if isinstance(trees, list) else '?'} trees, tree_info "
+                         f"{tree_info.shape} for {k} classes do not agree")
+    best = (learner.get('attributes') or {}).get('best_iteration')
+    if best is not None:                            # early stopping: sklearn predicts with the best rounds only
+        indptr = np.asarray(model.get('iteration_indptr', []), dtype=np.int64)
+        keep = int(indptr[int(best) + 1]) if indptr.size > int(best) + 1 else (int(best) + 1) * k
+        trees, tree_info = trees[:keep], tree_info[:keep]
+    base = _xgb_base_score(param.get('base_score'), k, what)
+
+    parts, roots, depth, start = [], [], 0, 0
+    for t, tree in enumerate(trees):
+        feature, threshold, left, default_left, value, d = _xgb_tree(tree, t, n_features, what)
+        parts.append((feature, threshold, left + start, default_left, value))
+        roots.append(start)
+        depth = max(depth, d)
+        start += feature.size
+    joined = [np.concatenate([part[i] for part in parts]) for i in range(5)]
+    xgb = XgbModel(feature=joined[0].astype(np.intp), threshold=joined[1].astype(np.float32),
+                   left=joined[2].astype(np.intp), default_left=joined[3].astype(bool),
+                   value=joined[4].astype(np.float32), roots=np.asarray(roots, dtype=np.intp),
+                   tree_class=tree_info.astype(np.intp), base_score=base, depth=int(depth),
+                   rounds=len(trees) // k, objective=objective, version=version or '?')
+    return classes.astype(np.int64), xgb
+
+
 def _plsda(path: Path, files: dict, n_features: int) -> tuple:
     """``(classes, LinearModel)`` of ``hsi_lab_core``'s ``PLSDAClassifier`` around a pickled
     ``sklearn.cross_decomposition.PLSRegression`` (read as attributes, never run).
@@ -1598,15 +2056,20 @@ def _check_reference(path: Path, package: HsiPackage, blob: bytes | None) -> str
         return f"training reference: no {_REFERENCE_DOMAIN} spectra (chain NOT verified)"
     n_bands = package.wavelengths.size
     derived = ''
+    before = rows                       # the preprocessed rows before a per-band min-max (SNV / L2 checks)
+    if package.minmax_scale is not None:
+        derived = _check_minmax_range(path, package, rows)
+        before = {cid: ((mean - package.minmax_min) / package.minmax_scale, sd / package.minmax_scale)
+                  for cid, (mean, sd) in rows.items() if mean.shape == (n_bands,) and sd.shape == (n_bands,)}
     if package.l2:
-        derived = _check_unit_norm(path, package, rows)
-    elif package.derivative is not None:
-        derived = _check_derivative(path, package, blob, rows)
+        derived += _check_unit_norm(path, package, before)
+    elif package.derivative is not None or (package.minmax_scale is not None and not package.snv):
+        derived += _check_derivative(path, package, blob, rows)
     worst = 0.0
     for k, cid in enumerate(package.classes):
         if int(cid) not in rows or rows[int(cid)][0].shape != (n_bands,):
             raise ValueError(f"{path.name}: the training reference has no {n_bands}-band spectrum of class {cid}")
-        mean, sd = rows[int(cid)]
+        mean, sd = before[int(cid)] if package.snv else rows[int(cid)]
         if package.snv:
             # SNV with the population SD over all bands: every spectrum has mean 0 and sum of squares
             # B, so the class mean sums to 0 and sum(mean^2 + sd^2) is B (B - 1 with the sample SD).
@@ -1617,7 +2080,7 @@ def _check_reference(path: Path, package: HsiPackage, blob: bytes | None) -> str
                     f"the population SD (sum of mean {mean.sum():.3g}, sum of squares {total:.2f}): the "
                     "package's preprocessing is not the one this reader implements")
         if package.means is not None:
-            features = mean[package.selected]
+            features = rows[int(cid)][0][package.selected]
             if package.pca_components is not None:
                 features = (features - package.pca_mean) @ package.pca_components.T
             scaled = (features - package.scaler_mean) / package.scaler_scale
@@ -1629,7 +2092,23 @@ def _check_reference(path: Path, package: HsiPackage, blob: bytes | None) -> str
     scaler = _check_scaler(path, package, rows, counts)
     text = "training reference ok: " + (f"class means reproduced to {worst:.1e}, " if package.means is not None else "")
     return (text + scaler + (", SNV = population SD over all bands" if package.snv else "") + derived
-            + _check_pls_counts(path, package, counts) + _mlp_on_means(package, rows))
+            + _check_pls_counts(path, package, counts) + _mlp_on_means(package, rows)
+            + _xgb_evidence(path, package, rows, counts))
+
+
+def _check_minmax_range(path: Path, package: HsiPackage, rows: dict) -> str:
+    """Per-band min-max: it was fitted on the training spectra, so their class means lie in [0, 1]
+    at every band (and some class reaches near 0 and near 1 when the classes span the range)."""
+    low, high = np.inf, -np.inf
+    for cid in package.classes:
+        if int(cid) not in rows:
+            raise ValueError(f"{path.name}: the training reference has no preprocessed spectrum of class {cid}")
+        mean = rows[int(cid)][0]
+        low, high = min(low, float(mean.min())), max(high, float(mean.max()))
+    if low < -_MINMAX_MEAN_TOLERANCE or high > 1.0 + _MINMAX_MEAN_TOLERANCE:
+        raise ValueError(f"{path.name}: the preprocessed training class means reach {low:.4g} .. {high:.4g}, outside "
+                         "the per-band min-max range [0, 1]: the min-max was not fitted on these spectra")
+    return f", class means inside the min-max range ({low:.3f} .. {high:.3f})"
 
 
 def _check_unit_norm(path: Path, package: HsiPackage, rows: dict) -> str:
@@ -1663,6 +2142,37 @@ def _mlp_on_means(package: HsiPackage, rows: dict) -> str:
     right = int((package.mlp.predict_index(scaled) == np.arange(package.classes.size)).sum())
     return f", MLP gives {right} of {package.classes.size} class means their own class"
 
+
+
+def _xgb_evidence(path: Path, package: HsiPackage, rows: dict, counts: dict) -> str:
+    """XGBoost: the starting margin must be the log class prior of the reference's counts (xgboost's
+    boost-from-average: it shows the base score is a margin, in the class order of the trees);
+    the classes the trees give the reference's class means are reported."""
+    xgb = package.xgb
+    if xgb is None:
+        return ''
+    try:
+        n = np.array([float(counts[int(cid)]) for cid in package.classes])
+    except (KeyError, TypeError, ValueError):
+        n = None
+    if n is None or not (n > 0).all():
+        prior = ", base score NOT verified (the reference has no class counts)"
+    elif np.ptp(xgb.base_score) == 0:
+        prior = ", base score the same for every class (as xgboost < 3.1 starts; no class prior to check)"
+    else:
+        log_prior = np.log(n / n.sum())
+        diff = float(np.abs((xgb.base_score - xgb.base_score.mean()) - (log_prior - log_prior.mean())).max())
+        if diff > _XGB_PRIOR_TOLERANCE:
+            raise ValueError(f"{path.name}: the XGBoost base score {np.round(xgb.base_score, 4).tolist()} is not the "
+                             f"log class prior of the training reference's counts {n.astype(int).tolist()} (off by "
+                             f"{diff:.3g}): the margins are not the ones implemented here")
+        prior = f", base score = log class prior of the reference (within {diff:.1e})"
+    features = np.array([rows[int(cid)][0][package.selected] for cid in package.classes])
+    if package.pca_components is not None:
+        features = (features - package.pca_mean) @ package.pca_components.T
+    scaled = (features - package.scaler_mean) / package.scaler_scale
+    right = int((xgb.predict_index(scaled) == np.arange(package.classes.size)).sum())
+    return f"{prior}, XGBoost gives {right} of {package.classes.size} class means their own class"
 
 
 def _check_pls_counts(path: Path, package: HsiPackage, counts: dict) -> str:
@@ -1771,6 +2281,8 @@ def _check_pca(path: Path, package: HsiPackage, rows: dict, counts: dict, ids=No
             f"training reference by {pca_error:.3g} / {scaler_error:.3g} (relative): the package's chain is not the "
             "one implemented here")
     text = f"PCA mean and scaler mean reproduced to {max(pca_error, scaler_error):.1e}"
+    if package.scaler_kind == _IDENTITY_SCALER:
+        return text + f", {_IDENTITY_SCALER} (mean 0, scale 1: no variance to verify)"
     m = package.pca_samples
     if package.pca_variance is None or m is None or package.scaler_var is None:
         return text + ", scaler variance NOT verified (the PCA or the scaler stores no variance / sample count)"
@@ -1807,15 +2319,24 @@ def _check_derivative(path: Path, package: HsiPackage, blob: bytes, preprocessed
             raise ValueError(f"{path.name}: the training reference has no {n_bands}-band spectrum of class {cid}")
         target = preprocessed[int(cid)][0]
         size = float(np.abs(target).max())
-        error = float(np.abs(package.derivative @ mean - target).max())
+        derived = mean if package.derivative is None else package.derivative @ mean
+        if package.minmax_scale is not None:
+            derived = derived * package.minmax_scale + package.minmax_min
+        error = float(np.abs(derived - target).max())
         if not error <= _DERIVATIVE_TOLERANCE * max(size, 1e-300):
+            if package.derivative is None:
+                raise ValueError(f"{path.name}: the per-band min-max of the raw training means differs from the "
+                                 f"preprocessed ones by {error:.3g}: the package's min-max is not the one "
+                                 "implemented here")
             p = package.derivative_parameters
             raise ValueError(
                 f"{path.name}: the Savitzky-Golay first derivative (window {p['window']}, order {p['polyorder']}, "
                 f"delta {p['delta']:g} nm) of the raw training means differs from the preprocessed ones by "
                 f"{error:.3g} (largest value {size:.3g}): the package's derivative is not the one implemented here")
         worst = max(worst, error / max(size, 1e-300))
-    return f", 1st derivative of the raw means reproduced to {worst:.1e} (relative)"
+    steps = ' + '.join(name for name, on in (('1st derivative', package.derivative is not None),
+                                             ('min-max', package.minmax_scale is not None)) if on)
+    return f", {steps} of the raw means reproduced to {worst:.1e} (relative)"
 
 
 _TRAINING_DOMAINS = {'input': 'raw_wavelength_analysis', 'preprocessed': _REFERENCE_DOMAIN}
