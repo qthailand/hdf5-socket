@@ -2262,7 +2262,8 @@ class PushbroomScannerMainWindow(QMainWindow):
             dialog = ReflectanceDialog(self, tables, plan.wavelengths, self._camera_text(), pipeline.calibration_count,
                                        CALIBRATION_LINES,
                                        lambda: pipeline.calibration_capture(with_clipped=True),
-                                       lambda: self._current_factors(), lambda: self._calibration_context())
+                                       lambda: self._current_factors(), lambda: self._calibration_context(),
+                                       default_table=self.config.corrections.reflectance_standard)
             if getattr(plan, 'flatfield_profile', None) is not None:
                 dialog.kind.addItem('Flat-field + reference (whole slit from a small target)', 'flatfield')
                 if pipeline.effective_steps().get('flatfield'):
@@ -2397,7 +2398,8 @@ class PushbroomScannerMainWindow(QMainWindow):
                    if report['weak_bands_nm'] else '')
                 + f"\nCamera: {self._camera_text()}"
                 + self._next_start_note()
-                + "\n\nApply now and save (the previous profile goes to history/)?")
+                + "\n\nApply now and save as the camera's active reference (camera_profiles/…/radiometric/; "
+                  "the previous one is kept, inactive)?")
         box = QMessageBox(QMessageBox.Question, "Reflectance calibration", text, parent=dialog)
         apply_button = box.addButton("Apply && Save", QMessageBox.AcceptRole)
         again = box.addButton("Draw again", QMessageBox.ActionRole)
@@ -2414,7 +2416,9 @@ class PushbroomScannerMainWindow(QMainWindow):
             info['flatfield_profile'] = flat.label if flat is not None else None
             # the switches the factors were made with: the next start runs them so (sim_config)
             info['made_with'] = {k: bool(capture_steps.get(k, False)) for k in ('dark', 'flip', 'smile', 'keystone')}
-            if self._apply_calibration(factors, info):
+            info['avg_window'] = 20 if choice['kind'] == 'row' else int(rows[1] - rows[0])
+            roi_mean = white.mean[rows[0]:rows[1]].mean(axis=0)
+            if self._apply_calibration(factors, info, roi_mean=roi_mean):
                 dialog.accept()
 
     def _next_start_note(self) -> str:
@@ -2425,40 +2429,41 @@ class PushbroomScannerMainWindow(QMainWindow):
                     "not this calibration")
         return ''
 
-    def _apply_calibration(self, factors: np.ndarray, info: dict) -> bool:
-        from reflectance_builder import backup_profile, save_profile
-        from sim_config import reflectance_save_path
+    def _apply_calibration(self, factors: np.ndarray, info: dict, roi_mean=None) -> bool:
+        """Save the drawn calibration where the next start looks first, then use it now.
+
+        A camera with model and serial: an active hsi reference in ``camera_profiles/<backend>/
+        <model>_<serial>/radiometric/`` (hsi's store; the same place a copied hsi reference is
+        read from). Otherwise (binned input, unnamed camera): ``reflectance_save_path``.
+        """
+        from sim_config import reflectance_flatfield, roi_weights
         plan, src = self._pipeline.plans[0], self._pipeline.sources[0]
-        path = reflectance_save_path(self.config, plan, src)    # camera profile: refl_b<bin>_g<gain>.npy
-        name = path.stem
-        from sim_config import reflectance_flatfield
         inside = reflectance_flatfield(info)               # the flat-field profile these factors contain
         kind = 'flat-field + reference' if inside else 'row-wise' if factors.ndim == 2 else 'per band'
-        label = f"{path.name} ({kind} {factors.shape}, drawn in dialog, {info['reference']})"
-        if inside:
-            label += f", includes flat-field {Path(inside).parent.name or inside}"
-        from sim_config import flatfield_copy_path, roi_weights
         flat = getattr(plan, 'flatfield_profile', None) if inside else None
         flat_values = np.asarray(flat.values, np.float32) if flat is not None else None
-        moved = []
         try:
-            moved = backup_profile(path)
-            save_profile(path.parent, [name], factors, plan.wavelengths, info)
-            copy = flatfield_copy_path(path)
-            if flat_values is not None:
-                np.save(copy, flat_values)              # F the factors hold (hsi keeps flatfield.npy)
-            elif copy.is_file():
-                copy.unlink()                           # an older F does not belong to these factors
+            from hsi_profiles import profile_label, save_gui_reference
+            reference, where = save_gui_reference(
+                self.config, plan, src.metadata or {}, factors, rows=info['rows'],
+                n_lines=info['frames_averaged'], steps=info['made_with'], table=info['reference'], info=info,
+                flatfield=flat_values, roi_mean=roi_mean, temperature_c=info.get('temperature_c'),
+                avg_window=info.get('avg_window', 20))
+            if reference is not None:
+                path = reference.folder
+                label = (f"hsi reference {reference.id} (active, {profile_label(where)}; {kind} {factors.shape}, "
+                         f"drawn in dialog, {info['reference']})")
+                moved = []
+            else:
+                logger.info("Reflectance calibration not stored as an hsi reference: %s", where)
+                path, moved = self._save_calibration_file(factors, info, flat_values)
+                label = f"{path.name} ({kind} {factors.shape}, drawn in dialog, {info['reference']})"
         except Exception as exc:
-            for backup in moved:                         # put the previous profile back
-                suffix = backup.name[len(path.stem) + 1 + len('YYYYmmdd-HHMMSS'):]
-                try:
-                    backup.replace(path.with_name(path.stem + suffix))
-                except OSError:
-                    logger.exception("Could not restore %s", backup)
             logger.exception("Reflectance calibration not saved")
             QMessageBox.critical(self, "Reflectance", f"Not saved, nothing changed:\n{exc}")
             return False
+        if inside:
+            label += f", includes flat-field {Path(inside).parent.name or inside}"
         try:
             from modules.dark import valid_temperature
             self._pipeline.set_reflectance_factors(factors, label, flatfield=inside,
@@ -2479,6 +2484,32 @@ class PushbroomScannerMainWindow(QMainWindow):
         self._info_label.setText(self._plan_text())
         self.performance_panel.reset_requested.emit()
         return True
+
+    def _save_calibration_file(self, factors: np.ndarray, info: dict, flat_values) -> tuple:
+        """``(path, moved)``: factors as ``reflectance_save_path`` (no hsi camera folder possible);
+        the previous file goes to ``history/`` and is put back when the save fails."""
+        from reflectance_builder import backup_profile, save_profile
+        from sim_config import flatfield_copy_path, reflectance_save_path
+        plan, src = self._pipeline.plans[0], self._pipeline.sources[0]
+        path = reflectance_save_path(self.config, plan, src)
+        moved = []
+        try:
+            moved = backup_profile(path)
+            save_profile(path.parent, [path.stem], factors, plan.wavelengths, info)
+            copy = flatfield_copy_path(path)
+            if flat_values is not None:
+                np.save(copy, flat_values)              # F the factors hold (hsi keeps flatfield.npy)
+            elif copy.is_file():
+                copy.unlink()                           # an older F does not belong to these factors
+        except Exception:
+            for backup in moved:                         # put the previous profile back
+                suffix = backup.name[len(path.stem) + 1 + len('YYYYmmdd-HHMMSS'):]
+                try:
+                    backup.replace(path.with_name(path.stem + suffix))
+                except OSError:
+                    logger.exception("Could not restore %s", backup)
+            raise
+        return path, moved
 
     # ------------------------------------------------------------------- sensor settings ---
 

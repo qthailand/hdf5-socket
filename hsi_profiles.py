@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""hsi's camera profiles, read in place: copy hsi's ``camera_profiles`` folder into this project.
+"""hsi's camera profiles: the ONE profile store of this project too (read and written, ``profile_store``).
 
 hsi keeps everything one camera was calibrated with in one folder per camera
 (``hsi/modules/contracts/camera_profile.py``)::
@@ -13,15 +13,16 @@ hsi keeps everything one camera was calibrated with in one folder per camera
         flatfield/        flat_<date>_<time>/               (flatfield.json, profile.npy, ...)
 
 Copy the whole ``camera_profiles`` folder of hsi next to ``simulation.json`` (or point
-``corrections.camera_profiles_dir`` at it) and nothing has to be renamed or converted: the
+``corrections.camera_profiles_dir`` at it); calibrations made here (Reflectance dialog, dark
+captures) are written into the same camera folder. Nothing has to be renamed or converted: the
 camera's folder is found from the model and serial the camera (or the recording) reports, by
 hsi's own naming rule, or else by the identity in its ``profile.json``.
 
 What is taken from it, with hsi's rules:
 
 * dark, Smile, wavelength (``sim_config.calibration_folders``): the camera folder's file
-  first; when it has none for the setting, the next folder (this project's ``profiles/`` and
-  ``calibration/``), as hsi falls back to its older per-backend folders. A file in the camera
+  first; when it has none for the setting, hsi's older per-backend folders, then this project's
+  ``calibration/<kind>/<backend>``, as hsi falls back to its older folders. A file in the camera
   folder that does not fit the frames is not replaced by another camera's file.
 * reflectance (:func:`find_reference`): the newest *active* reference whose key fits the
   stream, chosen with hsi's ``ReferenceKey`` rules (``modules/radiometric/reference.py``, a
@@ -399,3 +400,98 @@ def find_reference(plan, meta: dict, now: datetime.datetime | None = None):
     steps = {'dark': state[0], 'flip': bool(ref.key.raw_inverted), 'smile': state[1], 'keystone': state[2]}
     return (HsiReference(ref, np.ascontiguousarray(factors, dtype=np.float32), bands, folder, steps, rows),
             f"calibrated with {ref.id}")
+
+
+# ------------------------------------------------- calibrations drawn in this project's GUI ---
+
+def _json_ready(value):
+    """``value`` with NumPy scalars / arrays and paths as plain JSON types (for ``reference.json``)."""
+    if isinstance(value, dict):
+        return {str(k): _json_ready(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_ready(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return _json_ready(value.tolist())
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, Path):
+        return str(value)
+    return value
+
+
+def _key_rows(values: np.ndarray, plan, lines: int) -> np.ndarray:
+    """Rows ``(n_slit, ...)`` of the model input as the key's ``lines`` rows: every frame row
+    when the keystone remap is off (hsi keeps them all), the margin rows repeating the nearest."""
+    values = np.asarray(values)
+    if values.shape[0] == lines:
+        return values
+    top, bottom = plan.keystone_crop
+    if values.shape[0] != plan.n_slit or lines != int(plan.frame_shape[0]):
+        raise ValueError(f"{values.shape[0]} slit rows do not fit a reference of {lines} rows")
+    return np.pad(values, ((int(top), int(bottom)),) + ((0, 0),) * (values.ndim - 1), mode='edge')
+
+
+def save_gui_reference(config, plan, meta: dict, factors, *, rows, n_lines: int, steps: dict, table: str,
+                       info: dict, flatfield=None, roi_mean=None, temperature_c=None, avg_window: int = 20,
+                       exposure_ms=None, gain=None, acquired_at=None):
+    """Store a calibration drawn in the Reflectance dialog as an active hsi reference.
+
+    It goes where a copied hsi reference is: ``camera_profiles/<backend>/<model>_<serial>/
+    radiometric/ref_<time>/`` with hsi's own store (``RadiometricReferenceStore``), activated so
+    that it replaces the active one of the same key; the next start finds it like any hsi
+    reference (:func:`find_reference`), and hsi can read it too.
+
+    Args:
+        factors: ``(bands,)`` or ``(slit rows, bands)`` of the model input (keystone margin cut).
+        rows: Drawn slit rows ``(first, last + 1)`` of the model input.
+        n_lines: Scan lines averaged (columns of the ROI mask).
+        steps: The switches the lines were captured with (``dark``, ``flip``, ``smile``, ``keystone``).
+        table: Reflectance table (or the constant's label) of the standard.
+        info: Record of the calibration (method, quality, camera values ...), kept in ``info``.
+        flatfield: ``F`` ``(slit rows, bands)`` the factors contain ("Flat-field + reference").
+        exposure_ms, gain, acquired_at: the values the factors were made at when not the
+            stream's now (a converted ``profiles/`` file); default: the stream's, now.
+
+    Returns:
+        ``(RadiometricReference, camera folder)``, or ``(None, why)`` when this stream cannot have
+        an hsi reference (not raw frames, or a camera without model and serial).
+
+    Raises:
+        ValueError: incomplete key (exposure/gain unknown, dark off) or factors that do not fit.
+        OSError: the folder cannot be written.
+    """
+    from modules.radiometric.reference import RadiometricReferenceStore
+    if plan.stage != 'raw':
+        return None, 'already binned frames: no camera setting to bind the factors to'
+    from profile_store import camera_folder, tidy_camera_folder
+    folder = getattr(plan, 'hsi_profile_dir', None) or camera_folder(
+        config, plan.camera_backend, meta.get('camera_model'), meta.get('camera_serial'), create=True)
+    if folder is None:
+        return None, 'the camera reports no model and serial: no camera folder'
+    smile = bool(steps.get('smile')) and plan.smile_model is not None
+    keystone = smile and bool(steps.get('keystone', True)) and bool(getattr(plan.smile_model, 'has_keystone', False))
+    state = (bool(steps.get('dark')) and plan.dark_mean is not None, smile, keystone)
+    key = replace(scan_key(plan, meta, plan.wavelengths, state), raw_inverted=bool(steps.get('flip')))
+    if exposure_ms is not None:
+        key = replace(key, exposure_ms=float(exposure_ms))
+    if gain is not None:
+        key = replace(key, gain=float(gain))
+    factors = np.asarray(factors, np.float32)
+    if factors.ndim == 1:
+        factors = np.broadcast_to(factors, (plan.n_slit, factors.size))
+    factors = np.ascontiguousarray(_key_rows(factors, plan, key.lines), dtype=np.float32)
+    shift = (key.lines - plan.n_slit) and int(plan.keystone_crop[0])
+    mask = np.zeros((key.lines, max(1, int(n_lines))), bool)
+    mask[int(rows[0]) + shift:int(rows[1]) + shift] = True
+    flat = None if flatfield is None else _key_rows(np.asarray(flatfield, np.float32), plan, key.lines)
+    record = _json_ready(dict(info))
+    if flatfield is not None and record.get('flatfield_profile'):
+        record['flatfield'] = Path(str(record['flatfield_profile'])).parent.name   # hsi: the profile id
+    store = RadiometricReferenceStore(folder / 'radiometric')
+    reference = store.save(factors, key, reflectance_profile=str(table), avg_window_size=int(avg_window),
+                           mask=mask, roi_mean_spectrum=roi_mean, flatfield=flat,
+                           sensor_temperature_c=temperature_c, info=record, acquired_at=acquired_at,
+                           activate=True)
+    plan.hsi_profile_dir = plan.profile_dir = Path(folder)
+    tidy_camera_folder(folder)                      # what it replaced: history/ only
+    return reference, folder

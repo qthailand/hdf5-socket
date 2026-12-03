@@ -1081,34 +1081,30 @@ def camera_src(frames=None, **meta):
                        metadata=meta)
 
 
-def test_camera_profile_holds_its_own_dark_smile_and_reflectance(tmp_path):
-    from reflectance_builder import save_profile
-    from sim_config import profile_reflectance_path
+def test_camera_folder_holds_its_own_dark_and_reflectance(tmp_path):
+    from hsi_profiles import save_gui_reference
     calibration_tree(tmp_path, (6, 40))                                  # backend calibration: dark 7
     config = make_config(tmp_path, corrections=CorrectionConfig(backend='cpu', dark='auto', smile='auto',
                                                                 reflectance='auto'))
     src = camera_src()
     plan = build_plan(config, src)
-    assert plan.camera_id == 'Apollo-M-MAX-SN-1'
-    assert 'calibration/dark_frames/poa' in plan.provenance['dark'][0]  # no profile folder yet: backend layout
-    profile = tmp_path / 'profiles' / 'Apollo-M-MAX-SN-1'
-    (profile / 'dark').mkdir(parents=True)
-    np.savez(profile / 'dark' / 'dark_b2_e1.0_g1.0.npz', mean=np.full((6, 40), 20, np.uint16),
-             hot_pixel_map=np.zeros((6, 40), np.uint8), bin=np.int32(2), exposure=np.float32(1),
-             gain=np.float32(1), n_frames=np.int32(5))
-    (profile / 'smile').mkdir()                                          # empty: never another camera's model
-    plan = build_plan(config, src)
-    assert 'profile Apollo-M-MAX-SN-1' in plan.provenance['dark'][0] and int(plan.dark_mean[0, 0]) == 20
-    assert plan.smile_model is None and 'smile_model_bin2.npz' in plan.provenance['smile'][0]
-    path = profile_reflectance_path(plan)
-    assert path == profile / 'reflectance' / 'refl_b2_g1.0.npy'
+    assert plan.camera_id == 'Apollo-M-MAX-SN-1' and plan.hsi_profile_dir is None
+    assert 'calibration/dark_frames/poa' in plan.provenance['dark'][0]  # no camera folder yet: backend layout
+    assert 'camera_profiles/poa/Apollo-M_MAX_SN_1 (made at the first saved' in plan.provenance['camera profile'][0]
     assert not plan.steps['reflectance']['available'] and 'Reflectance...' in plan.steps['reflectance']['why']
-    save_profile(path.parent, ['refl_b2_g1.0'], np.full(plan.n_columns, 0.25, np.float32), plan.wavelengths,
-                 {'camera_bin': 2, 'gain': 1.0, 'exposure_ms': 1.0})
+    made = {'dark': True, 'flip': bool(plan.raw_inverted), 'smile': bool(plan.steps['smile']['on']), 'keystone': False}
+    save_gui_reference(config, plan, src.metadata, np.full(plan.n_columns, 0.25, np.float32), rows=(0, 3),
+                       n_lines=3, steps=made, table='t.xlsx', info={'method': 'drawn in Reflectance dialog (GUI)'})
+    camera = tmp_path / 'camera_profiles' / 'poa' / 'Apollo-M_MAX_SN_1'
+    (camera / 'dark').mkdir()                                            # the same dark, now in the camera folder
+    import shutil
+    shutil.copy(tmp_path / 'calibration' / 'dark_frames' / 'poa' / 'dark_b2_e1.0_g1.0.npz', camera / 'dark')
     plan = build_plan(config, src)
-    assert plan.steps['reflectance']['on'] and plan.steps['reflectance']['why'].startswith('refl_b2_g1.0.npy')
-    other_gain = build_plan(config, camera_src(gain=2.0)).steps['reflectance']   # other gain: other file
-    assert not other_gain['available'] and 'refl_b2_g2.0.npy' in other_gain['why']
+    assert 'camera_profiles/poa/Apollo-M_MAX_SN_1' in plan.provenance['dark'][0] and int(plan.dark_mean[0, 0]) == 7
+    assert plan.steps['reflectance']['on'] and plan.steps['reflectance']['why'].startswith('hsi reference'), plan.steps['reflectance']['why']
+    other_gain = build_plan(config, camera_src(gain=2.0)).steps['reflectance']   # other gain: not this reference
+    assert not other_gain['available'] and 'gain' in other_gain['why']
+    assert not (tmp_path / 'profiles').exists()                          # one store only
 
 
 def test_identified_camera_refuses_unbound_name_based_factors(tmp_path):
@@ -1128,50 +1124,52 @@ def test_reflectance_warns_on_age_temperature_and_dark(tmp_path):
     from reflectance_builder import save_profile
     calibration_tree(tmp_path, (6, 40))
     config = make_config(tmp_path, corrections=CorrectionConfig(backend='cpu', dark='none', reflectance='auto'))
-    probe = build_plan(config, camera_src(temperature_c=30.0))
-    save_profile(tmp_path / 'profiles' / 'Apollo-M-MAX-SN-1' / 'reflectance', ['refl_b2_g1.0'],
-                 np.ones(probe.n_columns, np.float32), probe.wavelengths,
+    anonymous = camera_src(temperature_c=30.0, camera_serial=None)       # no camera folder: reflectance/run.npy
+    probe = build_plan(config, anonymous)
+    save_profile(tmp_path / 'reflectance', ['run'], np.ones(probe.n_columns, np.float32), probe.wavelengths,
                  {'camera_bin': 2, 'gain': 1.0, 'temperature_c': 20.0, 'steps': {'dark': True}})
-    info = tmp_path / 'profiles' / 'Apollo-M-MAX-SN-1' / 'reflectance' / 'refl_b2_g1.0.json'
+    info = tmp_path / 'reflectance' / 'run.json'
     data = json.loads(info.read_text())
     data['created'] = '2020-01-01T00:00:00+07:00'
     info.write_text(json.dumps(data))
-    why = build_plan(config, camera_src(temperature_c=30.0)).steps['reflectance']['why']
+    why = build_plan(config, anonymous).steps['reflectance']['why']
     assert 'h ago' in why and 'made at 20.0 °C, sensor at 30.0 °C' in why and 'dark is off now' in why
 
 
 # ------------------------------------------------------------- review fixes (profiles) ---
 
-def test_camera_without_serial_uses_the_only_profile_of_its_backend(tmp_path):
+def test_camera_without_serial_uses_the_only_camera_folder_of_its_backend(tmp_path):
     shape = (6, 40)
-    profile = tmp_path / 'profiles' / 'Apollo-M-MAX-SN-1'
-    (profile / 'dark').mkdir(parents=True)
-    np.savez(profile / 'dark' / 'dark_b2_e1.0_g1.0.npz', mean=np.full(shape, 20, np.uint16),
+    camera = tmp_path / 'camera_profiles' / 'poa' / 'Apollo-M_MAX_SN_1'
+    (camera / 'dark').mkdir(parents=True)
+    np.savez(camera / 'dark' / 'dark_b2_e1.0_g1.0.npz', mean=np.full(shape, 20, np.uint16),
              hot_pixel_map=np.zeros(shape, np.uint8), bin=np.int32(2), exposure=np.float32(1),
              gain=np.float32(1), n_frames=np.int32(5))
-    (profile / 'profile.json').write_text(json.dumps({'camera_backend': 'poa'}))
+    (camera / 'profile.json').write_text(json.dumps({'backend': 'poa', 'model': 'Apollo-M MAX', 'serial': 'SN 1'}))
     config = make_config(tmp_path, corrections=CorrectionConfig(backend='cpu', dark='auto'))
     plan = build_plan(config, camera_src(camera_serial=None))           # calibration/dark_frames/poa is gone
     assert plan.camera_id is None and int(plan.dark_mean[0, 0]) == 20
-    assert 'only poa profile' in plan.provenance['dark'][0]
-    (tmp_path / 'profiles' / 'Other-SN-2').mkdir()
-    (tmp_path / 'profiles' / 'Other-SN-2' / 'profile.json').write_text(json.dumps({'camera_backend': 'poa'}))
+    assert 'camera_profiles/poa/Apollo-M_MAX_SN_1' in plan.provenance['dark'][0]
+    other = tmp_path / 'camera_profiles' / 'poa' / 'Other_SN_2'
+    other.mkdir()
+    (other / 'profile.json').write_text(json.dumps({'backend': 'poa', 'model': 'Other', 'serial': 'SN 2'}))
     assert build_plan(config, camera_src(camera_serial=None)).dark_mean is None   # ambiguous: not guessed
 
 
-def test_white_of_another_unit_is_skipped_and_own_profile_wins(tmp_path):
-    from reflectance_builder import find_white, save_profile
+def test_white_of_another_unit_is_skipped_and_own_reference_wins(tmp_path):
+    from hsi_profiles import save_gui_reference
+    from reflectance_builder import find_white
     config, data = white_folder_setup(tmp_path, attrs={'camera_backend': 'poa', 'camera_bin': 2, 'exposure_ms': 1.0,
                                                        'gain': 1.0, 'camera_model': 'Apollo-M MAX',
                                                        'camera_serial': 'OTHER'})
     data = camera_src(frames=data.frames)
     plan = build_plan(config, data)
     assert find_white(config, plan)[0] is None and 'camera Apollo-M-MAX-OTHER' in plan.steps['reflectance']['why']
-    own = tmp_path / 'profiles' / 'Apollo-M-MAX-SN-1' / 'reflectance'
-    save_profile(own, ['refl_b2_g1.0'], np.full(plan.n_columns, 0.3, np.float32), plan.wavelengths,
-                 {'camera_bin': 2, 'gain': 1.0, 'exposure_ms': 1.0})
+    made = {'dark': True, 'flip': bool(plan.raw_inverted), 'smile': bool(plan.steps['smile']['on']), 'keystone': False}
+    save_gui_reference(config, plan, data.metadata, np.full(plan.n_columns, 0.3, np.float32), rows=(0, 3),
+                       n_lines=3, steps=made, table='t.xlsx', info={'method': 'drawn in Reflectance dialog (GUI)'})
     step = build_plan(config, data).steps['reflectance']
-    assert step['why'].startswith('refl_b2_g1.0.npy') and 'white_reference folder skipped' in step['why']
+    assert step['on'] and step['why'].startswith('hsi reference'), step['why']
 
 
 def test_gain_key_keeps_two_decimals_and_existing_names():
@@ -1207,9 +1205,10 @@ def test_migrate_binds_a_reflectance_without_json(tmp_path):
     (tmp_path / 'simulation.json').write_text('{}')
     rc = tool.main(['--backend', 'poa', '--model', 'M', '--serial', 'S', '--bin', '2', '--gain', '1',
                     '--config', str(tmp_path / 'simulation.json'), '--apply'])
-    info = json.loads((tmp_path / 'profiles' / 'M-S' / 'reflectance' / 'refl_b2_g1.0.json').read_text())
+    camera = tmp_path / 'camera_profiles' / 'poa' / 'M_S'
+    info = json.loads((camera / 'radiometric' / 'legacy' / 'refl_b2_g1.0.json').read_text())
     assert rc == 0 and info['camera_bin'] == 2 and info['gain'] == 1.0
-    assert (tmp_path / 'profiles' / 'M-S' / 'dark' / 'dark_b2_e1.0_g1.0.npz').is_file()
+    assert (camera / 'dark' / 'dark_b2_e1.0_g1.0.npz').is_file() and (camera / 'profile.json').is_file()
     assert not (tmp_path / 'calibration' / 'dark_frames' / 'poa').exists()
 
 

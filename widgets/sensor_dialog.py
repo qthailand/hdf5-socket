@@ -208,43 +208,25 @@ class SensorForm(QWidget):
         self.rate_note.setText(f"max line rate by exposure: {1000.0 / values['exposure_ms']:,.0f} lines/s")
 
     def _reflectance_text(self, values) -> str:
-        from dataclasses import replace
-        from sim_config import profile_reflectance_path
         if self._plan.camera_id is None:
             return "camera has no model/serial: reflectance/<source>.npy is used"
+        setting = (f"bin {values['camera_bin']}, {values['exposure_ms']:g} ms, gain {values['gain']:g}")
         hsi = getattr(self._plan, 'hsi_profile_dir', None)
-        if hsi is not None and (hsi / 'radiometric').is_dir():
-            return ("hsi radiometric reference of the copied camera folder: used when one of its active "
-                    "references was made at exactly this bin, exposure and gain (not scaled); see "
-                    "Reflectance in the processing steps after the restart")
-        path = profile_reflectance_path(replace(self._plan, camera_bin=values['camera_bin'], gain=values['gain']))
-        if path is not None and path.is_file():
-            misfit = self._band_misfit(path, values)
-            if misfit:
-                return f"⚠ {path.name} is there but does not fit: {misfit}. Calibrate again (Reflectance...)"
-            return f"✓ {path.name} (scaled to the exposure)"
-        return (f"⚠ no {path.name if path else 'factors'} for bin {values['camera_bin']}, gain {values['gain']:g}: "
-                "Reflectance will be off until you calibrate (Reflectance...)")
-
-    def _band_misfit(self, path: Path, values) -> str:
-        """Why stored factors do not fit the bands the model gets now ('' = they fit or unknown).
-
-        Only checked at the running bin: another bin has other bands, known after the restart."""
-        if int(values['camera_bin']) != int(self._plan.camera_bin or 0) or self._plan.wavelengths is None:
-            return ''
-        sidecar = path.with_name(path.stem + '.wavelength.npy')
-        try:
-            import numpy as np
-            factors = np.load(path, mmap_mode='r')
-            stored = np.load(sidecar) if sidecar.is_file() else None
-        except (OSError, ValueError):
-            return ''
-        now = np.asarray(self._plan.wavelengths, np.float64)
-        if factors.shape[-1] == now.size and (stored is None or np.allclose(stored, now, atol=0.5)):
-            return ''
-        made = (f"{factors.shape[-1]} bands" + (f" {stored[0]:.0f}–{stored[-1]:.0f} nm" if stored is not None
-                                                 and stored.size else ''))
-        return f"{made}, the input has {now.size} bands {now[0]:.0f}–{now[-1]:.0f} nm"
+        found = []
+        if hsi is not None:
+            from modules.radiometric.reference import RadiometricReferenceStore
+            try:
+                found = [r.id for r in RadiometricReferenceStore(hsi / 'radiometric').active()
+                         if r.key.camera_bin == int(values['camera_bin'])
+                         and r.key.exposure_ms is not None and abs(r.key.exposure_ms - float(values['exposure_ms'])) < 1e-6
+                         and r.key.gain is not None and abs(r.key.gain - float(values['gain'])) < 1e-6]
+            except (OSError, ValueError):
+                found = []
+        if found:
+            return (f"✓ active reference {found[0]} for {setting} (the rest of its key is checked after "
+                    "the restart; see Reflectance in the processing steps)")
+        return (f"⚠ no active reference for {setting} in the camera folder: Reflectance will be off until "
+                "you calibrate (Reflectance...)")
 
     def values(self) -> dict:
         """The form's values; ``target_temperature_c`` is only there for a camera with a cooler

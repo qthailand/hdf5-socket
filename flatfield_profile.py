@@ -174,45 +174,31 @@ def install_flatfield(plan, profile, enabled=False):
 
 
 def configure_flatfield(config, plan):
-    """Offer the newest compatible profile: of this camera's local folder, of the copied hsi
-    camera folder (``camera_profiles/<backend>/<model>_<serial>/flatfield``) or copied under
-    ``profiles/``, matched by the identity in each profile's key."""
+    """Offer the newest compatible ``flat_*`` profile of the camera folder
+    (``camera_profiles/<backend>/<model>_<serial>/flatfield``, the one profile store), or the
+    file ``corrections.flatfield`` names inside ``camera_profiles``."""
     choice = config.corrections.flatfield
-    folder = plan.profile_dir / 'flatfield' if plan.profile_dir else None
+    camera = getattr(plan, 'hsi_profile_dir', None)
+    folder = camera / 'flatfield' if camera is not None else None
     reason = f'No matching flat-field profile in {folder}' if folder else 'Camera identity is unknown'
     plan.steps['flatfield'] = {'available': False, 'on': False, 'why': reason}
-    plan.provenance['flatfield'] = (reason, 'local profiles')
+    plan.provenance['flatfield'] = (reason, 'camera profile')
     from hsi_profiles import camera_profiles_root
-    from sim_config import profiles_root
-    roots = (profiles_root(config), camera_profiles_root(config))
+    root = camera_profiles_root(config)
     if choice not in (None, '', 'none', 'auto'):
         path = config.resolve(choice).resolve()
-        if not any(_inside(path, r) for r in roots):
-            raise ValueError(f"corrections.flatfield {path} is not under {roots[0]} or {roots[1]}")
+        if not _inside(path, root):
+            raise ValueError(f"corrections.flatfield {path} is not under {root}")
         install_flatfield(plan, load_flatfield(path, plan), config.corrections.flatfield_enabled)
         return
-    if folder is None:
+    if folder is None or not folder.is_dir():
         return
-    candidates = []
-    root = roots[0]
-    # HSI's camera folder names include backend/underscores, whereas the sorter normally
-    # uses <model>-<serial>. Match the metadata identity instead of forcing a folder rename.
-    folders = {folder} | set(root.glob('*/flatfield')) | set(root.glob('*/*/flatfield'))
-    hsi = getattr(plan, 'hsi_profile_dir', None)
-    if hsi is not None and (hsi / 'flatfield').is_dir():
-        folders.add(hsi / 'flatfield')
 
     def rel(path):
-        for base in roots:
-            if _inside(path, base):
-                return path.resolve().relative_to(base.resolve())
-        return path
-    paths = set()
-    for candidate_folder in folders:
-        paths.update(candidate_folder.glob('flatfield.json'))
-        paths.update(candidate_folder.glob('*/flatfield.json'))
-        paths.update(candidate_folder.glob('*/*/flatfield.json'))
-    rejected = []
+        return path.resolve().relative_to(root.resolve()) if _inside(path, root) else path
+    paths = set(folder.glob('*/flatfield.json'))
+    paths = {p for p in paths if 'history' not in p.parts}       # replaced profiles (profile_store)
+    candidates, rejected = [], []
     for path in sorted(paths):
         try:
             data = json.loads(path.read_text(encoding='utf-8-sig'))
@@ -235,9 +221,9 @@ def configure_flatfield(config, plan):
     if rejected:
         reason = 'No compatible flat-field profile:\n' + '\n'.join(rejected)
     elif folder is not None:
-        reason += ' (expected flatfield.json + profile.npy + profile.wavelength.npy, directly or in a profile subfolder)'
+        reason += ' (expected flat_<date>_<time>/ with flatfield.json + profile.npy + profile.wavelength.npy)'
     plan.steps['flatfield']['why'] = reason
-    plan.provenance['flatfield'] = (reason, 'local profiles')
+    plan.provenance['flatfield'] = (reason, 'camera profile')
 
 
 def _inside(path: Path, root: Path) -> bool:

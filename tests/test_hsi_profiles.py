@@ -148,7 +148,7 @@ def test_hsi_reference_of_another_setting_is_refused(tmp_path, meta, reason):
         name = 'dark_b2_e2.0_g1.0.npz' if 'exposure_ms' in meta else 'dark_b2_e1.0_g3.0.npz'
         shutil.copy(folder / 'dark' / 'dark_b2_e1.0_g1.0.npz', folder / 'dark' / name)
     step = build_plan(config, source(**meta)).steps['reflectance']
-    assert not step['available'] and 'hsi radiometric' in step['why'] and reason in step['why'], step['why']
+    assert not step['available'] and 'camera folder' in step['why'] and reason in step['why'], step['why']
 
 
 def test_hsi_reference_of_a_wider_band_grid_gives_the_streams_bands(tmp_path):
@@ -167,19 +167,22 @@ def test_hsi_reference_of_a_wider_band_grid_gives_the_streams_bands(tmp_path):
     np.testing.assert_array_equal(plan.reflectance_factors[0], factors[0, k0:k0 + plan.n_columns])
 
 
-def test_own_newer_calibration_wins_over_an_older_hsi_reference(tmp_path):
+def test_former_profiles_reflectance_older_than_the_reference_goes_to_history(tmp_path):
     from reflectance_builder import save_profile
     folder = camera_folder(tmp_path)
     save_dark(folder / 'dark', 7)
     config = make_config(tmp_path)
     plan = build_plan(config, source())
-    save_reference(folder, plan, source().metadata,
-                   acquired=datetime.datetime.now().astimezone() - datetime.timedelta(hours=2))
-    own = tmp_path / 'profiles' / plan.camera_id / 'reflectance'
-    save_profile(own, ['refl_b2_g1.0'], np.full(plan.n_columns, 0.5, np.float32), plan.wavelengths,
-                 {'camera_bin': 2, 'gain': 1.0, 'exposure_ms': 1.0})
+    ref = save_reference(folder, plan, source().metadata)
+    old = tmp_path / 'profiles' / plan.camera_id
+    save_profile(old / 'reflectance', ['refl_b2_g1.0'], np.full(plan.n_columns, 0.5, np.float32), plan.wavelengths,
+                 {'camera_bin': 2, 'gain': 1.0, 'exposure_ms': 1.0, 'created': '2026-11-01T10:00:00+07:00'})
+    (old / 'profile.json').write_text(json.dumps({'camera_backend': 'poa', 'camera_model': 'Apollo-M MAX',
+                                                  'camera_serial': 'CAMP 7'}))
     step = build_plan(config, source()).steps['reflectance']
-    assert step['why'].startswith('refl_b2_g1.0.npy') and 'is newer' in step['why']
+    assert step['on'] and step['why'].startswith(f'hsi reference {ref.id}'), step['why']
+    assert (folder / 'radiometric' / 'history' / 'legacy' / 'refl_b2_g1.0.npy').is_file()
+    assert not old.exists()
 
 
 def test_flatfield_of_the_hsi_camera_folder_is_offered(tmp_path):
@@ -295,28 +298,29 @@ def test_newest_reference_with_nan_factors_is_not_replaced_by_an_older_one(tmp_p
     assert not step['available'] and f'{newest.id} not applied' in step['why'] and 'NaN' in step['why']
 
 
-def test_hsis_older_dark_folder_comes_before_this_projects_profile(tmp_path):
+def test_former_profiles_dark_moves_into_the_camera_folder_and_comes_first(tmp_path):
     folder = camera_folder(tmp_path)
     (folder / 'dark').mkdir()
-    save_dark(tmp_path / 'dark_frames' / 'poa', 9)                   # what hsi uses
+    save_dark(tmp_path / 'dark_frames' / 'poa', 9)                   # hsi's older per-backend folder
     config = make_config(tmp_path)
     plan = build_plan(config, source())
-    save_dark(tmp_path / 'profiles' / plan.camera_id / 'dark', 3)    # an older copy of this project
-    plan = build_plan(config, source())
     assert int(plan.dark_mean[0, 0]) == 9 and 'hsi dark_frames/poa' in plan.provenance['dark'][0]
+    save_dark(tmp_path / 'profiles' / plan.camera_id / 'dark', 3)    # the former tree (named like the camera)
+    plan = build_plan(config, source())
+    assert (folder / 'dark' / 'dark_b2_e1.0_g1.0.npz').is_file() and not (tmp_path / 'profiles').exists()
+    assert int(plan.dark_mean[0, 0]) == 3 and 'camera_profiles/poa/Apollo-M_MAX_CAMP_7' in plan.provenance['dark'][0]
 
 
 def test_own_calibration_keeps_the_switches_it_was_made_with(tmp_path):
-    from reflectance_builder import save_profile
+    from hsi_profiles import save_gui_reference
     save_dark(tmp_path / 'calibration' / 'dark_frames' / 'poa', 7)
     config = make_config(tmp_path)
     plan = build_plan(config, source())
-    own = tmp_path / 'profiles' / plan.camera_id / 'reflectance'
-    save_profile(own, ['refl_b2_g1.0'], np.full(plan.n_columns, 0.5, np.float32), plan.wavelengths,
-                 {'camera_bin': 2, 'gain': 1.0, 'exposure_ms': 1.0,
-                  'made_with': {'dark': True, 'flip': True, 'smile': False, 'keystone': False}})
+    made = {'dark': True, 'flip': True, 'smile': False, 'keystone': False}
+    save_gui_reference(config, plan, source().metadata, np.full(plan.n_columns, 0.5, np.float32), rows=(0, 3),
+                       n_lines=4, steps=made, table='t.xlsx', info={'method': 'drawn in Reflectance dialog (GUI)'})
     plan = build_plan(config, source())
-    assert plan.reflectance_requires == {'dark': True, 'flip': True, 'smile': False, 'keystone': False}
+    assert plan.reflectance_requires == made
     assert _effective(plan, {})['reflectance'] and not _effective(plan, {'flip': False})['reflectance']
 
 

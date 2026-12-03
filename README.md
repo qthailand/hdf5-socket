@@ -123,23 +123,36 @@ How it runs (`Pipeline._live_loop`, `camera_source.py`):
 
 ## Acquisition calibration (no link to the hsi project at run time)
 
-Calibration belongs to one physical camera, so each camera has a **profile** named after the
-model and serial it reports (a live camera, or the `camera_model` / `camera_serial` attributes
-hsi writes into a recording):
+Calibration belongs to one physical camera, so each camera has **one profile folder**, hsi's
+camera folder, named after the model and serial it reports (a live camera, or the
+`camera_model` / `camera_serial` attributes hsi writes into a recording). It is the only place
+profiles are kept: read from **and written to** (Reflectance dialog, dark captures), whether
+it was copied from hsi or made here (`profile_store.py`):
 
 ```
-profiles/<model>-<serial>/                 e.g. profiles/Apollo-M-MAX-CAMP7161A470A1209000/
-  profile.json                             backend, model, serial
-  dark/dark_b<bin>_e<exp>_g<gain>[_t<temp>].npz
-  smile/smile_model_bin<bin>.npz           (+ history/)
-  wavelength/wavelength_bin<bin>.json      (+ resolution_bin<bin>.json, history/)
-  reflectance/refl_b<bin>_g<gain>.npy      (+ .wavelength.npy, .json, history/)
+camera_profiles/<backend>/<model>_<serial>/   e.g. camera_profiles/poa/Apollo-M_MAX_CAMP7161A470A1209000/
+  profile.json                                backend, model, serial
+  dark/dark_b<bin>_e<exp>_g<gain>[_t<temp>].npz          (+ history/)
+  smile/smile_model_bin<bin>.npz                         (+ history/)
+  wavelength/wavelength_bin<bin>.json                    (+ resolution_bin<bin>.json, history/)
+  flatfield/flat_<date>_<time>/                          (+ history/)
+  radiometric/active.json, ref_<date>_<time>/            (+ history/)
 ```
 
-When a profile has a folder (`dark/`, `smile/`, `wavelength/`), only that folder is searched,
-so files of another camera of the same backend are never used. A camera without model/serial,
-or a profile without that folder, uses the hsi layout per backend (GenICam and XIMEA files are
-still there):
+**One current profile per setting.** At every start and after every save, whatever a newer
+profile replaced is moved into that folder's `history/` (never deleted, never read): references
+not listed in `active.json`, and flat-field profiles older than the newest of the same camera
+setting. A new reference made in the Reflectance dialog replaces the active one of its key.
+
+The former per-camera tree `profiles/<model>-<serial>/` is moved into the camera folder at
+start (dark / Smile / wavelength files, flat-field profiles as `flat_<created>/`); its
+`reflectance/refl_b<bin>_g<gain>.npy` waits in `radiometric/legacy/` until a start of that camera
+at that bin and gain makes it the active reference (or moves it to `history/legacy/` when a newer
+reference exists). After that `profiles/` is empty and removed.
+
+A camera without model/serial (only one camera folder of its backend is then used), or a camera
+folder without a file for the setting, uses hsi's older per-backend folders and this project's
+layout per backend (GenICam and XIMEA files are still there):
 
 ```
 calibration/dark_frames/<backend>/dark_b<bin>_e<exp>_g<gain>[_t<temp>].npz
@@ -148,10 +161,9 @@ calibration/wavelength/<backend>/wavelength_bin<bin>.json
 ```
 
 `tools/migrate_profiles.py --from-recording <a recording of the camera> [--apply]` moves one
-backend's files into a camera's profile, including its old `reflectance/live_<backend>.npy` as
-`refl_b<bin>_g<gain>.npy`. Without `--apply` it only prints the plan. The calibration files
-carry no serial, so only move them for the camera they were made with. The POA Apollo-M MAX
-(CAMP7161A470A1209000) was moved on 2026-11-10. `corrections.profiles_dir` moves the folder.
+backend's files into the camera's folder, its old `reflectance/live_<backend>.npy` into
+`radiometric/legacy/`. Without `--apply` it only prints the plan. The calibration files carry no
+serial, so only move them for the camera they were made with.
 
 Each value comes from the recorded file first (`acquisition.use_file_metadata`; HSI writes
 `camera_bin`, `exposure_ms`, `gain`, `raw_inverted`, `m_nm_per_px_bin1`, `c_nm`,
@@ -216,14 +228,11 @@ for bit from `spectrogram02.h5` (cube column *j* = frame 2*j*+1), which
 
 ## Portable Flat-field profiles
 
-Copy an HSI `flat_YYYYMMDD_HHMMSS` profile folder into
-`profiles/<model>-<serial>/flatfield/` on this computer. Keep `flatfield.json`,
-`profile.npy` and `profile.wavelength.npy` together; copying the whole folder is recommended.
-Startup creates missing `profiles` and camera `flatfield` folders automatically.
-The newest compatible profile is loaded automatically; the **Flat-field** checkbox
+Flat-field profiles are `flat_YYYYMMDD_HHMMSS` folders in the camera folder's `flatfield/`
+(`flatfield.json`, `profile.npy` and `profile.wavelength.npy` together). The newest compatible
+profile is loaded automatically (older ones of the same setting are in `flatfield/history/`); the **Flat-field** checkbox
 in Processing steps enables or disables it. There is no profile selection button or
-dependency on the acquisition computer. See [profiles/README.md](profiles/README.md)
-for matching rules and integrated **Flat-field + reference** calibration.
+dependency on the acquisition computer. See `hsi_profiles.py` for matching rules and integrated **Flat-field + reference** calibration.
 
 `corrections.flatfield: "auto"` and `corrections.flatfield_enabled: false` are the
 defaults. Set the latter to `true` for the initial enabled state (the calibrated
@@ -587,19 +596,18 @@ When a compatible flat-field profile is loaded, **Flat-field + reference** folds
 response into the reflectance factors (HSI convention); standalone Flat-field stays off so it
 is not divided twice. Ordinary per-band factors are also calibrated on pre-flat counts.
 
-**Apply & Save** uses the factors from the next line on and switches Reflectance on. It writes
-`profiles/<camera>/reflectance/refl_b<bin>_g<gain>.npy` (a camera without model/serial:
-`reflectance/<source>.npy`), and the JSON beside it holds the camera values (backend, bin, `exposure_ms`, `gain`, sensor temperature), area, reference and
-quality report. The previous profile is moved to `reflectance/history/<name>_<time>.*`.
-At every start a profile made at another exposure is scaled to the camera's exposure (counts
-are linear in exposure). Another gain is flagged in the step's tooltip and the log, not scaled.
+**Apply & Save** uses the factors from the next line on and switches Reflectance on. It stores
+them as an **active hsi reference** in the camera folder, `radiometric/ref_<date>_<time>/`
+(hsi's own store: `factors.npy`, `reference.json` with the key and the area, reference, quality
+report and camera values), so the next start finds it like any hsi reference and hsi can read it
+too. The reference it replaces goes to `radiometric/history/`. Binned input or a camera without
+model/serial has no camera folder: `reflectance/<source>.npy` as before.
 
 **Binding to the camera values:**
 
 | value | rule |
 |---|---|
-| bin, gain | must match: one file per bin/gain in the profile; another bin/gain is refused (Reflectance off, reason in the tooltip) |
-| exposure | scaled to the camera's exposure (counts are linear in it after dark) |
+| bin, exposure, gain, orientation, bands, Smile, dark | must match the reference's key (hsi rule, not scaled); otherwise Reflectance is off and the tooltip names the difference |
 | sensor temperature | flagged when more than `corrections.reflectance_max_dtemp_c` (5 °C) from the calibration |
 | age | flagged after `corrections.reflectance_max_age_h` (24 h): the lamp drifts |
 | dark step | flagged when the factors were made with dark on and dark is off now |

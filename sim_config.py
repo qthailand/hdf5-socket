@@ -7,21 +7,20 @@ The simulator re-runs the HSI acquisition pipeline on recorded frames::
                      -> Smile remap -> lambda binning (m * camera_bin, c, resolution) -> model
 
 exactly as ``hsi/modules/acquisition/engine.py`` does. Calibration belongs to one physical
-camera, so it lives in a profile per camera, named from the model and serial the camera (or
-the recording's metadata) reports::
+camera, so it lives in ONE profile store, hsi's camera folder, named from the model and serial
+the camera (or the recording's metadata) reports (``profile_store``)::
 
-    profiles/<model>-<serial>/dark/dark_b<bin>_e<exp>_g<gain>[_t<temp>].npz
-    profiles/<model>-<serial>/smile/smile_model_bin<bin>.npz
-    profiles/<model>-<serial>/wavelength/wavelength_bin<bin>.json
-    profiles/<model>-<serial>/reflectance/refl_b<bin>_g<gain>.npy (+ .wavelength.npy, .json)
+    camera_profiles/<backend>/<model>_<serial>/dark/dark_b<bin>_e<exp>_g<gain>[_t<temp>].npz
+    camera_profiles/<backend>/<model>_<serial>/smile/smile_model_bin<bin>.npz
+    camera_profiles/<backend>/<model>_<serial>/wavelength/wavelength_bin<bin>.json
+    camera_profiles/<backend>/<model>_<serial>/flatfield/flat_<date>_<time>/
+    camera_profiles/<backend>/<model>_<serial>/radiometric/active.json, ref_<date>_<time>/
 
-A camera without model/serial, or a profile without that kind of file, uses the HSI layout
-per backend (``calibration/dark_frames|smile_maps|wavelength/<backend>/``).
-
-hsi's own profile folders are read in place, first: copy hsi's ``camera_profiles`` folder next
-to this file and the camera's ``camera_profiles/<backend>/<model>_<serial>/`` supplies dark,
-Smile (+ keystone), wavelength, the active radiometric reference and flat-field profiles with
-hsi's rules (``hsi_profiles``).
+It is read with hsi's rules (``hsi_profiles``) and written there too (Reflectance dialog, dark
+captures); replaced profiles live only in each folder's ``history/``. The former tree
+``profiles/<model>-<serial>/`` is moved into it at start. A camera without model/serial, or a
+camera folder without that kind of file, uses the HSI layout per backend
+(``calibration/dark_frames|smile_maps|wavelength/<backend>/``).
 
 Every acquisition value is taken from the recorded file's metadata (HDF5 attributes written
 by HSI) when ``use_file_metadata`` is on and the file has it, else from this config. Paths in
@@ -118,13 +117,14 @@ class CorrectionConfig:
     hot_pixel: bool = True               # repair the dark file's hot pixels
     smile: str = 'none'                  # none | auto | path to smile_model_bin<N>.npz
     reflectance: str = 'none'            # none | auto | path: counts x factor, last step before the model
-    flatfield: str = 'auto'              # newest matching copied profile in profiles/<camera>/flatfield/
+    flatfield: str = 'auto'              # newest matching flat_* of camera_profiles/<backend>/<camera>/flatfield/
     flatfield_enabled: bool = False      # initial checkbox state
     reflectance_dir: str = 'reflectance' # <dir>/<source name>.npy (+ .wavelength.npy), see reflectance/README.md
-    profiles_dir: str = 'profiles'       # <dir>/<model>-<serial>/{dark,smile,wavelength,reflectance}/
-    camera_profiles_dir: str = 'camera_profiles'  # hsi's camera_profiles folder, copied as is (hsi_profiles.py)
+    profiles_dir: str = 'profiles'       # FORMER per-camera tree: moved into camera_profiles at start
+    camera_profiles_dir: str = 'camera_profiles'  # THE profile store (hsi layout, read and written; profile_store.py)
     reflectance_max_age_h: float = 24.0  # older factors are flagged (lamp drift); 0 = never
     reflectance_max_dtemp_c: float = 5.0 # sensor temperature this far from the calibration's is flagged
+    reflectance_standard: str = 'Spectralon_ref-040.xlsx'  # table in <reflectance_dir> the Reflectance dialog starts with
 
 
 @dataclass(frozen=True)
@@ -382,7 +382,6 @@ def load_config(path=None, explicit: dict | None = None, **overrides) -> Simulat
             raise ValueError(f"{path.name}: unknown key(s) {sorted(bad)} in '{name}' (allowed: {sorted(allowed)})")
         sections[name] = cls(**values)
     config = SimulationConfig(**sections, base_dir=str(path.parent)).validate()
-    ensure_profile_structure(config)
     return config
 
 
@@ -448,8 +447,8 @@ class AcquisitionPlan:
     gain: float | None = None
     temperature_c: float | None = None           # sensor temperature (selects the dark; flags reflectance)
     camera_id: str | None = None                 # '<model>-<serial>' (None: not reported)
-    profile_dir: Path | None = None              # profiles/<camera_id> (may not exist yet)
-    hsi_profile_dir: Path | None = None          # camera_profiles/<backend>/<model>_<serial> (hsi), if copied
+    profile_dir: Path | None = None              # = hsi_profile_dir (kept for older callers)
+    hsi_profile_dir: Path | None = None          # camera_profiles/<backend>/<model>_<serial>, once it exists
     smile_path: Path | None = None               # file of smile_model (hsi key: its name)
     dark_reference: str | None = None            # hsi key '<dark file> @ <captured>' of dark_mean, if known
     #: switches the reflectance factors were made with (an hsi reference): another setting of
@@ -550,19 +549,22 @@ def build_plan(config: SimulationConfig, source) -> AcquisitionPlan:
     prov['camera_backend'] = (plan.camera_backend, o)
     # identity, not a setting: always from the metadata (use_file_metadata does not apply)
     plan.camera_id = camera_profile_name(meta.get('camera_model'), meta.get('camera_serial'))
-    plan.profile_dir = profiles_root(config) / plan.camera_id if plan.camera_id else None
-    ensure_profile_structure(config, plan.camera_id)
-    prov['camera profile'] = (
-        (f"{plan.camera_id}" + ('' if plan.profile_dir.is_dir() else ' (no profile folder yet)'))
-        if plan.camera_id else 'none: no camera_model/camera_serial (calibration/<backend>/ is used)', origin)
-    from hsi_profiles import camera_profiles_root, find_camera_profile, profile_label
+    # one profile store: camera_profiles/<backend>/<model>_<serial>/ (read and written there)
+    from hsi_profiles import camera_profiles_root, find_camera_profile, hsi_profile_name, profile_label
+    from profile_store import migrate_project_profiles, tidy_camera_folder
+    migrate_project_profiles(config)                 # the former profiles/<model>-<serial>/ tree, once
     plan.hsi_profile_dir = find_camera_profile(config, plan.camera_backend, meta.get('camera_model'),
                                                meta.get('camera_serial'))
+    plan.profile_dir = plan.hsi_profile_dir
     if plan.hsi_profile_dir is not None:
-        prov['hsi camera profile'] = (profile_label(plan.hsi_profile_dir), 'copied hsi camera_profiles')
-    elif plan.camera_id and camera_profiles_root(config).is_dir():
-        prov['hsi camera profile'] = (f"none for {meta.get('camera_model')} {meta.get('camera_serial')} in "
-                                      f"{camera_profiles_root(config).name}/", 'copied hsi camera_profiles')
+        tidy_camera_folder(plan.hsi_profile_dir)     # replaced profiles: history/ only
+        prov['camera profile'] = (profile_label(plan.hsi_profile_dir), origin)
+    elif plan.camera_id:
+        name = (f"{camera_profiles_root(config).name}/{str(plan.camera_backend).lower()}/"
+                f"{hsi_profile_name(meta.get('camera_model'), meta.get('camera_serial'))}")
+        prov['camera profile'] = (f"{name} (made at the first saved calibration)", origin)
+    else:
+        prov['camera profile'] = ('none: no camera_model/camera_serial (calibration/<backend>/ is used)', origin)
     plan.camera_bin, o = pick(('camera_bin',), acq.camera_bin, int)
     prov['camera_bin'] = (plan.camera_bin, o)
     plan.raw_inverted, o = pick(('raw_inverted',), acq.raw_inverted, bool)
@@ -744,60 +746,34 @@ def camera_profile_name(model, serial) -> str | None:
     return name or None
 
 
-def profiles_root(config) -> Path:
-    """``corrections.profiles_dir`` as a path."""
-    return config.resolve(config.corrections.profiles_dir) or Path(config.base_dir) / 'profiles'
-
-
-def ensure_profile_structure(config, camera_id=None) -> None:
-    """Create portable flat-field folders on startup, without altering calibration lookup."""
-    root = profiles_root(config)
-    root.mkdir(parents=True, exist_ok=True)
-    folders = [p for p in root.iterdir() if p.is_dir() and not p.name.startswith('.')]
-    if camera_id:
-        folders.append(root / camera_id)
-    for folder in folders:
-        (folder / 'flatfield').mkdir(parents=True, exist_ok=True)
-
-
 def calibration_folders(config, plan, kind: str) -> list[tuple[Path, str]]:
     """Folders of one calibration ``kind`` (dark, smile, wavelength) for the plan's camera, in the
     order they are searched; a file is taken from the first folder that has it.
 
-    1. hsi's camera folder ``camera_profiles/<backend>/<model>_<serial>/<kind>`` (copied from hsi);
-       like hsi, a file it does not have is looked up in the next folders, first in hsi's older
-       per-backend folder (``dark_frames|smile_maps|calibration/wavelength/<backend>`` next to
-       ``camera_profiles``) when it was copied too.
-    2. This project's profile ``profiles/<model>-<serial>/<kind>``. When it exists, this
-       project's per-backend folder (3) is not searched (never another camera's files).
-    3. The HSI layout per backend ``calibration/<folder>/<backend>`` (camera unknown).
+    1. The camera folder ``camera_profiles/<backend>/<model>_<serial>/<kind>`` (the one profile
+       store, also where new files of the camera are written); like hsi, a file it does not have
+       is looked up next in hsi's older per-backend folder (``dark_frames|smile_maps|
+       calibration/wavelength/<backend>`` next to ``camera_profiles``) when it was copied too.
+    2. The HSI layout per backend ``calibration/<folder>/<backend>`` (camera unknown or no file).
     """
     found = []
-    hsi = getattr(plan, 'hsi_profile_dir', None)
-    if hsi is not None and (hsi / kind).is_dir():
-        from hsi_profiles import profile_label
-        found.append((hsi / kind, f"hsi {profile_label(hsi)}"))
-    if hsi is not None:
+    folder = getattr(plan, 'hsi_profile_dir', None)
+    if folder is None and plan.camera_id is None:
+        # No model/serial (old recording, camera without a serial): the only camera folder of
+        # this backend is the camera its files came from.
+        folder = only_camera_folder(config, plan.camera_backend)
+    if folder is not None:
+        from hsi_profiles import HSI_LEGACY_FOLDERS, profile_label
+        if (folder / kind).is_dir():
+            found.append((folder / kind, f"hsi {profile_label(folder)}"))
         # hsi's own fallback: its older per-backend folder, when copied next to camera_profiles
-        # (hsi searches exactly these two, so they come before this project's folders)
-        from hsi_profiles import HSI_LEGACY_FOLDERS
-        older = hsi.parent.parent.parent / HSI_LEGACY_FOLDERS[kind] / str(plan.camera_backend).lower()
+        older = folder.parent.parent.parent / HSI_LEGACY_FOLDERS[kind] / str(plan.camera_backend).lower()
         if older.is_dir():
             found.append((older, f"hsi {HSI_LEGACY_FOLDERS[kind]}/{str(plan.camera_backend).lower()}"))
-    if plan.profile_dir is not None and (plan.profile_dir / kind).is_dir():
-        found.append((plan.profile_dir / kind, f"profile {plan.camera_id}"))
-        return found
     legacy = CALIBRATION_KINDS[kind]
-    folder = config.calibration_dir / legacy / plan.camera_backend
-    if plan.profile_dir is None and not folder.is_dir():
-        # No model/serial (old recording, camera without a serial) and the backend's files were
-        # moved into a profile: the only profile of this backend is the camera they came from.
-        only = backend_profile(config, plan.camera_backend)
-        if only is not None and (only / kind).is_dir():
-            found.append((only / kind, f"profile {only.name} (only {plan.camera_backend} profile; no serial)"))
-            return found
-    if all(folder.resolve() != f.resolve() for f, _ in found):
-        found.append((folder, f"calibration/{legacy}/{plan.camera_backend}"))
+    backend_folder = config.calibration_dir / legacy / plan.camera_backend
+    if all(backend_folder.resolve() != f.resolve() for f, _ in found):
+        found.append((backend_folder, f"calibration/{legacy}/{plan.camera_backend}"))
     return found
 
 
@@ -819,17 +795,11 @@ def _first_file(config, plan, kind: str, name: str):
     return None, ', '.join(label for _, label in folders)
 
 
-def backend_profile(config, backend) -> Path | None:
-    """The one profile whose ``profile.json`` names ``backend`` (None: none, or several)."""
-    root = profiles_root(config)
-    found = []
-    for record in sorted(root.glob('*/profile.json')) if root.is_dir() else []:
-        try:
-            if str(json.loads(record.read_text(encoding='utf-8')).get('camera_backend', '')).lower() == \
-                    str(backend).lower():
-                found.append(record.parent)
-        except (OSError, ValueError):
-            continue
+def only_camera_folder(config, backend) -> Path | None:
+    """The one camera folder ``camera_profiles/<backend>/*`` (None: none, or several)."""
+    from hsi_profiles import camera_profiles_root
+    root = camera_profiles_root(config) / str(backend or '').lower()
+    found = [p for p in sorted(root.iterdir()) if p.is_dir() and (p / 'profile.json').is_file()]         if root.is_dir() else []
     return found[0] if len(found) == 1 else None
 
 
@@ -850,16 +820,10 @@ def gain_key(gain) -> str:
     return text + '0' if text.endswith('.') else text
 
 
-def profile_reflectance_path(plan) -> Path | None:
-    """``profiles/<camera>/reflectance/refl_b<bin>_g<gain>.npy`` for the plan's camera values."""
-    if plan.profile_dir is None or plan.gain is None:
-        return None
-    return plan.profile_dir / 'reflectance' / f"refl_b{int(plan.camera_bin)}_g{gain_key(plan.gain)}.npy"
-
-
 def reflectance_save_path(config, plan, source) -> Path:
-    """Where a new calibration of ``source`` goes: the camera profile, else ``reflectance/<source>.npy``."""
-    return profile_reflectance_path(plan) or reflectance_folder(config) / f"{source_stem(source)}.npy"
+    """Where a calibration of ``source`` goes that cannot be a reference of a camera folder (binned
+    input, a camera without model and serial): ``reflectance/<source>.npy``."""
+    return reflectance_folder(config) / f"{source_stem(source)}.npy"
 
 
 def source_stem(source) -> str:
@@ -899,23 +863,25 @@ def _reflectance_step(config, plan, source) -> None:
     n_bands = plan.n_columns
     white_note = ''
     plan.reflectance_requires = {}
-    profile_path = profile_reflectance_path(plan) if choice in (None, '', 'none', 'auto') else None
-    if profile_path is not None and (profile_path.is_file() or not path.is_file()):
-        path = profile_path                   # the camera's own factors for this bin/gain
-    if choice in (None, '', 'none', 'auto') and _hsi_reflectance(config, plan, source, profile_path, wanted):
+    legacy_note = ''
+    if choice in (None, '', 'none', 'auto'):
+        from profile_store import convert_legacy_reflectance
+        legacy_note = convert_legacy_reflectance(config, plan, source.metadata or {})
+    if choice in (None, '', 'none', 'auto') and _hsi_reflectance(config, plan, source, wanted):
         return
     # why the copied hsi reference was not used, ahead of what happened instead
     hsi_note = getattr(plan, '_hsi_reflectance_note', '')
     hsi_prefix = f"{hsi_note}; " if hsi_note else ''
-    own = profile_path is not None and profile_path.is_file()
-    if not own and path is not None and path.is_file():
+    if legacy_note:
+        hsi_prefix += f"{legacy_note}; "
+    own = False
+    if path is not None and path.is_file():
         # A calibration the operator drew in the GUI (saved by data source name: camera without a
         # serial) is newer knowledge than any recorded white: it must survive the next start.
         from reflectance_builder import profile_info
         own = str(profile_info(path).get('method', '')).startswith('drawn in Reflectance dialog')
     if own and config.white_reference.path not in (None, ''):
-        white_note = ('camera profile used' if path == profile_path else 'calibration drawn in the GUI used') \
-            + '; white_reference folder skipped'
+        white_note = 'calibration drawn in the GUI used; white_reference folder skipped'
     if config.white_reference.path not in (None, '') and not own and config.live_camera:
         # No default for a live camera: factors hold only for the light, distance and optics the
         # white was recorded with. Without its own calibration the step stays off and says so.
@@ -937,8 +903,8 @@ def _reflectance_step(config, plan, source) -> None:
     if path is None or not path.is_file():
         if wanted and choice != 'auto':
             raise FileNotFoundError(f"Reflectance profile not found: {path}")
-        why = (f"no {path.name} in profile {plan.camera_id} (bin {plan.camera_bin}, gain {gain_key(plan.gain)}): "
-               "calibrate with Reflectance... in the GUI" if path == profile_path else
+        why = ("no active reference for this camera setting in its camera folder: calibrate with "
+               "Reflectance... in the GUI" if plan.stage == 'raw' and plan.camera_id else
                f"no {path.name} in {path.parent.name}/ (name = data source)")
         plan.steps['reflectance'] = {'available': False, 'on': False,
                                      'why': hsi_prefix + (f"{white_note}; {why}" if white_note else why)}
@@ -1005,10 +971,9 @@ def _reflectance_step(config, plan, source) -> None:
     plan.provenance['reflectance'] = (label if wanted else f"none (available: {label})", choice)
 
 
-def _hsi_reflectance(config, plan, source, profile_path, wanted) -> bool:
-    """Install the active hsi radiometric reference that fits the stream (``hsi_profiles``) and
-    return True; False when there is none or this project's own factors for this bin / gain
-    (``profile_path``) are newer. The reason an hsi reference was not used is kept in
+def _hsi_reflectance(config, plan, source, wanted) -> bool:
+    """Install the active reference of the camera folder that fits the stream (``hsi_profiles``)
+    and return True; False when there is none. The reason none was used is kept in
     ``plan._hsi_reflectance_note`` for the step's text."""
     plan._hsi_reflectance_note = ''
     if plan.stage != 'raw' or getattr(plan, 'hsi_profile_dir', None) is None:
@@ -1018,23 +983,9 @@ def _hsi_reflectance(config, plan, source, profile_path, wanted) -> bool:
     from hsi_profiles import find_reference
     reference, why = find_reference(plan, source.metadata)
     if reference is None:
-        plan._hsi_reflectance_note = f"hsi radiometric: {why}"
-        logger.warning("hsi radiometric reference not used: %s", why)
+        plan._hsi_reflectance_note = f"camera folder: {why}"
+        logger.warning("No reference of the camera folder used: %s", why)
         return False
-    if profile_path is not None and profile_path.is_file() and _own_factors_fit(plan, profile_path):
-        from reflectance_builder import profile_info
-        import datetime
-        own = profile_info(profile_path).get('created')
-        try:
-            own_time = datetime.datetime.fromisoformat(str(own).replace('Z', '+00:00')) if own else None
-            if own_time is not None and own_time.tzinfo is None:
-                own_time = own_time.astimezone()
-        except ValueError:
-            own_time = None
-        if own_time is not None and own_time > reference.reference.acquired:
-            plan._hsi_reflectance_note = (f"hsi {reference.id} not used: {profile_path.name} of this project "
-                                          f"is newer ({own})")
-            return False
     label = reference.label()
     # hsi refuses the reference for another setting of these steps: so does the pipeline
     plan.reflectance_requires = dict(reference.steps)
@@ -1086,17 +1037,6 @@ def _start_steps_as(plan, required: dict, what: str) -> str:
     plan.smile = plan.smile_model if plan.steps['smile']['on'] else None
     logger.info("%s: %s", what, ', '.join(switched))
     return f" ({', '.join(switched)}: as the factors were made)"
-
-
-def _own_factors_fit(plan, path) -> bool:
-    """True when this project's factor file ``path`` has the stream's bands and slit rows."""
-    try:
-        factors, wavelengths = load_factor_profile(str(path))
-        check_factor_bands(np.shape(factors)[-1], wavelengths, {'bands': plan.n_columns,
-                                                               'wavelength': plan.wavelengths})
-        return np.ndim(factors) == 1 or np.shape(factors)[0] == plan.n_slit
-    except (ValueError, OSError):
-        return False
 
 
 def flatfield_copy_path(path) -> Path:

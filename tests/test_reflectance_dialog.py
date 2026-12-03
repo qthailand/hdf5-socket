@@ -190,14 +190,14 @@ def test_review_uses_roi_and_retains_dialog_on_save_failure(dialog, monkeypatch)
     host = NS(_pipeline=NS(plans=[NS(stage='raw', wavelengths=np.array([500, 510, 520]))],
                            sources=[NS(metadata={})], effective_steps=lambda: dict(dark=True, flatfield=True)),
               _camera_text=lambda: 'test', _camera_values=lambda: {}, _next_start_note=lambda: '',
-              _apply_calibration=lambda f, info: applied.append((f, info)) or False)
+              _apply_calibration=lambda f, info, **kw: applied.append((f, info)) or False)
     gui.PushbroomScannerMainWindow._review_reflectance(host, d)
     x0, x1, y0, y1 = d.view.roi
     np.testing.assert_allclose(applied[0][0], 0.2 / cube[x0:x1, y0:y1].mean(axis=(0, 1)), rtol=1e-6)
     assert applied[0][1]['steps']['flatfield'] is False
     assert applied[0][1]['lines'] == [int(ids[x0]), int(ids[x1 - 1])]
     assert d.result() != QDialog.Accepted
-    host._apply_calibration = lambda *args: True
+    host._apply_calibration = lambda *args, **kw: True
     gui.PushbroomScannerMainWindow._review_reflectance(host, d)
     assert d.result() == QDialog.Accepted
 
@@ -209,7 +209,7 @@ def test_capture_is_released_on_cancel_or_dialog_failure(tmp_path, monkeypatch, 
     state = {'capturing': False, 'deleted': False}
 
     class Dialog:
-        def __init__(self, *args):
+        def __init__(self, *args, **kwargs):
             self._timer = NS(stop=lambda: None)
             self.calibration_requested = NS(connect=lambda callback: None)
             self.lines = np.ones((2, 3, 4))
@@ -236,3 +236,22 @@ def test_capture_is_released_on_cancel_or_dialog_failure(tmp_path, monkeypatch, 
         gui.PushbroomScannerMainWindow._open_reflectance_dialog(host)
     assert not state['capturing'] and state['deleted']
     assert state['dialog'].lines is None and host._reflectance_dialog is None
+
+
+@pytest.mark.parametrize('default, expected', [('Spectralon_ref-040.xlsx', 'Spectralon_ref-040.xlsx'),
+                                               ('missing.xlsx', 'Spectralon_ref-020.xlsx')])
+def test_white_standard_starts_with_the_configured_table(default, expected):
+    from sim_config import CorrectionConfig
+    assert CorrectionConfig().reflectance_standard == 'Spectralon_ref-040.xlsx'      # the one in daily use
+    app = QApplication.instance() or QApplication([])
+    root = Path(__file__).resolve().parents[1] / 'reflectance'
+    tables = [root / 'Spectralon_ref-020.xlsx', root / 'Spectralon_ref-040.xlsx']
+    d = ReflectanceDialog(None, tables, np.linspace(410, 840, 12), 'Test camera', lambda: 0, 256,
+                          lambda: (np.empty(0), None), default_table=default)
+    try:
+        assert d.reference.currentText() == expected
+        assert '%' in d.table_note.text()                 # the table's values at the bands are shown
+    finally:
+        d._timer.stop()
+        d.close()
+        app.processEvents()

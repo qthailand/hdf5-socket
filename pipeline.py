@@ -269,8 +269,8 @@ def build_pipeline(config) -> 'Pipeline':
     (or here, if building the rest fails). With ``live.reader = "process"`` it is opened and read
     in a camera process of its own (``camera_process.py``).
     """
-    from sim_config import ensure_profile_structure
-    ensure_profile_structure(config)
+    from profile_store import migrate_project_profiles
+    migrate_project_profiles(config)                 # former profiles/ tree into camera_profiles/
     src_cfg = config.source
     camera = None
     if src_cfg.kind == 'camera':

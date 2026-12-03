@@ -162,8 +162,11 @@ class ReflectanceDialog(QDialog):
     calibration_requested = pyqtSignal()
 
     def __init__(self, parent, tables: list[Path], wavelengths, camera_text: str, captured,
-                 capacity: int, grab, current=None, context=None) -> None:
+                 capacity: int, grab, current=None, context=None, default_table: str | None = None) -> None:
         """``current()`` -> ``(factors, label)`` in use now, or ``None`` (enables *Check spectrum*).
+
+        ``default_table``: file name of the table selected at the start
+        (``corrections.reflectance_standard``); the first table when it is not in ``tables``.
 
         ``context()`` -> what the signal check and the corrections table need: ``full_scale``,
         ``dark_level`` (counts, ``None`` when the dark step is off), ``steps`` as
@@ -322,10 +325,11 @@ class ReflectanceDialog(QDialog):
         self.view.roi_changed.connect(self._update_signal)
         self.kind.currentIndexChanged.connect(self._update_corrections)
         self.reference.currentIndexChanged.connect(self._sync)
-        for i in range(self.reference.count()):          # Spectralon first if there is one
-            if 'spectralon' in self.reference.itemText(i).lower():
-                self.reference.setCurrentIndex(i)
-                break
+        # the configured standard (corrections.reflectance_standard), else the first Spectralon
+        names = [self.reference.itemText(i) for i in range(self.reference.count())]
+        start = next((i for i, name in enumerate(names) if default_table and name == default_table),
+                     next((i for i, name in enumerate(names) if 'spectralon' in name.lower()), 0))
+        self.reference.setCurrentIndex(start)
         self._sync()
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._update_status)

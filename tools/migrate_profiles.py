@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
-"""Move one camera's calibration from the HSI layout into its profile ``profiles/<model>-<serial>/``.
+"""Move one camera's calibration from the per-backend layout into its camera folder
+``camera_profiles/<backend>/<model>_<serial>/`` (the one profile store, see ``profile_store.py``).
 
-    calibration/dark_frames/<backend>/*   -> profiles/<id>/dark/
-    calibration/smile_maps/<backend>/*    -> profiles/<id>/smile/        (history/ too)
-    calibration/wavelength/<backend>/*    -> profiles/<id>/wavelength/   (history/ too)
+    calibration/dark_frames/<backend>/*   -> <camera>/dark/
+    calibration/smile_maps/<backend>/*    -> <camera>/smile/        (history/ too)
+    calibration/wavelength/<backend>/*    -> <camera>/wavelength/   (history/ too)
     reflectance/live_<backend>.npy (+ .wavelength.npy, .json)
-                                          -> profiles/<id>/reflectance/refl_b<bin>_g<gain>.npy
+                                          -> <camera>/radiometric/legacy/refl_b<bin>_g<gain>.npy
+                                             (made an active reference at the next start at that bin/gain)
 
 The camera is named by a recording it made (its ``camera_model`` / ``camera_serial`` /
 ``camera_backend`` attributes) or by ``--backend --model --serial``. The calibration files carry
@@ -25,7 +27,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from sim_config import CALIBRATION_KINDS, camera_profile_name, gain_key, load_config, profiles_root  # noqa: E402
+from hsi_profiles import camera_profiles_root, hsi_profile_name  # noqa: E402
+from profile_store import camera_folder  # noqa: E402
+from sim_config import CALIBRATION_KINDS, camera_profile_name, gain_key, load_config  # noqa: E402
 
 
 def recording_attrs(path) -> dict:
@@ -36,8 +40,7 @@ def recording_attrs(path) -> dict:
             for k, v in attrs.items()}
 
 
-def plan_moves(config, backend: str, camera_id: str, bin_: int | None, gain: float | None) -> list[tuple[Path, Path]]:
-    profile = profiles_root(config) / camera_id
+def plan_moves(config, backend: str, profile: Path, bin_: int | None, gain: float | None) -> list[tuple[Path, Path]]:
     moves = []
     for kind, legacy in CALIBRATION_KINDS.items():
         folder = config.calibration_dir / legacy / backend
@@ -51,7 +54,7 @@ def plan_moves(config, backend: str, camera_id: str, bin_: int | None, gain: flo
         for suffix in ('.npy', '.wavelength.npy', '.json'):
             old = refl.with_name(refl.stem + suffix)
             if old.is_file():
-                moves.append((old, profile / 'reflectance' / f"{stem}{suffix}"))
+                moves.append((old, profile / 'radiometric' / 'legacy' / f"{stem}{suffix}"))
     return moves
 
 
@@ -80,8 +83,9 @@ def main(argv=None) -> int:
     gain = args.gain if args.gain is not None else attrs.get('gain')
     exposure = args.exposure if args.exposure is not None else attrs.get('exposure_ms')
     config = load_config(args.config)
-    moves = plan_moves(config, backend, camera_id, bin_, gain)
-    profile = profiles_root(config) / camera_id
+    profile = (camera_folder(config, backend, model, serial) or
+               camera_profiles_root(config) / str(backend).lower() / hsi_profile_name(model, serial))
+    moves = plan_moves(config, backend, profile, bin_, gain)
     print(f"camera {camera_id} ({backend}) -> {profile}")
     for old, new in moves:
         print(f"  {old.relative_to(config.base_dir)}  ->  {new.relative_to(config.base_dir)}")
@@ -95,7 +99,8 @@ def main(argv=None) -> int:
     for old, new in moves:
         new.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(old), str(new))
-    for npy in [new for _, new in moves if new.parent.name == 'reflectance' and new.name.endswith('.npy')
+    camera_folder(config, backend, model, serial, create=True)          # profile.json, hsi's way
+    for npy in [new for _, new in moves if new.parent.name == 'legacy' and new.name.endswith('.npy')
                 and not new.name.endswith('.wavelength.npy')]:
         new = npy.with_suffix('.json')                 # bind it, also when the old one had no JSON
         info = json.loads(new.read_text(encoding='utf-8')) if new.is_file() else {}
@@ -104,12 +109,6 @@ def main(argv=None) -> int:
             info.setdefault('exposure_ms', float(exposure))
         info['migrated'] = f"from reflectance/live_{backend}.* by tools/migrate_profiles.py"
         new.write_text(json.dumps(info, indent=2, ensure_ascii=False), encoding='utf-8')
-    record = profile / 'profile.json'
-    if not record.exists():
-        record.write_text(json.dumps({
-            'camera_id': camera_id, 'camera_backend': backend, 'camera_model': model, 'camera_serial': serial,
-            'created': datetime.datetime.now().astimezone().isoformat(timespec='seconds'),
-            'migrated_from': f"calibration/*/{backend}/"}, indent=2, ensure_ascii=False), encoding='utf-8')
     for legacy in CALIBRATION_KINDS.values():         # drop the emptied backend folders
         folder = config.calibration_dir / legacy / backend
         for sub in sorted((d for d in folder.rglob('*') if d.is_dir()), reverse=True) if folder.is_dir() else []:
