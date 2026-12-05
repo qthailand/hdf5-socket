@@ -13,17 +13,35 @@ from PyQt5.QtWidgets import QSizePolicy, QSplitter, QSplitterHandle, QWidget
 
 from widgets.line_plot import _theme_colour
 
+GRIP_WIDTH = 14        # grip handle width (px): easy to see and to catch with the mouse
+
 
 class GripHandle(QSplitterHandle):
-    """The theme's handle line with three grip dots in the middle; a double-click is reported."""
+    """A thin line with a grip pill (three dots) in the middle; a double-click is reported.
 
-    DOT = 3.0
-    GAP = 4.0
+    The handle paints itself: the line stays 2 px whatever the handle width, so a wide handle
+    (an easy target for the mouse) still looks light. Hover / drag colour the line and the pill."""
+
+    DOT = 4.0
+    GAP = 5.0
+    LINE = 2.0
+    PILL = 44.0                                       # pill length along the handle (px)
 
     def __init__(self, orientation, parent) -> None:
         super().__init__(orientation, parent)
         self._hover = False
+        self._pressed = False
         self.setAttribute(Qt.WA_Hover, True)
+
+    def mousePressEvent(self, event) -> None:
+        self._pressed = event.button() == Qt.LeftButton
+        self.update()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._pressed = False
+        self.update()
+        super().mouseReleaseEvent(event)
 
     def enterEvent(self, event) -> None:
         self._hover = True
@@ -41,11 +59,27 @@ class GripHandle(QSplitterHandle):
         super().mouseDoubleClickEvent(event)
 
     def paintEvent(self, event) -> None:
-        super().paintEvent(event)                     # the theme's line (QSplitter::handle)
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect())
+        c = r.center()
+        across = r.height() if self.orientation() == Qt.Vertical else r.width()
+        active = self._hover or self._pressed
+        line = _theme_colour('accent_hover' if self._pressed else 'accent' if self._hover else 'border_strong')
         p.setPen(Qt.NoPen)
-        p.setBrush(_theme_colour('text' if self._hover else 'text_muted'))
+        p.setBrush(line)
+        thick = min(across - 2.0, across * 0.75)      # pill thickness across the handle
+        if self.orientation() == Qt.Vertical:         # horizontal line, splitter stacks top/bottom
+            p.drawRect(QRectF(r.left(), c.y() - self.LINE / 2, r.width(), self.LINE))
+            pill = QRectF(c.x() - self.PILL / 2, c.y() - thick / 2, self.PILL, thick)
+        else:
+            p.drawRect(QRectF(c.x() - self.LINE / 2, r.top(), self.LINE, r.height()))
+            pill = QRectF(c.x() - thick / 2, c.y() - self.PILL / 2, thick, self.PILL)
+        p.setBrush(_theme_colour('surface_hover'))
+        p.setPen(line)
+        p.drawRoundedRect(pill.adjusted(0.5, 0.5, -0.5, -0.5), thick / 2, thick / 2)
+        p.setPen(Qt.NoPen)
+        p.setBrush(_theme_colour('text' if active else 'text_muted'))
         c = self.rect().center()
         for k in (-1, 0, 1):
             step = k * (self.DOT + self.GAP)

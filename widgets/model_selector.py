@@ -3,7 +3,9 @@
 
 Clicking a tile asks the owner (``chosen``) to switch the running pipeline to that model; the
 tile of the model in use is highlighted. A model that does not fit the current input is shown
-too, greyed out, with the reason in its tooltip. Appearance comes from ``themes/app.qss``
+too, greyed out, with the reason in its tooltip. The tiles come in groups, each under its caption:
+classification models first, then regression models (each group's names in its own colour), then
+files that could not be loaded. Appearance comes from ``themes/app.qss``
 (``#modelTile`` ...).
 """
 from __future__ import annotations
@@ -19,8 +21,20 @@ from PyQt5.QtWidgets import (QButtonGroup, QGridLayout, QHBoxLayout, QLabel, QMe
 COLUMNS = 2
 TILE_HEIGHT = 66          # smallest tile; a long name makes its row taller
 
+#: ``(task, caption)`` of the tile groups, in order; ``''``: a file that could not be loaded
+GROUPS = (('classification', 'CLASSIFICATION'), ('regression', 'REGRESSION'), ('', 'NOT USABLE'))
+
 SWITCH_NOTE = ("Click to switch to this model at the next camera line: nothing stops, the class "
                "statistics and the belt map's classes start again.")
+
+
+def entry_task(entry) -> str:
+    """``'classification'`` / ``'regression'`` of an entry, ``''`` when its model could not be loaded."""
+    classifier = getattr(entry, 'classifier', None)
+    task = getattr(entry, 'task', '') or getattr(classifier, 'task', '')
+    if not task and classifier is not None:
+        task = 'classification'
+    return task if task in ('classification', 'regression') else ''
 
 
 def display_name(path) -> str:
@@ -38,6 +52,7 @@ class ModelTile(QPushButton):
         self.entry = entry
         self.setObjectName("modelTile")
         self.setProperty('session', bool(getattr(entry, 'session', False)))   # dashed border: not a file
+        self.task = entry_task(entry)
         self.setCheckable(True)
         self.setMinimumHeight(TILE_HEIGHT)
         policy = QSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
@@ -51,6 +66,7 @@ class ModelTile(QPushButton):
         layout.setSpacing(2)
         self.name_label = QLabel(display_name(entry.path))
         self.name_label.setObjectName("modelTileName")
+        self.name_label.setProperty('task', self.task)           # the group's name colour (app.qss)
         self.name_label.setWordWrap(True)
         self.kind_label = QLabel(getattr(entry, 'kind', '') or '')
         self.kind_label.setObjectName("modelTileKind")
@@ -94,6 +110,7 @@ class ModelSelector(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.tiles: list[ModelTile] = []
+        self.captions: list[QLabel] = []                   # one per group shown
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
@@ -128,7 +145,11 @@ class ModelSelector(QWidget):
             self._grid.removeWidget(tile)
             tile.setParent(None)
             tile.deleteLater()
-        self.tiles = []
+        for caption in self.captions:
+            self._grid.removeWidget(caption)
+            caption.setParent(None)
+            caption.deleteLater()
+        self.tiles, self.captions = [], []
 
     def set_scanning(self) -> None:
         """While the models are loaded and bound in the background."""
@@ -137,20 +158,34 @@ class ModelSelector(QWidget):
         self.rescan_button.setEnabled(False)
 
     def set_entries(self, entries) -> None:
+        """One tile per entry, grouped (:data:`GROUPS`); within a group in the order given."""
         self._clear()
         entries = list(entries)
         names = [display_name(entry.path) for entry in entries]
-        for index, entry in enumerate(entries):
-            tile = ModelTile(entry)
-            if names.count(names[index]) > 1:          # two exports of one model, x.zip beside x.hsipkg
-                tile.set_name(Path(str(entry.path)).name.replace('_', ' '))   # full name, can wrap
-            tile.clicked.connect(lambda _=False, t=tile: self._on_clicked(t))
-            if getattr(entry, 'session', False):
-                tile.setContextMenuPolicy(Qt.CustomContextMenu)
-                tile.customContextMenuRequested.connect(lambda pos, t=tile: self._session_menu(t, pos))
-            self._group.addButton(tile)
-            self._grid.addWidget(tile, index // COLUMNS, index % COLUMNS)
-            self.tiles.append(tile)
+        row = 0
+        for task, text in GROUPS:
+            group = [index for index, entry in enumerate(entries) if entry_task(entry) == task]
+            if not group:
+                continue
+            caption = QLabel(text)
+            caption.setObjectName("modelGroupCaption")
+            caption.setProperty('task', task)
+            self._grid.addWidget(caption, row, 0, 1, COLUMNS)
+            self.captions.append(caption)
+            row += 1
+            for k, index in enumerate(group):
+                entry = entries[index]
+                tile = ModelTile(entry)
+                if names.count(names[index]) > 1:      # two exports of one model, x.zip beside x.hsipkg
+                    tile.set_name(Path(str(entry.path)).name.replace('_', ' '))   # full name, can wrap
+                tile.clicked.connect(lambda _=False, t=tile: self._on_clicked(t))
+                if getattr(entry, 'session', False):
+                    tile.setContextMenuPolicy(Qt.CustomContextMenu)
+                    tile.customContextMenuRequested.connect(lambda pos, t=tile: self._session_menu(t, pos))
+                self._group.addButton(tile)
+                self._grid.addWidget(tile, row + k // COLUMNS, k % COLUMNS)
+                self.tiles.append(tile)
+            row += (len(group) + COLUMNS - 1) // COLUMNS
         self._note.setText('')
         self._note.setToolTip('')
         self.rescan_button.setEnabled(True)

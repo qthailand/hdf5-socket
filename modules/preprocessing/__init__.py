@@ -81,6 +81,11 @@ class PreprocessingRuntime:
             runtime returns to the GPU.
     """
 
+    #: Class used for the ``cupy_cuda`` candidate (``None``: ``cupy_cuda.CuPyCUDABackend``). The
+    #: pipeline sets ``gpu_line.CuPyLineBackend``, which reads its mapped frame ring in place and
+    #: offers :meth:`process_binned_device`. Set before the first frame.
+    cupy_backend = None
+
     def __init__(self, backend='auto', capabilities=None):
         """Create a runtime; no backend is initialised until the first frame.
 
@@ -121,7 +126,7 @@ class PreprocessingRuntime:
             if not capability.available:
                 continue
             try:
-                backend_class = (cupy_cuda.CuPyCUDABackend if name == 'cupy_cuda'
+                backend_class = ((self.cupy_backend or cupy_cuda.CuPyCUDABackend) if name == 'cupy_cuda'
                                  else opencv_cuda.OpenCVCUDABackend)
                 backend = backend_class(capability.device_id)
                 self_test(backend, self._cpu, _NoProfiler())
@@ -328,6 +333,46 @@ class PreprocessingRuntime:
         with profiler.time('bin'):
             binned = _bin(binner, output)
         return binned, (output if full else None), grabbed
+
+    @property
+    def array_module(self):
+        """The CuPy module when the active backend can leave lines on the device
+        (:meth:`process_binned_device`), else ``None``."""
+        backend = self._backend
+        if backend is None or backend is self._cpu or not hasattr(backend, 'process_binned_device'):
+            return None
+        return backend.cp
+
+    def process_binned_device(self, frame, dark_processor, binner, calibration=None, inverted=False,
+                              profiler=None):
+        """:meth:`process_binned`'s ``binned`` left on the device (a CuPy array that the backend
+        overwrites with the next frame), or ``None``: then call :meth:`process_binned`.
+
+        ``None`` when the active backend has no device output, and for the first frame of a
+        configuration (shape, dark, hot pixels, flip, Smile, binner), which
+        :meth:`process_binned` checks against the CPU; after that check the device path runs the
+        same kernels. A GPU failure falls back to the CPU as in :meth:`process_binned` (and
+        returns ``None``).
+        """
+        if self._backend is None or self._backend is self._cpu:
+            return None
+        if profiler is None:
+            profiler = _NoProfiler()
+        args = self._prepare(frame, dark_processor, calibration, inverted, False)
+        if binner.v_ != frame.shape[1]:
+            raise ValueError(f'Binner fitted for {binner.v_} spectral pixels, frame has {frame.shape[1]}')
+        configuration = self._configuration(frame, calibration, binner)
+        self._resume(configuration)
+        run = getattr(self._backend, 'process_binned_device', None)
+        if run is None or self._backend is self._cpu or self._key(args, id(binner), False) != self._validated:
+            return None
+        with profiler.time('preprocess'):
+            try:
+                self._check_gpu_input(frame, calibration)
+                return run(*args, binner, profiler)
+            except Exception as exc:
+                self._fall_back(exc, configuration)
+                return None
 
 def _bin(binner, image):
     return binner.transform(image.reshape(1, *image.shape))[0]

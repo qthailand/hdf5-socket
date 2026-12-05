@@ -496,6 +496,9 @@ class PerformancePanel(QWidget):
         self.latency_chart = HBarChart("Latency", "ms, sensor → counted")
         for chart in (self.stage_chart, self.rate_chart, self.latency_chart):
             charts.addWidget(chart)
+        from widgets.profiling_box import ProfilingBox
+        self.profiling = ProfilingBox()               # NVTX / Nsight Systems, below the charts
+        charts.addWidget(self.profiling)
         charts.addStretch()
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -544,8 +547,22 @@ class PerformancePanel(QWidget):
                                  [('target', s.target_fps, 'chart_budget')] if s.target_fps else [])
 
         lat = s.latency_ms
-        self.latency_chart.set_data(['Queue wait', 'p50', 'p99', 'max'],
-                                    [('ms', self._NOW, [now.get('queue'), lat['p50'], lat['p99'], lat['max']])])
+        parts = getattr(s, 'latency_parts_ms', None)
+        if parts:
+            # where a line's latency goes: before the host (camera clock), waiting for a worker, the
+            # worker, after the worker (results queue / order / aggregator); then the whole
+            names = [('camera', 'Camera → host'), ('queue', 'Queue wait'), ('work', 'Processing'),
+                     ('after', 'After worker')]
+            self.latency_chart.set_data(
+                [label for _, label in names] + ['Total'],
+                [('p50', self._NOW, [parts[k]['p50'] for k, _ in names] + [lat['p50']]),
+                 ('p99', self._PEAK, [parts[k]['p99'] for k, _ in names] + [lat['p99']]),
+                 ('max', self._AVG[0], [None] * len(names) + [lat['max']])])
+        else:
+            self.latency_chart.set_data(['Queue wait', 'p50', 'p99', 'max'],
+                                        [('ms', self._NOW, [now.get('queue'), lat['p50'], lat['p99'], lat['max']])])
+        clock = getattr(s, 'line_clock', '')
+        self.latency_chart.unit = (f"ms, sensor → counted · clock {clock}" if clock else "ms, sensor → counted")
 
         if capacity and s.processed_fps:
             util = s.processed_fps / capacity

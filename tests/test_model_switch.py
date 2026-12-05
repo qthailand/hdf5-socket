@@ -249,6 +249,44 @@ def test_selector_tiles_stay_readable(tmp_path):
     selector.hide()
 
 
+def test_selector_groups_classification_then_regression(tmp_path):
+    """Mixed models: classification tiles first, then regression, then files that could not be
+    loaded, each group under its caption; the names carry the group (its colour in app.qss)."""
+    pytest.importorskip('PyQt5')
+    from PyQt5.QtWidgets import QApplication
+    from model_catalog import ModelEntry
+    from themes import apply_theme, load_theme
+    from widgets.model_selector import ModelSelector
+    app = QApplication.instance() or QApplication([])
+    tokens = apply_theme(app, 'dark')
+    regressor = type('Regressor', (), {'task': 'regression'})()
+    entries = [ModelEntry(tmp_path / 'moisture.hsipkg', '', True, '', regressor, 'PLSR · moisture (%)', task='regression'),
+               ModelEntry(tmp_path / 'mlc.hsipkg', '', True, '', object(), 'MLC · 3 classes', task='classification'),
+               ModelEntry(tmp_path / 'broken.hsipkg', '', False, '', kind='not usable'),
+               ModelEntry(tmp_path / 'protein.hsipkg', '', False, '', kind='does not fit this input', task='regression'),
+               ModelEntry(tmp_path / 'svm.joblib', '', True, '', object(), 'linear · 2 classes')]   # no task: a classifier
+    selector = ModelSelector()
+    selector.set_entries(entries)
+    assert [t.name_label.text() for t in selector.tiles] == ['mlc', 'svm', 'moisture', 'protein', 'broken']
+    assert [t.task for t in selector.tiles] == ['classification'] * 2 + ['regression'] * 2 + ['']
+    assert [c.text() for c in selector.captions] == ['CLASSIFICATION', 'REGRESSION', 'NOT USABLE']
+    grid = selector._grid
+    rows = [grid.getItemPosition(grid.indexOf(w))[0] for w in (selector.captions[0], *selector.tiles[:2],
+                                                                 selector.captions[1], *selector.tiles[2:4])]
+    assert rows == [0, 1, 1, 2, 3, 3]                    # a group starts on its own row
+    selector.resize(300, 600)
+    selector.show()
+    app.processEvents()
+    colours = {t.task: t.name_label.palette().color(t.name_label.foregroundRole()).name().upper()
+               for t in selector.tiles if t.isEnabled()}
+    assert colours == {'classification': tokens['model_classification'], 'regression': tokens['model_regression']}
+    selector.set_entries(entries[:2])                     # rescan: old captions go
+    assert [c.text() for c in selector.captions] == ['CLASSIFICATION', 'REGRESSION']
+    selector.hide()
+    for theme in ('dark', 'light'):
+        assert {'model_classification', 'model_regression'} <= set(load_theme(theme)[0])
+
+
 # --------------------------------------------------------------------------- resampling ---
 
 #: the camera after a new wavelength calibration: the same 5 nm bands, 2 nm beside the models' bands

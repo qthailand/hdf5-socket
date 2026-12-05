@@ -32,5 +32,12 @@
   "chart_4": "#0284C7",
   "chart_5": "#7C3AED",
   "chart_grid": "#E5E7EB",
-  "chart_budget": "#DC2626"
+  "belt_divider": "#ACB4BE",
+  "belt_caption_bg": "#111820",
+  "belt_caption_text": "#F4F5F7",
+  "belt_guide": "#EEEEEE",
+  "belt_guide_halo": "#73000000",
+  "chart_budget": "#DC2626",
+  "model_classification": "#0369A1",
+  "model_regression": "#6D28D9"
 }

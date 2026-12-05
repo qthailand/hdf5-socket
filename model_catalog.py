@@ -33,6 +33,7 @@ class ModelEntry:
     kind: str = ''                  # short second line of a selector tile: what it is, or why not usable
     resampled_nm: float | None = None   # usable through interpolation: largest distance model band - input band
     session: bool = False           # trained in this session (quick model): in memory only, no file
+    task: str = ''                  # 'classification' / 'regression' of a loaded model ('' = could not load)
 
     def same_file(self, other) -> bool:
         return other is not None and _key(self.path) == _key(other)
@@ -145,23 +146,25 @@ def probe_model(path, plans, tolerance_nm: float, classifier=None, resample: boo
         logger.info("Model %s cannot be used: %s", path.name, exc)
         return ModelEntry(path, f"{path.stem}  — not usable", False, f"{path}\n{exc}", kind='not usable')
     kind, about = _describe(classifier)
+    task = str(getattr(classifier, 'task', 'classification'))
     try:
         bound = [classifier.bind(plan.wavelengths, plan.n_columns, tolerance_nm, resample) for plan in plans]
     except ValueError as exc:
         logger.info("Model %s does not fit the input: %s", path.name, exc)
         return ModelEntry(path, f"{path.stem}  ({kind})  — does not fit this input", False,
-                          f"{path}\n{about}\n\nDoes not fit the input:\n{exc}", kind='does not fit this input')
+                          f"{path}\n{about}\n\nDoes not fit the input:\n{exc}", kind='does not fit this input',
+                          task=task)
     shifts = [columns.max_shift_nm for columns, _ in bound if isinstance(columns, Resampled)]
     texts = list(dict.fromkeys(text for _, text in bound))          # one line per different binding
     detail = f"{path}\n{about}\nbands: " + ('\n       '.join(texts) if texts else 'not bound')
     if not shifts:
-        return ModelEntry(path, f"{path.stem}  ({kind})", True, detail, classifier, kind)
+        return ModelEntry(path, f"{path.stem}  ({kind})", True, detail, classifier, kind, task=task)
     shift = max(shifts)
     detail += ("\n\nResampled: this model was trained with another wavelength calibration than the camera has "
                f"now (bands up to {shift:.2f} nm apart). The input is interpolated onto the model's bands, so the "
                "model can be used; check its result on known material, and retrain it when it matters.")
     return ModelEntry(path, f"{path.stem}  ({kind}, resampled {shift:.2f} nm)", True, detail, classifier,
-                      f"{kind} · resampled {shift:.1f} nm", resampled_nm=shift)
+                      f"{kind} · resampled {shift:.1f} nm", resampled_nm=shift, task=task)
 
 
 def session_entry(classifier, config, plans) -> ModelEntry:

@@ -163,3 +163,62 @@ def test_delivered_mlp_package(tmp_path):
     grid = 905.0592 + 4.99404 * np.arange(159)
     columns, how = model.bind(grid, grid.size, 0.5, resample=False)
     assert 'MLP 5 classes (hidden 64 x 32, relu)' in how
+
+
+DELIVERED_TORCH = ROOT / 'models' / 'MLP_20261204_Raw_1796375870.hsipkg'
+
+
+def pickled_torch_mlp(mlp) -> bytes:
+    """The fitted MLP's attributes in a stand-in ``hsi_lab_core.models.torch_mlp.TorchMLPClassifier``
+    (what HSI Studio 1.30+ keeps after a PyTorch fit: the NumPy ``coefs_`` / ``intercepts_`` only)."""
+    import joblib
+    import types
+    names = ('hsi_lab_core', 'hsi_lab_core.models', 'hsi_lab_core.models.torch_mlp')
+    saved = {name: sys.modules.get(name) for name in names}
+    module = types.ModuleType(names[-1])
+    module.TorchMLPClassifier = type('TorchMLPClassifier', (), {'__module__': names[-1]})
+    for name in names:
+        sys.modules[name] = module if name == names[-1] else types.ModuleType(name)
+    try:
+        holder = module.TorchMLPClassifier()
+        holder.__dict__.update({name: getattr(mlp, name) for name in (
+            'hidden_layer_sizes', 'activation', 'coefs_', 'intercepts_', 'classes_', 'n_layers_', 'n_outputs_',
+            'n_features_in_', 'out_activation_')})
+        holder.__dict__.update({'device': 'auto', 'engine_': 'PyTorch 2.9 (float32)', 'loss_curve_': [0.5, 0.4]})
+        buffer = io.BytesIO()
+        joblib.dump(holder, buffer)
+        return buffer.getvalue()
+    finally:
+        for name, old in saved.items():
+            if old is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = old
+
+
+def test_torch_mlp_package_classifies_as_sklearn(tmp_path):
+    """HSI Studio's TorchMLPClassifier (trained with PyTorch, predicts with NumPy like sklearn) is read
+    as an MLP package: the same classes and probabilities as the sklearn network with its weights."""
+    fitted = fit_mlp(pca_components=4)
+
+    def as_torch(manifest, files):
+        files['model.joblib'] = pickled_torch_mlp(fitted[4])
+    model = load_classifier(build_mlp_package(tmp_path, fitted, name='torch', change=as_torch))
+    assert isinstance(model, HsiMlpClassifier)
+    columns, _ = model.bind(WAVELENGTHS, WAVELENGTHS.size)
+    x = fitted[0] * np.random.default_rng(1).uniform(0.8, 1.2, (fitted[0].shape[0], 1))
+    proba = fitted[4].predict_proba(sklearn_features(fitted, x))
+    ids, confidence = model.predict_confidence(x, columns)
+    np.testing.assert_array_equal(ids, fitted[4].predict(sklearn_features(fitted, x)))
+    np.testing.assert_allclose(confidence, proba.max(axis=1), rtol=1e-6, atol=1e-9)
+    np.testing.assert_allclose(model.probabilities(x, columns), proba, rtol=1e-6, atol=1e-9)
+
+
+def test_delivered_torch_mlp_package():
+    """The PyTorch-trained MLP delivered 2026-12-04 (skipped where the file is not present); its
+    parity with HSI Studio v1.38 is in report_mlp_raw_studio_parity_2026-12-04.png."""
+    if not DELIVERED_TORCH.is_file():
+        pytest.skip(f"{DELIVERED_TORCH} is not on this machine")
+    model = load_classifier(DELIVERED_TORCH)
+    assert isinstance(model, HsiMlpClassifier) and model.classes_.size == 5 and model.n_bands == 141
+    assert 'MLP 5 classes (hidden 64 x 32, relu)' in model.package.describe()

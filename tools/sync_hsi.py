@@ -55,7 +55,8 @@ VENDORED = (
 KEPT_LOCAL = {
     # hsi 99b45d2 adds PreparedFrame / runtime.last_prepared for its saturation mask, which is not
     # ported here (the pipeline does not use it); the processing itself is the same.
-    'preprocessing/__init__.py': 'saturation-mask hook (PreparedFrame) of hsi not ported',
+    'preprocessing/__init__.py': 'saturation-mask hook (PreparedFrame) of hsi not ported; cupy_backend / '
+                                 'process_binned_device for the device line (gpu_line.py)',
 }
 
 #: Vendor SDK folders (relative to ``modules/``): copied by ``--update``, not tracked by git.

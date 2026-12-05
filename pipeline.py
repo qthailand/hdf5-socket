@@ -35,10 +35,12 @@ import queue
 import threading
 import time
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 import numpy as np
 
 from modules.preprocessing import PreprocessingRuntime
+from modules.profiling import nvtx as _nv
 from regression import line_stats
 from sim_config import STEP_NAMES, apply_reflectance, geometry_model
 
@@ -53,6 +55,7 @@ LOST_CLASS = 255                     # class id drawn for lines lost to overrun
 CUT_CLASS = 254                      # classification: cut out by the background model (= regression.BACKGROUND_CODE)
 BACKENDS = ('auto', 'cpu_fused', 'cpu', 'cupy_cuda', 'opencv_cuda')
 _LATENCY_WINDOW = 4096
+_NVTX_SLOW_MS = 100.0               # an NVTX mark for each line slower than this (profiling only)
 _RATE_PERIOD_S = 0.5
 
 
@@ -85,17 +88,18 @@ def _effective(plan, overrides: dict) -> dict:
     return result
 
 
-def bin_2x2(lines: list) -> np.ndarray:
+def bin_2x2(lines: list, xp=np) -> np.ndarray:
     """Mean of 2 x 2 pixels: of the (one or two) ``(slit, bands)`` lines, then of each pair of
     neighbouring slit rows; float32 ``(ceil(slit / 2), bands)``. A missing line or an odd last
-    row is a partial block, averaged over what there is (HSI-SCAN ``partial-block-mean``)."""
-    x = np.asarray(lines[0], np.float32)
+    row is a partial block, averaged over what there is (HSI-SCAN ``partial-block-mean``).
+    ``xp``: the array module of the lines (``cupy`` for lines on the device)."""
+    x = xp.asarray(lines[0], np.float32)
     if len(lines) > 1:
-        x = x + np.asarray(lines[1], np.float32)
+        x = x + xp.asarray(lines[1], np.float32)
         x *= np.float32(0.5)
     even = x.shape[0] // 2 * 2
-    out = np.empty(((x.shape[0] + 1) // 2,) + x.shape[1:], np.float32)
-    np.add(x[0:even:2], x[1:even:2], out=out[:even // 2])
+    out = xp.empty(((x.shape[0] + 1) // 2,) + x.shape[1:], np.float32)
+    xp.add(x[0:even:2], x[1:even:2], out=out[:even // 2])
     out[:even // 2] *= np.float32(0.5)
     if x.shape[0] % 2:
         out[-1] = x[-1]
@@ -156,17 +160,19 @@ class StageProfiler:
     """Per-worker stage timings in ms; the interface ``modules.preprocessing`` expects."""
 
     class _Span:
-        __slots__ = ('owner', 'name', 'start')
+        __slots__ = ('owner', 'name', 'start', 'pushed')
 
         def __init__(self, owner, name):
             self.owner, self.name = owner, name
 
         def __enter__(self):
+            self.pushed = _nv.push(self.name)            # NVTX range (no-op unless profiling)
             self.start = time.perf_counter()
             return self
 
         def __exit__(self, *exc):
             self.owner._record(self.name, (time.perf_counter() - self.start) * 1000.0)
+            _nv.pop(self.pushed)
             return False
 
     def __init__(self, detail_every: int = 64) -> None:
@@ -183,10 +189,14 @@ class StageProfiler:
             total, count = self._samples.get(name, (0.0, 0))
             self._samples[name] = (total + milliseconds, count + 1)
 
+    #: Diagnostics "Detailed stage timing": GPU stage events on every frame instead of every N-th
+    #: (all pipelines; each sampled frame waits for its last event, so this adds synchronisation)
+    every_frame = False
+
     def want_detail(self) -> bool:
         """GPU per-stage events only on every N-th frame (they synchronise the device)."""
         self._frames += 1
-        return self._frames % self._detail_every == 0
+        return StageProfiler.every_frame or self._frames % self._detail_every == 0
 
     def take(self) -> dict[str, tuple[float, int]]:
         with self._lock:
@@ -208,6 +218,8 @@ class _Job:
     spectrum_generation: int = 0  # processing/calibration version used by this worker
     spatial_bin: int = 1  # 2: the model sees the 2x2 mean (this line + partner, slit row pairs)
     partner: '_Job | None' = None  # the next line, binned with this one (spatial_bin 2); None: alone
+    t_start: float = 0.0  # perf_counter time a worker took the line (queue wait ends)
+    t_end: float = 0.0    # perf_counter time the worker handed the result on (processing ends)
 
 
 @dataclass
@@ -257,6 +269,33 @@ class Snapshot:
     value_stats: np.ndarray | None = None    # [object pixels, sum, sum of squares, outside valid range]
     regression_engine: str = ''      # engine(s) the workers run a regression on ('' = none yet)
     regression_engine_note: str = ''  # why it differs from model.regression_engine
+    classifier_engine: str = ''      # what runs a classifier's predict ('cupy_cuda' or a CPU kernel; '' = regression)
+    classifier_engine_note: str = ''  # why it is not CUDA although CUDA was asked for / failed
+    # CuPy workers: how the line reaches the model ('' = the host path: binned line downloaded,
+    # model input uploaded again), see gpu_line
+    gpu_line: str = ''
+    # latency split per line (ms p50 / p99 over the same window as latency_ms): 'camera' sensor ->
+    # arrival on the host (exposure, transfer, GenTL pool; 0 with the arrival clock), 'queue'
+    # arrival -> a worker takes it, 'work' the worker's job, 'after' worker -> counted (results
+    # queue, in-order release, aggregator)
+    latency_parts_ms: dict | None = None
+    backlog: int = 0                 # results finished by the workers but not counted yet
+
+
+class _LineDone(NamedTuple):
+    """What a worker made of one job (:meth:`Pipeline._host_job` / :meth:`Pipeline._device_job`):
+    ``ids`` / ``values`` / ``valid`` per model-input pixel (per 2 x 2 block when binned), the rest
+    per line of the job."""
+    ids: np.ndarray
+    values: np.ndarray | None
+    valid: np.ndarray | None
+    slit: int
+    spec: np.ndarray | None
+    intensities: list
+    pres: list
+    clips: list
+    bin_ms: float
+    predict_ms: float
 
 
 # ----------------------------------------------------------------------------- pipeline ---
@@ -298,18 +337,12 @@ def build_pipeline(config) -> 'Pipeline':
 
 
 def _bind_pipeline(config, sources, camera) -> 'Pipeline':
-    from inference_engine import SpeedTestClassifier, load_classifier
     from sim_config import build_plan
 
     src_cfg = config.source
-    if config.model.path in (None, '', 'none'):
-        classifier = SpeedTestClassifier()
-        logger.warning("model.path = none: %s", classifier.path)
-    else:
-        classifier = load_classifier(config.resolve(config.model.path), config.model.mlc_reg_covar)
-    plans = []
-    for src in sources:
-        plan = build_plan(config, src)
+    plans = [build_plan(config, src) for src in sources]
+    classifier, model_note = _start_model(config, plans)
+    for src, plan in zip(sources, plans):
         plan.columns, binding = classifier.bind(plan.wavelengths, plan.n_columns, config.model.band_tolerance_nm,
                                                 config.model.resample)
         if camera is not None:
@@ -324,8 +357,50 @@ def _bind_pipeline(config, sources, camera) -> 'Pipeline':
             logger.warning("%s is streamed: its decoding competes with the workers, timing is pessimistic", src.name)
         _describe_model(plan, classifier, binding, src.name)
         logger.info("%s: %s %s %s\n%s", src.name, _frames_text(src), src.frame_shape, src.dtype, plan.summary())
-        plans.append(plan)
-    return Pipeline(config, sources, plans, classifier, camera=camera)
+    pipeline = Pipeline(config, sources, plans, classifier, camera=camera)
+    if model_note:
+        pipeline.model_note, pipeline.model_substitute = model_note, classifier
+    return pipeline
+
+
+def _start_model(config, plans) -> tuple:
+    """``(classifier, note)``: the model a new pipeline starts with.
+
+    ``model.path``; ``"none"``: the speed-only stand-in. When the file of ``model.path`` is gone
+    (deleted by mistake), another model takes its place, so the line still runs: the first model
+    of its folder and of ``model.folders`` (by name) that fits the input, a classification model
+    before a regression model. ``note`` then says so (empty otherwise). Only when no model fits
+    does the build fail, naming the missing file and the folders searched.
+    """
+    from inference_engine import SpeedTestClassifier, load_classifier
+    if config.model.path in (None, '', 'none'):
+        classifier = SpeedTestClassifier()
+        logger.warning("model.path = none: %s", classifier.path)
+        return classifier, ''
+    path = config.resolve(config.model.path)
+    if path.exists():                          # a model that is there but broken still fails here
+        return load_classifier(path, config.model.mlc_reg_covar), ''
+    from model_catalog import model_files, model_folders, probe_model
+    folders = [path.parent] + [f for f in model_folders(config) if f.resolve() != path.parent.resolve()]
+    chosen = None                              # a classification model, else the first regression model
+    for candidate in model_files(folders):
+        entry = probe_model(candidate, plans, config.model.band_tolerance_nm, None,
+                            getattr(config.model, 'resample', True), config.model.mlc_reg_covar)
+        if entry is None or not entry.usable:
+            continue
+        if entry.task != 'regression':
+            chosen = entry
+            break
+        chosen = chosen or entry
+    if chosen is None:
+        searched = ', '.join(str(f) for f in folders if f.is_dir()) or 'no model folder exists'
+        raise FileNotFoundError(f"The model {path} (model.path) does not exist, and no other model fits this "
+                                f"input (searched: {searched}). Put a model there or set model.path.")
+    entry = chosen
+    note = (f"The model {path.name} (model.path) does not exist: running {entry.path.name} instead "
+            f"({entry.kind}). Choose another model, or restore the file / set model.path.")
+    logger.warning(note)
+    return entry.classifier, note
 
 
 def _describe_model(plan, classifier, binding: str, source_name: str) -> None:
@@ -447,6 +522,8 @@ class Pipeline:
         self._processed_fps = 0.0
         self._latency = np.zeros(_LATENCY_WINDOW, np.float32)
         self._latency_n = 0
+        self._latency_parts = np.zeros((_LATENCY_WINDOW, 4), np.float32)   # see Snapshot.latency_parts_ms
+        self._backlog = 0
         self._stride = disp.canvas_line_stride
         self._canvas = np.zeros((self._slit, disp.canvas_width), np.uint8)
         # Same ring, same columns: what the model saw (before classification), for the raw zone.
@@ -488,6 +565,15 @@ class Pipeline:
         self._value_canvas: np.ndarray | None = None          # allocated with the first regression line
         # regression engine per worker (regression_engines.RegressionRuntime, made in the worker thread)
         self._reg_runtimes: list = [None] * self._n_workers
+        # set by build_pipeline when model.path was missing and another model took its place
+        self.model_note = ''
+        self.model_substitute = None
+        # The line on the GPU (gpu_line): the frame ring mapped for the CuPy kernels (start / stop),
+        # per worker its device steps and whether its last line ran on the device.
+        self._ring = None
+        self._ring_note = 'frames uploaded'      # how CuPy gets the frames (kept after stop)
+        self._device_steps: list = [None] * self._n_workers
+        self._device_line = [False] * self._n_workers
         self._reg_requested = str(getattr(config.model, 'regression_engine', 'auto'))
         self._reg_generation = 0
         self._position = (sources[0].name, 0, sources[0].n_frames, 0)
@@ -507,6 +593,7 @@ class Pipeline:
     # -------------------------------------------------------------------------- control ---
 
     def start(self) -> None:
+        self._map_ring()                         # before the camera writes into the ring
         self._timer = HighResTimer()
         self._t0 = time.perf_counter()
         targets = [('camera', self._camera_loop, ())]
@@ -554,6 +641,9 @@ class Pipeline:
             self._timer = None
         if self.camera is not None and not any(t.name == 'camera' and t.is_alive() for t in self._threads):
             self._close_camera()
+        if self._ring is not None and not any(t.is_alive() for t in self._threads):
+            self._ring.close()                   # no kernel reads the ring any more
+            self._ring = None
         if self._shared is not None and not any(t.is_alive() for t in self._threads):
             self._buffers = None                 # the workers are done with the shared frames
             self._shared.release()
@@ -561,6 +651,32 @@ class Pipeline:
         if self._state in ('running', 'starting'):
             self._state = 'stopped'
         return not any(t.is_alive() for t in self._threads)
+
+    def _map_ring(self) -> None:
+        """Register the frame ring for the CuPy kernels (gpu_line.RingMapping): on an integrated
+        GPU (Jetson) they then read each frame where the camera wrote it. Raw input with uint16
+        frames only, and only when CuPy is usable; otherwise frames are uploaded as before."""
+        if self._ring is not None or self.plans[0].stage != 'raw' or self._buffers.dtype != np.uint16:
+            return
+        from modules.compute_runtime import get_compute_capabilities
+        capability = get_compute_capabilities().cupy_cuda
+        if not capability.available:
+            return
+        from gpu_line import map_ring
+        self._ring, reason = map_ring(self._buffers, capability.device_id)
+        if self._ring is not None:
+            self._ring_note = 'frames read in place'
+            logger.info("Frame ring (%d x %s, %.0f MB) mapped: CuPy reads frames in place", self._n_buffers,
+                        'x'.join(map(str, self._buffers.shape[1:])), self._buffers.nbytes / 1e6)
+        else:
+            self._ring_note = f"frames uploaded ({reason})"
+            logger.info("Frame ring not mapped for CuPy, frames are uploaded: %s", reason)
+
+    def _gpu_line_text(self) -> str:
+        """``gpu_line`` of the stats: how the workers' lines reach the model on the GPU."""
+        if not any(self._device_line):
+            return ''
+        return f"on GPU: {self._ring_note}"
 
     def busy_threads(self) -> list[str]:
         """Names of the pipeline threads still running (after :meth:`stop`: the ones that did not end)."""
@@ -578,6 +694,7 @@ class Pipeline:
         with self._lock:
             self._stage_totals.clear()
             self._stage_peak.clear()
+            self._latency_n = 0                   # latency percentiles restart too
 
     def _held(self, lines: int, with_stats: bool = False):
         """(class counts, counted lines[, regression statistics]) of the newest ``lines`` belt lines.
@@ -1029,6 +1146,11 @@ class Pipeline:
             lat = self._latency[:n]
             latency = ({'p50': float(np.percentile(lat, 50)), 'p99': float(np.percentile(lat, 99)),
                         'max': float(lat.max())} if n else {'p50': 0.0, 'p99': 0.0, 'max': 0.0})
+            parts = None
+            if n:
+                q = np.percentile(self._latency_parts[:n], (50, 99), axis=0)
+                parts = {name: {'p50': float(q[0, i]), 'p99': float(q[1, i])}
+                         for i, name in enumerate(('camera', 'queue', 'work', 'after'))}
             width = self._canvas.shape[1]
             n = self._canvas_filled if canvas_columns is None else min(self._canvas_filled, int(canvas_columns))
             # the newest n columns, oldest first (the canvas is a ring; copy only what is asked)
@@ -1057,6 +1179,7 @@ class Pipeline:
                 frames_delivered=self._delivered, lines_processed=self._processed, lines_lost=self._lost,
                 schedule_slips=self._slips,
                 buffers_in_use=self._n_buffers - self._free.qsize(), buffer_frames=self._n_buffers,
+                latency_parts_ms=parts, backlog=self._backlog,
                 latency_ms=latency, stage_ms=dict(self._stage_ms), backend=self.backend_name,
                 stage_stats={b: {'avg': {n: t / c for n, (t, c) in st.items() if c},
                                  'peak': dict(self._stage_peak.get(b, {}))}
@@ -1073,7 +1196,10 @@ class Pipeline:
                 calibration_lines=0 if self._cal_ids is None else int((self._cal_ids >= 0).sum()),
                 model_generation=self._drawn_generation, sensor_temperature_c=self._sensor_temperature,
                 task=self._task, value_canvas=value_canvas, value_stats=value_stats if regression else None,
-                regression_engine=self.regression_engine_name, regression_engine_note=self._regression_engine_note())
+                regression_engine=self.regression_engine_name, regression_engine_note=self._regression_engine_note(),
+                classifier_engine='' if regression else str(getattr(self.classifier, 'engine', '')),
+                classifier_engine_note='' if regression else str(getattr(self.classifier, 'engine_note', '')),
+                gpu_line=self._gpu_line_text())
         return snap
 
     # --------------------------------------------------------------------------- camera ---
@@ -1228,7 +1354,9 @@ class Pipeline:
                 except queue.Empty:
                     slot = None
                 target = scratch if slot is None else self._buffers[slot]
+                reading = _nv.push('camera_read')
                 frame = camera.read_frame_raw_into(provide, timeout_ms=timeout_ms)
+                _nv.pop(reading)
                 t_arrival = time.perf_counter()
                 if temperature.due(t_arrival):
                     self._sensor_temperature = temperature.read(t_arrival)
@@ -1249,6 +1377,8 @@ class Pipeline:
                     self._lost += missed
                     self._lost_camera += missed
                     line += missed
+                    if _nv.enabled():
+                        _nv.mark('lost', f"camera lost {missed} before l{line}")
                 t_sensor = clock.sensor_time(t_arrival)
                 self._line_clock = clock.source
                 if slot is None:                         # a buffer may have come free during the read
@@ -1260,11 +1390,14 @@ class Pipeline:
                         target = self._buffers[slot]
                 if slot is None:                         # overrun: no free buffer for this line
                     self._lost += 1
+                    if _nv.enabled():
+                        _nv.mark('lost', f"overrun l{line}")
                     line += 1
                 else:
                     if frame is not target:
                         np.copyto(target, frame)
-                    self._dispatch(_Job(seq, line, slot, t_sensor, 0, line, 0, t_arrival, self._model))
+                    with _nv.nvtx_range('camera_dispatch'):
+                        self._dispatch(_Job(seq, line, slot, t_sensor, 0, line, 0, t_arrival, self._model))
                     seq += 1
                     line += 1
                     self._delivered = seq
@@ -1318,11 +1451,14 @@ class Pipeline:
             self._state = 'running'
             rate_t = next_check = time.perf_counter()
             while not self._stop.is_set():
+                waiting = _nv.push('ipc_job')
                 job = camera.next_job(timeout=0.05)     # waits (gives the GIL away) only when idle
+                _nv.pop(waiting)
                 now = time.perf_counter()
                 if job is not None:
                     seq, line, slot, t_sensor, t_arrival = job
-                    self._dispatch(_Job(seq, line, slot, t_sensor, 0, line, 0, t_arrival, self._model))
+                    with _nv.nvtx_range('camera_dispatch'):
+                        self._dispatch(_Job(seq, line, slot, t_sensor, 0, line, 0, t_arrival, self._model))
                     self._delivered = seq + 1
                     rate_n += 1
                 if job is None:
@@ -1409,9 +1545,12 @@ class Pipeline:
             self._warm_up(runtime, prof)
             self._ready[k].set()
             while True:
+                waited = _nv.push('worker_wait')
                 job = self._work.get()
+                _nv.pop(waited)
                 if job is None:
                     return
+                in_job = _nv.push('job', f"job w{k} l{job.line} s{job.seq}") if _nv.enabled() else False
                 if raw and generation != self._backend_generation:      # switch at a frame boundary
                     generation = self._backend_generation
                     runtime = self._new_runtime(k, self._requested_backend)
@@ -1425,47 +1564,25 @@ class Pipeline:
                     # time the line waited in the buffers before a worker took it (for a live camera
                     # with timestamps the latency also has exposure and transfer; the queue wait not)
                     prof._record('queue', (t_start - line_job.t_queued) * 1000.0)
+                    line_job.t_start = t_start
                     line_job.spectrum_generation = self._spectrum_generation
                 on = _effective(plan, self._steps)                    # one consistent set per job
-                inputs, pres, clips = [], [], []
-                for line_job in lines:
-                    binned, pre, clipped = self._model_input(runtime, plan, on, self._buffers[line_job.slot], prof)
-                    # the runtime may reuse its output for the next frame: keep a copy of a first one
-                    inputs.append(binned.astype(np.float32, copy=True) if len(lines) > 1 else binned)
-                    pres.append(pre)
-                    clips.append(clipped)
-                t0 = time.perf_counter()
-                x = bin_2x2(inputs) if job.spatial_bin == 2 else inputs[0]    # (ceil(slit / 2), bands)
-                t1 = time.perf_counter()
-                _, classifier, columns, background = job.model
-                values = valid = None
-                if getattr(classifier, 'task', 'classification') == 'regression':
-                    if reg_generation != self._reg_generation or self._reg_runtimes[k] is None:
-                        reg_generation = self._reg_generation
-                        self._new_regression_runtime(k)
-                    values, valid = classifier.predict_values(x, columns[job.source], self._reg_runtimes[k])
-                    if background is not None:                 # the classifier's background is no object
-                        objects = background.objects(x, job.source)
-                        valid &= objects
-                        values[~objects] = np.nan
-                    ids = classifier.encode(values, valid)
-                else:
-                    ids = classifier.predict(x, columns[job.source])
-                    threshold = self.object_min_mean
-                    belt = None
-                    if threshold is not None:                  # too dark: the belt
-                        belt = input_mean(x, columns[job.source]) < threshold
-                    if background is not None:                 # the background model's belt
-                        cut = ~background.objects(x, job.source)
-                        belt = cut if belt is None else belt | cut
-                    if belt is not None and belt.any():
-                        ids[belt] = background.cut_id if background is not None else cut_class(classifier)
-                t2 = time.perf_counter()
+                classifier = job.model[1]
+                if (getattr(classifier, 'task', 'classification') == 'regression'
+                        and (reg_generation != self._reg_generation or self._reg_runtimes[k] is None)):
+                    reg_generation = self._reg_generation
+                    self._new_regression_runtime(k)
+                done = None
+                if runtime is not None and self._cal_ring is None:
+                    done = self._device_job(k, runtime, plan, on, lines, job, prof)
+                self._device_line[k] = done is not None
+                if done is None:
+                    done = self._host_job(k, runtime, plan, on, lines, job, prof)
                 for _line in lines:                                  # stage times per line, as 'total'
                     if job.spatial_bin == 2:
-                        prof._record('spatial_bin', (t1 - t0) * 1000.0 / len(lines))
-                    prof._record('predict', (t2 - t1) * 1000.0 / len(lines))
-                slit = inputs[0].shape[0]
+                        prof._record('spatial_bin', done.bin_ms / len(lines))
+                    prof._record('predict', done.predict_ms / len(lines))
+                ids, values, valid, slit = done.ids, done.values, done.valid, done.slit
                 if job.spatial_bin == 2:                              # the block's class to its pixels
                     ids = np.repeat(ids, 2)[:slit]
                     if values is not None:
@@ -1473,28 +1590,169 @@ class Pipeline:
                 reg = None
                 if values is not None:                                # per line: what the aggregator sums
                     reg = (values, line_stats(values, valid, classifier.value_range))
-                # spectrum preview: what the model receives, per slit pixel (a copy: buffers are reused)
-                spec = None
-                if self._spec_ring is not None:
-                    spec = (np.repeat(x, 2, axis=0)[:slit] if job.spatial_bin == 2
-                            else x.astype(np.float32, copy=True))
+                spec = done.spec
                 total = (time.perf_counter() - t_start) * 1000.0 / len(lines)
-                for line_job, binned, pre, clipped in zip(lines, inputs, pres, clips):
+                for line_job, intensity, pre, clipped in zip(lines, done.intensities, done.pres, done.clips):
                     prof._record('total', total)                     # per line: capacity = lines / s
-                    # display only: brightness of what the model saw, one value per slit pixel
-                    intensity = (binned.mean(axis=1, dtype=np.float32) if job.spatial_bin != 2
-                                 else np.repeat(x.mean(axis=1, dtype=np.float32), 2)[:slit])
                     now = time.perf_counter()
                     if now - self._display_t >= self._display_interval:
                         self._display_t = now
                         self._raw_frame = self._buffers[line_job.slot].copy()
                     line_job.partner = None                          # the result travels per line
+                    line_job.t_end = time.perf_counter()
                     self._free.put(line_job.slot)                    # buffer back to the camera
                     self._results.put((line_job, ids, intensity, pre, spec, clipped, reg))
+                _nv.pop(in_job)
         except Exception as exc:
             self._fail(f'worker-{k}', exc)
         finally:
             self._results.put(None)
+
+    def _host_job(self, k: int, runtime, plan, on: dict, lines: list, job, prof) -> '_LineDone':
+        """One job (one line, or the two lines of a 2 x 2 bin) on the host: the model input
+        downloaded from the preprocessing backend, flat-field / reflectance / bin on the CPU, the
+        model on its engine (a GPU engine uploads the line)."""
+        inputs, pres, clips = [], [], []
+        for line_job in lines:
+            binned, pre, clipped = self._model_input(runtime, plan, on, self._buffers[line_job.slot], prof)
+            # the runtime may reuse its output for the next frame: keep a copy of a first one
+            inputs.append(binned.astype(np.float32, copy=True) if len(lines) > 1 else binned)
+            pres.append(pre)
+            clips.append(clipped)
+        t0 = time.perf_counter()
+        x = bin_2x2(inputs) if job.spatial_bin == 2 else inputs[0]    # (ceil(slit / 2), bands)
+        t1 = time.perf_counter()
+        _, classifier, columns, background = job.model
+        values = valid = None
+        in_model = _nv.push('model')
+        if getattr(classifier, 'task', 'classification') == 'regression':
+            values, valid = classifier.predict_values(x, columns[job.source], self._reg_runtimes[k])
+            if background is not None:                 # the classifier's background is no object
+                objects = background.objects(x, job.source)
+                valid &= objects
+                values[~objects] = np.nan
+            ids = classifier.encode(values, valid)
+        else:
+            ids = classifier.predict(x, columns[job.source])
+            threshold = self.object_min_mean
+            belt = None
+            if threshold is not None:                  # too dark: the belt
+                belt = input_mean(x, columns[job.source]) < threshold
+            if background is not None:                 # the background model's belt
+                cut = ~background.objects(x, job.source)
+                belt = cut if belt is None else belt | cut
+            if belt is not None and belt.any():
+                ids[belt] = background.cut_id if background is not None else cut_class(classifier)
+        _nv.pop(in_model)
+        t2 = time.perf_counter()
+        slit = inputs[0].shape[0]
+        # spectrum preview: what the model receives, per slit pixel (a copy: buffers are reused)
+        spec = None
+        if self._spec_ring is not None:
+            spec = (np.repeat(x, 2, axis=0)[:slit] if job.spatial_bin == 2
+                    else x.astype(np.float32, copy=True))
+        # display only: brightness of what the model saw, one value per slit pixel
+        intensities = [binned.mean(axis=1, dtype=np.float32) if job.spatial_bin != 2
+                       else np.repeat(x.mean(axis=1, dtype=np.float32), 2)[:slit] for binned in inputs]
+        return _LineDone(ids, values, valid, slit, spec, intensities, pres, clips,
+                         (t1 - t0) * 1000.0, (t2 - t1) * 1000.0)
+
+    def _device_job(self, k: int, runtime, plan, on: dict, lines: list, job, prof):
+        """:meth:`_host_job` with the line kept on the GPU (gpu_line): the binned line stays on
+        the device, flat-field / reflectance / bin run there, the model takes the device line
+        and one array comes down (class ids with the display brightness; a regression's values,
+        objects and brightness). ``None`` when this job cannot run so (no CuPy backend, the first
+        frame of a configuration, a model or background model not on CUDA, a GPU failure): the
+        caller then runs :meth:`_host_job`, which gives the same result."""
+        cp = getattr(runtime, 'array_module', None)
+        if cp is None or plan.stage != 'raw':
+            return None
+        _, classifier, columns, background = job.model
+        cols = columns[job.source]
+        regression = getattr(classifier, 'task', 'classification') == 'regression'
+        accepts = getattr(classifier, 'accepts_device', None)
+        if accepts is None or not (accepts(cols, self._reg_runtimes[k]) if regression else accepts(cols)):
+            return None
+        if background is not None and not background.accepts_device(job.source):
+            return None
+        steps = self._device_steps[k]
+        if steps is None or steps.cp is not cp:
+            from gpu_line import DeviceSteps
+            steps = self._device_steps[k] = DeviceSteps(cp)
+        inputs = []
+        for line_job in lines:
+            binned = runtime.process_binned_device(
+                self._buffers[line_job.slot], plan.dark_processor(on['dark']), plan.binner,
+                calibration=geometry_model(plan, on), inverted=on['flip'], profiler=prof)
+            if binned is None:
+                return None
+            binned = binned[plan.slit_rows]                       # keystone margin cropped (a view)
+            flat = getattr(plan, 'flatfield_profile', None)
+            if on['flatfield'] and flat is not None:
+                with prof.time('flatfield'):
+                    binned = steps.flatfield(binned, flat.values)
+            if on['reflectance']:
+                with prof.time('reflectance'):
+                    binned = steps.reflectance(binned, self._reflectance_factors(plan))
+            # the backend's binned array is overwritten by the next frame: copy a first line
+            inputs.append(binned.astype(cp.float32, copy=True) if len(lines) > 1 else binned)
+        t0 = time.perf_counter()
+        x = bin_2x2(inputs, cp) if job.spatial_bin == 2 else inputs[0]
+        t1 = time.perf_counter()
+        values = valid = None
+        in_model = _nv.push('model')
+        if regression:
+            values, valid = classifier.predict_values(x, cols, self._reg_runtimes[k])
+            if background is not None:
+                objects = background.objects_device(x, job.source)
+                if objects is None:
+                    _nv.pop(in_model)
+                    return None
+                objects = objects.get()
+                valid &= objects
+                values[~objects] = np.nan
+            ids = classifier.encode(values, valid)
+            intensity = x.mean(axis=1, dtype=cp.float32).get()
+            _nv.pop(in_model)
+        else:
+            ids = classifier.predict_device(x, cols)
+            if ids is None:
+                _nv.pop(in_model)
+                return None
+            belt = None
+            if self.object_min_mean is not None:                  # too dark: the belt
+                belt = steps.input_mean(x, cols) < np.float32(self.object_min_mean)
+            if background is not None:                            # the background model's belt
+                objects = background.objects_device(x, job.source)
+                if objects is None:
+                    _nv.pop(in_model)
+                    return None
+                belt = ~objects if belt is None else belt | ~objects
+            if belt is not None:
+                try:
+                    cut = background.cut_id if background is not None else cut_class(classifier)
+                except ValueError:                                # the host path says it, if a pixel is cut
+                    _nv.pop(in_model)
+                    return None
+                ids = cp.where(belt, np.uint8(cut), ids)
+            n = int(x.shape[0])
+            out = cp.concatenate([ids.astype(cp.float32), x.mean(axis=1, dtype=cp.float32)])
+            _nv.pop(in_model)
+            # the download waits for the model's kernels: its host time includes them (see Nsight)
+            with _nv.nvtx_range('gpu_download', 'model_download'):
+                t_get = time.perf_counter()
+                out = out.get()                                   # waits for the queued GPU work too
+                prof._record('gpu_download', (time.perf_counter() - t_get) * 1000.0)
+            ids, intensity = out[:n].astype(np.uint8), out[n:]          # one download per job
+        t2 = time.perf_counter()
+        slit = int(inputs[0].shape[0])
+        spec = None
+        if self._spec_ring is not None:
+            host = x.get().astype(np.float32, copy=False)
+            spec = np.repeat(host, 2, axis=0)[:slit] if job.spatial_bin == 2 else host
+        intensities = [np.repeat(intensity, 2)[:slit] if job.spatial_bin == 2 else intensity for _ in lines]
+        return _LineDone(ids, values, valid, slit, spec, intensities, [None] * len(lines), [None] * len(lines),
+                         (t1 - t0) * 1000.0, (t2 - t1) * 1000.0)
 
     def _model_input(self, runtime, plan, on: dict, frame: np.ndarray, prof) -> tuple:
         """``(model input (slit, bands), copy before flat-field / reflectance or None, clipped
@@ -1521,11 +1779,14 @@ class Pipeline:
                 binned = np.divide(binned, flat.values, dtype=np.float32)
         if on['reflectance']:                                     # last step before the model
             with prof.time('reflectance'):
-                factors = plan.reflectance_factors
-                if not self._flatfield_in_reflectance and plan.reflectance_factors_flat_out is not None:
-                    factors = plan.reflectance_factors_flat_out   # flat-field taken out (hsi)
-                binned = apply_reflectance(binned, factors)
+                binned = apply_reflectance(binned, self._reflectance_factors(plan))
         return binned, pre, clipped
+
+    def _reflectance_factors(self, plan) -> np.ndarray:
+        factors = plan.reflectance_factors
+        if not self._flatfield_in_reflectance and plan.reflectance_factors_flat_out is not None:
+            factors = plan.reflectance_factors_flat_out           # flat-field taken out (hsi)
+        return factors
 
     def _new_runtime(self, k: int, backend: str) -> PreprocessingRuntime:
         # Created in this thread: a CUDA backend's context belongs to the thread using it.
@@ -1543,7 +1804,9 @@ class Pipeline:
             from fused_cpu import FusedRuntime
             runtime = FusedRuntime()
         else:
+            from gpu_line import line_backend
             runtime = PreprocessingRuntime(backend)
+            runtime.cupy_backend = line_backend(self._ring)   # reads the mapped ring, device output
         self._runtimes[k] = runtime
         return runtime
 
@@ -1593,12 +1856,18 @@ class Pipeline:
                     self._workers_done += 1
                 elif item:
                     pending[item[0].seq] = item
+                if pending and _nv.enabled() and next_seq not in pending:
+                    _nv.mark('result_order', f"waiting for s{next_seq}: {len(pending)} results held")
+                ordering = _nv.push('result_order') if next_seq in pending else False
                 while next_seq in pending:
                     job, ids, intensity, pre, spec, clipped, reg = pending.pop(next_seq)
                     next_seq += 1
-                    self._account(job, ids, job.line - last_line - 1, intensity, pre, spec, clipped, reg)
+                    with _nv.nvtx_range('result_output'):
+                        self._account(job, ids, job.line - last_line - 1, intensity, pre, spec, clipped, reg)
                     last_line = job.line
                     rate_n += 1
+                _nv.pop(ordering)
+                self._backlog = len(pending) + self._results.qsize()   # done by workers, not counted
 
                 now = time.perf_counter()
                 if now - rate_t >= _RATE_PERIOD_S:
@@ -1626,10 +1895,14 @@ class Pipeline:
                     stage_t = now
                 if profile_every and now - log_t >= profile_every:
                     snap = self.snapshot()
+                    parts = snap.latency_parts_ms or {}
+                    split = ' '.join(f"{k}={v['p50']:.1f}/{v['p99']:.1f}" for k, v in parts.items())
                     logger.info("[profile] backend=%s cam=%.0f/s proc=%.0f/s lost=%d buffers=%d/%d "
-                                "latency p50=%.2f p99=%.2f ms | %s", snap.backend, snap.camera_fps,
+                                "latency p50=%.2f p99=%.2f ms (clock %s; p50/p99 %s) backlog=%d | %s",
+                                snap.backend, snap.camera_fps,
                                 snap.processed_fps, snap.lines_lost, snap.buffers_in_use, snap.buffer_frames,
-                                snap.latency_ms['p50'], snap.latency_ms['p99'],
+                                snap.latency_ms['p50'], snap.latency_ms['p99'], snap.line_clock, split,
+                                snap.backlog,
                                 '  '.join(f"{n}={t / c:.3f}ms" for n, (t, c) in log_acc.items() if c))
                     log_acc.clear()
                     log_t = now
@@ -1697,7 +1970,17 @@ class Pipeline:
                 self._canvas_lines[self._canvas_col] = self._canvas_line
                 self._advance_canvas(1)
             self._canvas_line += 1
-            self._latency[self._latency_n % _LATENCY_WINDOW] = (t_done - job.t_sensor) * 1000.0
+            latency = (t_done - job.t_sensor) * 1000.0
+            i = self._latency_n % _LATENCY_WINDOW
+            self._latency[i] = latency
+            parts = self._latency_parts[i]
+            parts[0] = (job.t_queued - job.t_sensor) * 1000.0           # camera -> host
+            parts[1] = (job.t_start - job.t_queued) * 1000.0 if job.t_start else 0.0
+            parts[2] = (job.t_end - job.t_start) * 1000.0 if job.t_end else 0.0
+            parts[3] = (t_done - job.t_end) * 1000.0 if job.t_end else 0.0   # results queue + order
+            if latency > _NVTX_SLOW_MS and _nv.enabled():
+                _nv.mark('result_output', f"latency {latency:.0f} ms l{job.line} s{job.seq}: camera "
+                         f"{parts[0]:.0f} queue {parts[1]:.0f} work {parts[2]:.0f} after {parts[3]:.0f} ms")
             self._latency_n += 1
             src = self.sources[job.source]
             self._position = (src.name, job.index, src.n_frames, job.cycle)

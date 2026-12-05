@@ -104,7 +104,10 @@ def test_setup_and_diagnostics_keep_the_existing_tools(window):
     assert not w._focus_active()
     w._tick = 5  # the next refresh is the 5 Hz chart update at a 30 Hz GUI
     w._refresh_gui_slot()
-    assert w.performance_panel.latency_chart._categories == ['Queue wait', 'p50', 'p99', 'max']
+    # the latency split per line (camera -> host, queue, worker, after the worker) and the whole
+    assert w.performance_panel.latency_chart._categories in (
+        ['Camera → host', 'Queue wait', 'Processing', 'After worker', 'Total'],
+        ['Queue wait', 'p50', 'p99', 'max'])                       # before the first counted line
     w._workspace.setCurrentIndex(0)
     app.processEvents()
     assert w.spectrum_panel.isVisible() and w.composition_widget.isVisible()

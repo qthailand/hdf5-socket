@@ -375,7 +375,7 @@ def test_derivative_package_that_is_not_the_implemented_one_is_refused(tmp_path)
             load_package(build_package(tmp_path, name=name, steps=('first_derivative',), change=change))
     with pytest.raises(ValueError, match='not the one implemented'):            # other end handling
         load_package(build_package(tmp_path, name='mirror', steps=('first_derivative',), derivative_mode='mirror'))
-    for steps in (('snv', 'first_derivative'), ('first_derivative', 'snv'), ('first_derivative', 'first_derivative')):
+    for steps in (('first_derivative', 'snv'), ('first_derivative', 'first_derivative')):   # SNV after D1: not
         with pytest.raises(ValueError, match='not supported'):
             load_package(build_package(tmp_path, name='-'.join(steps), steps=steps))
     package = load_package(build_package(tmp_path, name='noraw', steps=('first_derivative',), change=no_raw))
@@ -713,3 +713,27 @@ def test_delivered_l2_package_runs_on_the_camera_grid():
     # all 159 columns are not its binding (its spectral range keeps 141): refused, never classified
     with pytest.raises(ValueError, match='159 input columns given, the model takes 141 bands'):
         model.predict(x, np.arange(grid.size))
+
+
+def test_snv_then_first_derivative_package_classes_are_those_of_the_training_chain(tmp_path):
+    """reflectance -> SNV -> Savitzky-Golay 1st derivative -> selected bands -> scaler -> MLC
+    (HSI Studio use_snv + use_d1): the derivative of the SNV spectrum, as the float64 reference."""
+    path = build_package(tmp_path, name='snv_d1', steps=('snv', 'first_derivative'))
+    package = load_package(path)
+    assert package.snv and package.derivative is not None
+    assert 'SNV -> 1st derivative (Savitzky-Golay' in package.chain
+    text = package.describe()
+    assert 'first derivative after SNV NOT verified against the raw means' in text
+    assert 'SNV = population SD' not in text                     # the reference rows are derivatives
+    model = load_classifier(path)
+    columns, _ = model.bind(WAVELENGTHS, WAVELENGTHS.size)
+    rng = np.random.default_rng(13)
+    x, _ = training_spectra(rng, n=1500)
+    x = (x * rng.uniform(0.6, 1.5, (x.shape[0], 1))).astype(np.float32)
+    reference = reference_scores(package, x)
+    top = np.sort(reference, axis=1)
+    clear = top[:, -1] - top[:, -2] > 1e-3 * (1.0 + np.abs(top[:, -1]))
+    assert clear.mean() > 0.99
+    np.testing.assert_array_equal(model.predict(x, columns)[clear], reference.argmax(axis=1)[clear])
+    ids, _ = model.predict_confidence(x, columns)
+    np.testing.assert_array_equal(ids[clear], reference.argmax(axis=1)[clear])

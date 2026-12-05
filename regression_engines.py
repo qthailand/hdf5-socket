@@ -19,19 +19,27 @@ A GPU engine must pass a self-test against the CPU kernel when it is made, and f
 next candidate (then the CPU) with the reason; a GPU failure while running switches that runtime
 to the CPU for good (:class:`RegressionRuntime`), as ``modules.preprocessing`` does.
 
-Speed: the work per line is ``slit x bands`` multiply-adds (1024 x 159 = 0.16 M), about 0.1 ms on
-one CPU core; uploading the same line costs more than that on a discrete GPU. So ``auto`` runs the
-CPU kernel per line, and the GPU engines are there for a GPU-only device or bulk predictions
-(:func:`predict_bulk`, e.g. a whole spectrum history).
+A multilayer perceptron regression (:class:`MlpNet`: the chain up to the features folded into its
+first layer, then the hidden layers and one output) runs on the same engines through
+:meth:`RegressionRuntime.predict_net`, in float64 on every engine (the first layer folds a
+derivative / scaler whose terms cancel; float32 would lose digits there): a parallel numba kernel
+on the CPU, matrix products on the device with CuPy. OpenCV CUDA has no MLP engine: with it the
+MLP runs on the CPU kernel (said in ``fallback_reason``).
+
+``auto`` takes a CUDA engine whenever one is usable (CuPy, then OpenCV CUDA, then the CPU), so the
+prediction does not take CPU time from the camera reader and the other stages. Per line a linear
+model is small (``slit x bands`` = 1024 x 159 = 0.16 M multiply-adds, ~0.1 ms on one CPU core); an
+MLP is ``slit x bands x units`` (~6 M with 64 units).
 """
 from __future__ import annotations
 
 import importlib
 import logging
 import math
+from dataclasses import dataclass
 
 import numpy as np
-from numba import njit
+from numba import njit, prange
 
 logger = logging.getLogger(__name__)
 
@@ -83,9 +91,165 @@ def _regress_line(x, columns, weights, bias, snv, values, means, valid):
             valid[r] = False
 
 
+_NET_ROWS = 16        # slit pixels per parallel task of the MLP regression kernel
+#: hidden-layer activations by code (hsi_package.MLP_ACTIVATIONS)
+NET_ACTIVATIONS = {'relu': 0, 'tanh': 1, 'logistic': 2, 'identity': 3}
+
+
+@dataclass(eq=False)
+class MlpNet:
+    """A multilayer perceptron of one value per pixel, from its input bands on (float64).
+
+    ``a = z @ first_w + first_b`` with ``z`` the input bands (after SNV when ``snv``): everything up
+    to the network's first layer (band selection, derivative, PCA, scaler) is folded into it; then
+    per further layer ``a = act(a) @ W + b`` (``weights`` / ``biases``); the value is
+    ``a[0] * y_scale + y_mean``. Immutable once made (engines cache their copies by identity).
+    """
+    first_w: np.ndarray              # (B, H1)
+    first_b: np.ndarray              # (H1,)
+    weights: tuple                   # ((H1, H2), ..., (Hn, 1))
+    biases: tuple                    # ((H2,), ..., (1,))
+    activation: str                  # of the hidden layers: relu | tanh | logistic | identity
+    y_scale: float = 1.0
+    y_mean: float = 0.0
+    snv: bool = False
+
+    def __post_init__(self) -> None:
+        self.first_w = np.ascontiguousarray(self.first_w, np.float64)
+        self.first_b = np.ascontiguousarray(self.first_b, np.float64)
+        self.weights = tuple(np.ascontiguousarray(w, np.float64) for w in self.weights)
+        self.biases = tuple(np.ascontiguousarray(b, np.float64) for b in self.biases)
+        if self.activation not in NET_ACTIVATIONS:
+            raise ValueError(f"MLP activation {self.activation!r} is not supported")
+        widths = [self.first_w.shape[1]] + [w.shape[1] for w in self.weights]
+        if widths[-1] != 1:
+            raise ValueError(f"the network has {widths[-1]} outputs; one is implemented")
+        # the numba kernel's packed copy: further layers row-major one after the other
+        self.widths = np.array(widths, dtype=np.intp)
+        self.rest_w = np.concatenate([w.ravel() for w in self.weights]) if self.weights else np.zeros(1)
+        self.rest_b = np.concatenate(self.biases) if self.biases else np.zeros(1)
+        self.w_start = np.concatenate([[0], np.cumsum([w.size for w in self.weights])])[:max(len(self.weights), 1)
+                                                                                        ].astype(np.intp)
+        self.b_start = np.concatenate([[0], np.cumsum([b.size for b in self.biases])])[:max(len(self.biases), 1)
+                                                                                       ].astype(np.intp)
+
+    def reference(self, x: np.ndarray, columns) -> np.ndarray:
+        """``(n,)`` float64 values of valid rows (numpy; NaN where the CPU kernel says invalid is not
+        decided here): the definition the engines are tested against."""
+        z = np.asarray(x, np.float64)[:, np.asarray(columns, np.intp)]
+        if self.snv:
+            z = z - z.mean(axis=1, keepdims=True)
+            with np.errstate(invalid='ignore', divide='ignore'):     # a constant row: NaN (invalid anyway)
+                z = z / np.sqrt((z * z).mean(axis=1, keepdims=True))
+        a = z @ self.first_w + self.first_b
+        for w, b in zip(self.weights, self.biases):
+            a = _activate_np(a, self.activation) @ w + b
+        return a[:, 0] * self.y_scale + self.y_mean
+
+
+def _activate_np(a, kind: str, xp=np):
+    if kind == 'relu':
+        return xp.maximum(a, 0.0)
+    if kind == 'tanh':
+        return xp.tanh(a)
+    if kind == 'logistic':
+        return 1.0 / (1.0 + xp.exp(-xp.clip(a, -700.0, 700.0)))
+    return a
+
+
+@njit(parallel=True, cache=True, nogil=True)
+def _regress_net(x, columns, snv, first_w, first_b, rest_w, rest_b, w_start, b_start, widths, activation,
+                 y_scale, y_mean, values, means, valid):
+    """:class:`MlpNet` of every row of ``x`` (float64 throughout): ``values[r]`` the value (NaN when
+    not valid), ``means[r]`` the mean of ``x[r, columns]``, ``valid[r]`` as :func:`_regress_line`."""
+    n = x.shape[0]
+    n_bands = columns.shape[0]
+    n_more = widths.shape[0] - 1
+    width = 0
+    for layer in range(widths.shape[0]):
+        width = max(width, widths[layer])
+    for task in prange((n + _NET_ROWS - 1) // _NET_ROWS):
+        a = np.empty(width)
+        h = np.empty(width)
+        for r in range(task * _NET_ROWS, min(n, (task + 1) * _NET_ROWS)):
+            ok = True
+            total = 0.0
+            for b in range(n_bands):
+                v = x[r, columns[b]]
+                if not math.isfinite(v):
+                    ok = False
+                total += v
+            mean = total / n_bands
+            means[r] = mean
+            centre = 0.0
+            deviation = 1.0
+            if snv and ok:
+                squares = 0.0
+                for b in range(n_bands):
+                    d = x[r, columns[b]] - mean
+                    squares += d * d
+                deviation = math.sqrt(squares / n_bands)
+                ok = deviation > 0.0 and deviation > SNV_MIN_RELATIVE_SD * abs(mean)
+                centre = mean
+            if not ok:
+                values[r] = np.nan
+                valid[r] = False
+                continue
+            n_out = widths[0]
+            for j in range(n_out):
+                a[j] = first_b[j]
+            for b in range(n_bands):
+                v = (x[r, columns[b]] - centre) / deviation
+                for j in range(n_out):
+                    a[j] += v * first_w[b, j]
+            for layer in range(n_more):
+                n_in = widths[layer]
+                n_out = widths[layer + 1]
+                for i in range(n_in):
+                    if activation == 0:
+                        if a[i] < 0.0:
+                            a[i] = 0.0
+                    elif activation == 1:
+                        a[i] = math.tanh(a[i])
+                    elif activation == 2:
+                        a[i] = 1.0 / (1.0 + math.exp(-max(min(a[i], 700.0), -700.0)))
+                ws = w_start[layer]
+                bs = b_start[layer]
+                for j in range(n_out):
+                    h[j] = rest_b[bs + j]
+                for i in range(n_in):
+                    ai = a[i]
+                    row = ws + i * n_out
+                    for j in range(n_out):
+                        h[j] += ai * rest_w[row + j]
+                for j in range(n_out):
+                    a[j] = h[j]
+            value = a[0] * y_scale + y_mean
+            if math.isfinite(value):
+                values[r] = value
+                valid[r] = True
+            else:
+                values[r] = np.nan
+                valid[r] = False
+
+
 class CpuEngine:
     """The numba kernel (reference of the other engines)."""
     name = 'cpu'
+
+    def predict_net(self, x, columns, net: MlpNet):
+        """``(values (n,) float32, means (n,) float32, valid (n,) bool)`` of :class:`MlpNet` ``net``."""
+        x = np.ascontiguousarray(x)
+        if x.dtype not in (np.float32, np.float64):
+            x = x.astype(np.float32)
+        n = x.shape[0]
+        values = np.empty(n, np.float64)
+        means = np.empty(n, np.float64)
+        valid = np.empty(n, np.bool_)
+        _regress_net(x, np.ascontiguousarray(columns, np.intp), bool(net.snv), net.first_w, net.first_b, net.rest_w,
+                     net.rest_b, net.w_start, net.b_start, net.widths, NET_ACTIVATIONS[net.activation],
+                     float(net.y_scale), float(net.y_mean), values, means, valid)
+        return values.astype(np.float32), means.astype(np.float32), valid
 
     def predict(self, x, columns, weights, bias: float, snv: bool):
         x = np.ascontiguousarray(x, dtype=np.float32)
@@ -98,6 +262,20 @@ class CpuEngine:
         return values, means, valid
 
 
+def _on_device(cp, x, dtype=None):
+    """The line on the device: a host array uploaded, a device array (kept on the GPU by the
+    pipeline) as it is."""
+    if isinstance(x, np.ndarray):
+        return cp.asarray(np.ascontiguousarray(x, dtype=dtype))
+    line = cp.ascontiguousarray(x)
+    return line if dtype is None else line.astype(dtype, copy=False)
+
+
+def _host(x):
+    """``x`` on the host: a device (CuPy) array is downloaded."""
+    return x if isinstance(x, np.ndarray) else x.get()
+
+
 class CupyEngine:
     """CuPy: upload, gather, centre and reduce on the device; one download per line."""
     name = 'cupy_cuda'
@@ -106,6 +284,40 @@ class CupyEngine:
         self._cp = cupy if cupy is not None else importlib.import_module('cupy')
         self._weights_host = self._columns_host = None
         self._weights = self._columns = None
+        self._net_host = self._net = None
+        self._net_columns_host = self._net_columns = None
+
+    def predict_net(self, x, columns, net: MlpNet):
+        """:meth:`CpuEngine.predict_net` on the device, float64 (the network's products by cuBLAS)."""
+        cp = self._cp
+        if net is not self._net_host:
+            self._net = ([cp.asarray(net.first_w), cp.asarray(net.first_b)],
+                         [(cp.asarray(w), cp.asarray(b)) for w, b in zip(net.weights, net.biases)])
+            self._net_host = net
+        if columns is not self._net_columns_host:
+            self._net_columns = cp.asarray(np.ascontiguousarray(columns, np.int64))
+            self._net_columns_host = columns
+        (first_w, first_b), layers = self._net
+        line = _on_device(cp, x)
+        with np.errstate(invalid='ignore', divide='ignore', over='ignore'):    # NumPy stand-ins (tests)
+            z = line[:, self._net_columns].astype(cp.float64)
+            means = z.sum(axis=1) / float(z.shape[1])
+            ok = cp.isfinite(means)
+            if net.snv:
+                z = z - means[:, None]
+                deviation = cp.sqrt((z * z).sum(axis=1) / float(z.shape[1]))
+                ok &= (deviation > 0) & (deviation > SNV_MIN_RELATIVE_SD * abs(means))
+                z = z / cp.where(ok, deviation, 1.0)[:, None]
+            z = cp.where(ok[:, None], z, 0.0)
+            a = z @ first_w + first_b
+            for w, b in layers:
+                a = _activate_np(a, net.activation, cp) @ w + b
+            values = a[:, 0] * float(net.y_scale) + float(net.y_mean)
+            ok &= cp.isfinite(values)
+            out = cp.stack([values, means, ok.astype(cp.float64)]).get()
+        good = out[2] > 0.5
+        values = np.where(good, out[0], np.nan).astype(np.float32)
+        return values, out[1].astype(np.float32), good
 
     def _device_constants(self, columns, weights):
         cp = self._cp
@@ -120,7 +332,7 @@ class CupyEngine:
     def predict(self, x, columns, weights, bias: float, snv: bool):
         cp = self._cp
         columns_d, weights_d = self._device_constants(columns, weights)
-        line = cp.asarray(np.ascontiguousarray(x, dtype=np.float32))
+        line = _on_device(cp, x, np.float32)
         with np.errstate(invalid='ignore', divide='ignore', over='ignore'):    # NumPy stand-ins (tests)
             return self._predict(cp, line, columns_d, weights_d, bias, snv)
 
@@ -241,11 +453,31 @@ def self_test(engine, seed: int = 0) -> float:
     return worst
 
 
+def net_self_test(engine, net: MlpNet, n_bands: int, seed: int = 0) -> float:
+    """Largest difference of ``engine.predict_net`` from the CPU kernel for ``net`` on random lines
+    (relative to the spread of the values); raises ``RuntimeError`` above the tolerance."""
+    rng = np.random.default_rng(seed)
+    x = (0.3 + 0.2 * rng.random((96, n_bands))).astype(np.float32)
+    x[3, n_bands // 2] = np.nan                              # an invalid pixel must stay invalid
+    columns = np.arange(n_bands, dtype=np.intp)
+    expected, expected_means, expected_valid = CpuEngine().predict_net(x, columns, net)
+    values, means, valid = engine.predict_net(x, columns, net)
+    if not np.array_equal(valid, expected_valid):
+        raise RuntimeError(f"{engine.name}: valid pixels of the MLP differ from the CPU kernel")
+    spread = max(float(np.ptp(expected[expected_valid])), 1e-6)
+    error = float(np.abs(values[valid].astype(np.float64) - expected[valid]).max()) / spread
+    if not error <= SELFTEST_TOLERANCE:
+        raise RuntimeError(f"{engine.name}: the MLP differs from the CPU kernel by {error:.3g} (relative)")
+    return error
+
+
 def _candidates(requested: str) -> list:
     if requested == 'cupy_cuda':
         return ['cupy_cuda', 'opencv_cuda', 'cpu']
     if requested == 'opencv_cuda':
         return ['opencv_cuda', 'cupy_cuda', 'cpu']
+    if requested == 'auto':                    # CUDA whenever usable: the CPU is for the other stages
+        return ['cupy_cuda', 'opencv_cuda', 'cpu']
     return ['cpu']
 
 
@@ -277,6 +509,7 @@ class RegressionRuntime:
         self.requested = requested
         self.fallback_reason = ''
         self._cpu = CpuEngine()
+        self._net_engine = {}                      # id(net) -> (net, engine that runs it)
         reasons = []
         self.engine = self._cpu
         for name in _candidates(requested):
@@ -284,7 +517,8 @@ class RegressionRuntime:
                 break
             why = None if modules is not None else _available(name)
             if why is not None:
-                reasons.append(f"{name}: {why}")
+                if requested != 'auto':            # auto: a machine without CUDA is no fallback
+                    reasons.append(f"{name}: {why}")
                 continue
             try:
                 kwargs = {}
@@ -310,18 +544,49 @@ class RegressionRuntime:
     def predict(self, x, columns, weights, bias: float, snv: bool):
         """``(values (n,) float32, means (n,) float32, valid (n,) bool)`` of one line."""
         if self.engine is self._cpu:
-            return self._cpu.predict(x, columns, weights, bias, snv)
+            return self._cpu.predict(_host(x), columns, weights, bias, snv)
         try:
             return self.engine.predict(x, columns, weights, bias, snv)
         except Exception as exc:                            # a GPU failure: CPU from here on
             self.fallback_reason = f"{self.engine.name} failed while running ({type(exc).__name__}: {exc}); CPU"
             logger.exception("Regression engine %s failed: CPU from now on", self.engine.name)
             self.engine = self._cpu
-            return self._cpu.predict(x, columns, weights, bias, snv)
+            return self._cpu.predict(_host(x), columns, weights, bias, snv)
+
+
+    def predict_net(self, x, columns, net: MlpNet):
+        """:meth:`CpuEngine.predict_net` on this runtime's engine. The first line of a network on a
+        GPU engine is checked against the CPU kernel (:func:`net_self_test`); an engine without an
+        MLP (OpenCV CUDA), a failed check or a GPU failure runs it on the CPU (said in
+        ``fallback_reason``)."""
+        entry = self._net_engine.get(id(net))
+        if entry is None or entry[0] is not net:
+            engine = self.engine
+            if engine is not self._cpu:
+                try:
+                    if not hasattr(engine, 'predict_net'):
+                        raise RuntimeError('no MLP engine')
+                    net_self_test(engine, net, int(net.first_w.shape[0]))
+                except Exception as exc:
+                    self.fallback_reason = f"MLP on {engine.name}: {exc}; CPU"
+                    logger.warning("Regression MLP: %s", self.fallback_reason)
+                    engine = self._cpu
+            self._net_engine = {id(net): (net, engine)}
+            entry = self._net_engine[id(net)]
+        engine = entry[1]
+        if engine is self._cpu:
+            return self._cpu.predict_net(_host(x), columns, net)
+        try:
+            return engine.predict_net(x, columns, net)
+        except Exception as exc:                            # a GPU failure: CPU from here on
+            self.fallback_reason = f"{engine.name} failed while running the MLP ({type(exc).__name__}: {exc}); CPU"
+            logger.exception("Regression engine %s failed on the MLP: CPU from now on", engine.name)
+            self._net_engine = {id(net): (net, self._cpu)}
+            return self._cpu.predict_net(_host(x), columns, net)
 
 
 def predict_bulk(runtime: RegressionRuntime, spectra, columns, weights, bias: float, snv: bool,
-                 chunk: int = 65536):
+                 chunk: int = 65536, net: MlpNet | None = None):
     """:meth:`RegressionRuntime.predict` over many pixels ``(..., C)`` in chunks; results shaped
     like ``spectra[..., 0]``."""
     spectra = np.asarray(spectra)
@@ -331,6 +596,9 @@ def predict_bulk(runtime: RegressionRuntime, spectra, columns, weights, bias: fl
     valid = np.empty(flat.shape[0], bool)
     for start in range(0, flat.shape[0], chunk):
         part = slice(start, start + chunk)
-        values[part], means[part], valid[part] = runtime.predict(flat[part], columns, weights, bias, snv)
+        if net is not None:
+            values[part], means[part], valid[part] = runtime.predict_net(flat[part], columns, net)
+        else:
+            values[part], means[part], valid[part] = runtime.predict(flat[part], columns, weights, bias, snv)
     shape = spectra.shape[:-1]
     return values.reshape(shape), means.reshape(shape), valid.reshape(shape)

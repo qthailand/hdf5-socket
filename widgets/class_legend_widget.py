@@ -57,7 +57,7 @@ class ClassLegendWidget(QWidget):
         # 1. Header & Reset Button
         # -------------------------------------------------------------
         header_layout = QHBoxLayout()
-        title = QLabel("Material Analytics")
+        title = QLabel("MATERIALS")
         title.setObjectName("panelTitle")
         header_layout.addWidget(title)
 
@@ -140,8 +140,8 @@ class ClassLegendWidget(QWidget):
         self._rows.clear()
         self._current_lut = lut.copy()
         self._names = []
-        self._recent_px = np.zeros(len(classes))      # pixels per class since the previous refresh
-        self._total_px = np.zeros(len(classes))       # ... and since the batch reset
+        self._recent_px = np.zeros(len(classes), np.int64)   # pixels per class since the previous refresh
+        self._total_px = np.zeros(len(classes), np.int64)    # ... and since the batch reset (exact integers)
         self._shown = np.ones(len(classes), bool)
 
         for idx, class_id in enumerate(classes):
@@ -257,6 +257,6 @@ class ClassLegendWidget(QWidget):
         for _, (_, idx, accum_val) in self.cards_map.items():
             accum_val.setText("0 px")
         if self.cards_map:
-            self._recent_px[:] = 0.0
-            self._total_px[:] = 0.0
+            self._recent_px[:] = 0
+            self._total_px[:] = 0
             self._redraw_chart()

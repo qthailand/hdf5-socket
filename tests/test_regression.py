@@ -610,7 +610,14 @@ def test_gui_shows_a_moisture_map_and_summary(window):
     assert tabs.currentWidget() is w.regression_panel and tabs.tabText(tabs.indexOf(w.regression_panel)) == 'Moisture'
     assert not tabs.isTabVisible(tabs.indexOf(w.composition_widget))
     assert not tabs.isTabVisible(tabs.indexOf(w.class_legend_widget))
-    assert w.model_selector.parent() is not None and w.regression_panel.isAncestorOf(w.model_selector)
+    # two tabs, as Composition and Materials: the result, then map & model with the model tiles
+    settings = w.regression_panel.settings_page
+    assert tabs.isTabVisible(tabs.indexOf(settings)) and tabs.tabText(tabs.indexOf(settings)) == 'Map && Model'
+    assert tabs.indexOf(settings) == tabs.indexOf(w.regression_panel) + 1
+    assert w.model_selector.parent() is not None and settings.isAncestorOf(w.model_selector)
+    assert settings.isAncestorOf(w.regression_panel.background_box) and settings.isAncestorOf(w.regression_panel.lo_spin)
+    assert w.regression_panel.isAncestorOf(w.regression_panel.histogram)
+    assert w.regression_panel.isAncestorOf(w.regression_panel.objects_table)
     assert w._lut[regression.BACKGROUND_CODE].tolist() == [0, 0, 0]
     assert refresh_until(app, w, lambda: w.regression_panel.summary.get('n', 0) > 200)
     summary = w.regression_panel.summary
@@ -631,6 +638,70 @@ def test_gui_shows_a_moisture_map_and_summary(window):
     assert w._pipeline.classifier.object_min_mean is None
     w.regression_panel.mask_box.setChecked(True)
     assert w._pipeline.classifier.object_min_mean == pytest.approx(BELT_MEAN)
+
+
+def test_range_shares_and_threshold_colours():
+    """Below / in / above shares of a code histogram (a limit inside a code bin splits it); the
+    pass-fail LUT colours each code by its value."""
+    value_range = (0.0, 70.0)
+    values = np.random.default_rng(2).uniform(0.0, 70.0, 20000)
+    codes = regression.encode(values, np.ones(values.size, bool), value_range)
+    counts = np.bincount(codes, minlength=256)
+    below, inside, above = regression.range_shares(counts, value_range, 8.0, 14.0)
+    assert below + inside + above == pytest.approx(1.0)
+    assert below == pytest.approx(np.mean(values < 8.0), abs=0.005)
+    assert above == pytest.approx(np.mean(values > 14.0), abs=0.005)
+    assert regression.range_shares(counts, value_range, -10.0, 100.0) == pytest.approx((0.0, 1.0, 0.0))
+    assert all(np.isnan(regression.range_shares(np.zeros(256), value_range, 8.0, 14.0)))
+    assert [regression.verdict(v, 8.0, 14.0) for v in (7.9, 8.0, 14.0, 14.1, np.nan)] == \
+        ['below', 'in', 'in', 'above', '']
+    lut = regression.threshold_lut(value_range, 8.0, 14.0)
+    centres = regression.code_values(value_range)
+    for code in (0, int(np.argmin(np.abs(centres - 11.0))), regression.LEVELS - 1):
+        assert tuple(lut[code]) == regression.VERDICT_COLOURS[regression.verdict(centres[code], 8.0, 14.0)]
+    assert tuple(lut[regression.BACKGROUND_CODE]) == (0, 0, 0)
+
+
+def test_gui_sorting_threshold_quality_donut_and_map(window):
+    """Threshold on: the quality donut (in, above, below) adds up to the object pixels, the objects
+    get a range column, the map can show the range colours (no colour bar), and the model's
+    threshold comes back after a switch to another model and back."""
+    app, w, moisture, classes = window
+    panel, tabs = w.regression_panel, w._side_tabs
+    assert refresh_until(app, w, lambda: panel.summary.get('n', 0) > 200)
+    assert panel.quality.off.isVisibleTo(panel.quality) and panel.quality.donut.slices() == []
+    panel.quality.settings_button.click()                                   # "Set threshold…"
+    assert tabs.currentWidget() is panel.settings_page
+    box = panel.threshold_box
+    assert panel.settings_page.isAncestorOf(box)
+    box.lower_spin.setValue(20.0)
+    box.upper_spin.setValue(40.0)
+    box.enable.setChecked(True)
+    assert panel.threshold() == (True, 20.0, 40.0, False)
+    assert refresh_until(app, w, lambda: len(panel.quality.donut.slices()) > 0 and len(panel.objects) > 0)
+    slices = panel.quality.donut.slices()
+    assert [name for name, _, _ in slices][0] == 'In range'
+    assert sum(pct for _, pct, _ in slices) == pytest.approx(100.0)
+    shares = regression.range_shares(w._last_snapshot.counts, w._regression.value_range, 20.0, 40.0)
+    assert shares[1] == pytest.approx(next(pct for n, pct, _ in slices if n == 'In range') / 100.0, abs=0.02)
+    assert box.limit_labels['below'].text() == '< 20.0 %' and box.limit_labels['above'].text() == '> 40.0 %'
+    assert not panel.objects_table.isColumnHidden(5)
+    verdicts = {panel.objects_table.item(r, 5).text() for r in range(panel.objects_table.rowCount())}
+    assert verdicts <= {'below', 'in', 'above'} and verdicts
+    assert w.color_bar.isVisible()
+    box.map_button.click()                                                  # the map in range colours
+    assert not w.color_bar.isVisible()
+    np.testing.assert_array_equal(w._lut, regression.threshold_lut(w._regression.value_range, 20.0, 40.0))
+    from model_catalog import probe_model
+    w._on_model_chosen(probe_model(classes, w._pipeline.plans, w.config.model.band_tolerance_nm))
+    assert refresh_until(app, w, lambda: w._shown_generation == 1)
+    w._on_model_chosen(probe_model(moisture, w._pipeline.plans, w.config.model.band_tolerance_nm))
+    assert refresh_until(app, w, lambda: w._shown_generation == 2)
+    assert panel.threshold() == (True, 20.0, 40.0, True) and not w.color_bar.isVisible()
+    box.enable.setChecked(False)                                           # off: value colours again
+    assert w.color_bar.isVisible() and panel.objects_table.isColumnHidden(5)
+    np.testing.assert_array_equal(w._lut, regression.value_lut(w._regression.value_range,
+                                                               w.color_bar.display_range, cmap=w._cmap))
 
 
 def test_gui_probe_reads_the_predicted_value(window):
@@ -667,6 +738,7 @@ def test_gui_switches_back_to_classes_and_again(window):
     assert w._regression is None and not w.color_bar.isVisible()
     assert tabs.isTabVisible(tabs.indexOf(w.composition_widget)) and tabs.isTabVisible(tabs.indexOf(w.class_legend_widget))
     assert not tabs.isTabVisible(tabs.indexOf(w.regression_panel))
+    assert not tabs.isTabVisible(tabs.indexOf(w.regression_panel.settings_page))
     assert w.class_legend_widget.isAncestorOf(w.model_selector)
     assert w.class_legend_widget._names == ['Background', 'Leaf', 'Wood']
     assert refresh_until(app, w, lambda: w._pipeline.snapshot().counted_lines > 20)
@@ -681,6 +753,106 @@ def test_gui_switches_back_to_classes_and_again(window):
 
 
 # ------------------------------------------------------------- CLI report / cross-validation ---
+
+# ------------------------------------------------------------ default model deleted ---
+
+def test_a_deleted_default_model_is_replaced_by_one_that_fits(tmp_path):
+    """model.path gone: the first fitting model of the folders runs, a classification model before
+    a regression model (even one sorting first); the pipeline says so. None at all: a clear error."""
+    import shutil
+    from pipeline import build_pipeline
+    config, moisture, classes, _, _ = regression_setup(tmp_path)
+    shutil.copy(moisture, moisture.with_name('a_moisture.hsipkg'))         # a regression sorting first
+    (tmp_path / 'models' / 'notes.joblib').write_bytes(b'not a model')
+    missing = replace(config, model=replace(config.model, path=str(tmp_path / 'models' / 'deleted.hsipkg')))
+    pipeline = build_pipeline(missing)
+    assert pipeline.classifier.task == 'classification' and Path(pipeline.classifier.path).name == 'classes.hsipkg'
+    assert pipeline.model_substitute is pipeline.classifier
+    assert 'deleted.hsipkg' in pipeline.model_note and 'classes.hsipkg' in pipeline.model_note
+    s = run_to_end(pipeline)
+    assert s.state == 'finished' and s.error is None and s.lines_processed > 0
+    classes.unlink()                                                        # only regression left
+    pipeline = build_pipeline(missing)
+    assert pipeline.classifier.task == 'regression' and Path(pipeline.classifier.path).name == 'a_moisture.hsipkg'
+    assert build_pipeline(config).model_note == ''                          # the file is there: no note
+    for path in (tmp_path / 'models').glob('*.hsipkg'):
+        path.unlink()
+    with pytest.raises(FileNotFoundError, match='deleted.hsipkg.*no other model fits'):
+        build_pipeline(missing)
+
+
+def test_gui_says_which_model_runs_instead_of_a_deleted_one(tmp_path, monkeypatch):
+    pytest.importorskip('PyQt5')
+    from PyQt5.QtCore import QSettings
+    from PyQt5.QtWidgets import QApplication
+    from themes import apply_theme
+    import gui
+    app = QApplication.instance() or QApplication([])
+    apply_theme(app, 'dark')
+    settings = QSettings(str(tmp_path / 'layout.ini'), QSettings.IniFormat)
+    monkeypatch.setattr(gui.PushbroomScannerMainWindow, '_settings', lambda self: settings)
+    # this cube is reflectance with the step off: its (higher-ranked) input alert is not the point here
+    monkeypatch.setattr(gui.PushbroomScannerMainWindow, '_show_model_input',
+                        lambda self, *args: setattr(self, '_input_alert', None))
+    config, _, classes, _, _ = regression_setup(tmp_path, fps=300.0, loop=True)
+    config = replace(config, model=replace(config.model, path='models/deleted.hsipkg'))
+    w = gui.PushbroomScannerMainWindow(config)
+    try:
+        w.show()
+        assert refresh_until(app, w, lambda: w.top_bar.alert._shown is not None
+                             and w.top_bar.alert._shown[0] == 'Default model missing')
+        assert w.top_bar.alert._shown[1] == 'Running classes.hsipkg instead'
+        from model_catalog import probe_model
+        moisture = probe_model(tmp_path / 'models' / 'moisture.hsipkg', w._pipeline.plans,
+                               w.config.model.band_tolerance_nm)
+        w._on_model_chosen(moisture)                                          # the operator picks one
+        assert refresh_until(app, w, lambda: w.top_bar.alert._shown is None
+                             or w.top_bar.alert._shown[0] != 'Default model missing')
+    finally:
+        w._pipeline.stop()
+        w.hide()
+        app.processEvents()
+
+
+def test_gui_starts_with_the_model_chosen_last(tmp_path, monkeypatch):
+    """The model the operator picked last is the next start's model (kept in the settings); a
+    session model is not remembered; a chosen file that is gone gives model.path back."""
+    pytest.importorskip('PyQt5')
+    from PyQt5.QtCore import QSettings
+    from PyQt5.QtWidgets import QApplication
+    from themes import apply_theme
+    from model_catalog import probe_model
+    import gui
+    app = QApplication.instance() or QApplication([])
+    apply_theme(app, 'dark')
+    settings = QSettings(str(tmp_path / 'layout.ini'), QSettings.IniFormat)
+    monkeypatch.setattr(gui.PushbroomScannerMainWindow, '_settings', lambda self: settings)
+    config, moisture, classes, _, _ = regression_setup(tmp_path, fps=300.0, loop=True)
+
+    def opened():
+        w = gui.PushbroomScannerMainWindow(config)
+        w._gui_timer.stop()
+        return w
+
+    def closed(w):
+        w._pipeline.stop()
+        w.hide()
+        app.processEvents()
+
+    w = opened()
+    assert Path(w._pipeline.classifier.path).name == 'moisture.hsipkg'      # nothing chosen yet: model.path
+    w._on_model_chosen(probe_model(classes, w._pipeline.plans, w.config.model.band_tolerance_nm))
+    assert Path(str(settings.value('last_model_path'))) == classes.resolve()
+    closed(w)
+    w = opened()
+    assert Path(w._pipeline.classifier.path).name == 'classes.hsipkg'
+    assert w.config.model.path == str(classes.resolve())
+    closed(w)
+    classes.unlink()                                                        # the chosen file is gone
+    w = opened()
+    assert Path(w._pipeline.classifier.path).name == 'moisture.hsipkg'
+    closed(w)
+
 
 def test_cli_report_of_a_regression_has_values_not_class_shares(tmp_path):
     """REG-03: simulate.py's JSON for a regression gives the target, its units, the valid pixels and

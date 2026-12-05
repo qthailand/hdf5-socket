@@ -14,8 +14,15 @@ artifact: :class:`HsiPackageClassifier` runs its own chain (SNV or a Savitzky-Go
 derivative, band selection, optional PCA, StandardScaler, Gaussian maximum likelihood) from the
 arrays ``hsi_package.load_package`` reads; :class:`HsiSvmClassifier` an RBF SVM after the same
 features, :class:`HsiLinearClassifier` an SGD or PLS-DA model (with or without PCA), folded
-into one linear map, :class:`HsiMlpClassifier` a multilayer perceptron (``MLPClassifier``).
+into one linear map, :class:`HsiMlpClassifier` a multilayer perceptron (``MLPClassifier``),
+:class:`HsiXgbClassifier` / :class:`HsiCatBoostClassifier` gradient-boosted trees.
 :func:`load_classifier` picks the class from the file.
+
+Every classifier's :meth:`~PushbroomLineClassifier.predict` runs on CUDA (CuPy, :class:`_CupyLine`)
+whenever this process can use it, so inference takes no CPU time from the camera reader and the
+other stages; the CPU (numba) kernels are the fallback: when there is no CUDA, when the CUDA engine
+disagrees with them on a self-test line, or after a GPU failure (``engine`` / ``engine_note``,
+:meth:`~PushbroomLineClassifier.set_engine`). ``predict_confidence`` (offline checks) runs on the CPU (CatBoost: on the engine).
 
 Binning is not done here: the frame workers bin raw frames exactly like the HSI acquisition
 (see ``sim_config.build_plan``) and pass ``(slit, n_bins)`` lines. :meth:`bind` maps the
@@ -29,6 +36,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 
 import joblib
 import numpy as np
@@ -406,6 +414,74 @@ def _xgb_margins_blocked(features, feature, threshold, left, value, roots, tree_
                 out[start + j, c] = acc[j, c]
 
 
+@njit(parallel=True, cache=True, nogil=True)
+def _catboost_raw(x, columns, check, mean, scale, split_feature, split_border, leaf_values, model_scale, bias,
+                  rows, out, valid):
+    """``out (n, K)`` raw values of CatBoost's symmetric trees (see ``hsi_package.CatBoostModel``).
+
+    Per pixel ``r`` the features the trees use: ``u``-th = ``float32((x[r, columns[u]] - mean[u]) /
+    scale[u])`` in float64 before the cast - the band selection and StandardScaler exactly as
+    sklearn computes them (for features already computed: ``mean`` 0, ``scale`` 1). ``valid[r]``
+    is False when one of the bands ``check`` is not finite; such a pixel is given x = 0.
+
+    A task takes ``rows`` pixels through one tree after the other (the tree and its leaves stay in
+    the L1 cache): at level ``d`` every pixel ORs ``(f[split_feature[t, d]] > split_border[t, d])
+    << d`` into its leaf index, without a branch (padded levels have border +inf: bit 0); then
+    the leaf's K values add up, in tree order, float64; ``out = sum * model_scale + bias``.
+    """
+    n = x.shape[0]
+    n_used = columns.shape[0]
+    n_check = check.shape[0]
+    n_trees = split_feature.shape[0]
+    depth = split_feature.shape[1]
+    k = bias.shape[0]
+    n_blocks = (n + rows - 1) // rows
+    # every block's scratch on cache lines of its own (blocks of other threads write next to it)
+    feat_stride = (rows * n_used + 15) // 16 * 16 + 16
+    idx_stride = (rows + 15) // 16 * 16 + 16
+    acc_stride = (rows * k + 7) // 8 * 8 + 8
+    feats = np.empty(n_blocks * feat_stride, np.float32)
+    idxs = np.empty(n_blocks * idx_stride, np.int32)
+    accs = np.empty(n_blocks * acc_stride)
+    for block in prange(n_blocks):
+        start = block * rows
+        m = min(n - start, rows)
+        f = feats[block * feat_stride:block * feat_stride + rows * n_used]
+        idx = idxs[block * idx_stride:block * idx_stride + rows]
+        acc = accs[block * acc_stride:block * acc_stride + rows * k]
+        for j in range(m):
+            r = start + j
+            ok = True
+            for c in range(n_check):
+                if not math.isfinite(x[r, check[c]]):
+                    ok = False
+                    break
+            valid[r] = ok
+            base = j * n_used
+            for u in range(n_used):
+                v = 0.0
+                if ok:
+                    v = x[r, columns[u]]
+                f[base + u] = np.float32((v - mean[u]) / scale[u])
+            for c in range(k):
+                acc[j * k + c] = 0.0
+        for t in range(n_trees):
+            for j in range(m):
+                idx[j] = 0
+            for d in range(depth):
+                fi = split_feature[t, d]
+                b = split_border[t, d]
+                for j in range(m):
+                    idx[j] |= np.int32(f[j * n_used + fi] > b) << d
+            for j in range(m):
+                leaf = idx[j]
+                for c in range(k):
+                    acc[j * k + c] += leaf_values[t, leaf, c]
+        for j in range(m):
+            for c in range(k):
+                out[start + j, c] = acc[j * k + c] * model_scale + bias[c]
+
+
 _MLP_ROWS = 16        # slit pixels per parallel task of the MLP kernel
 #: hidden-layer activations of the MLP kernel, by code (hsi_package.MLP_ACTIVATIONS)
 _MLP_ACTIVATION_CODES = {'relu': 0, 'tanh': 1, 'logistic': 2, 'identity': 3}
@@ -601,6 +677,138 @@ class PushbroomLineClassifier:
         background = [int(c) for c in self._class_ids
                       if str(self.category_names.get(int(c), '')).strip().lower() in BACKGROUND_NAMES]
         self._linear_invalid = background[0] if background else -1
+        self.set_engine('auto')
+
+    # ------------------------------------------------------------------------------ engines ---
+    #: what runs :meth:`predict`: ``'cupy_cuda'`` (the GPU) or the CPU kernel (``'numba'``;
+    #: XGBoost / CatBoost also ``'numpy'``, their reference walk). See :meth:`set_engine`.
+    engine = 'numba'
+    #: why the engine is not the one asked for ('' when it is)
+    engine_note = ''
+    _gpu = None
+    _CPU_ENGINES = ('numba',)
+
+    def _make_gpu(self, cupy):
+        """The CUDA engine of this model (a :class:`_CupyLine`)."""
+        return _JoblibLinearCupy(self, cupy)
+
+    def set_engine(self, engine: str = 'auto', cupy=None) -> str:
+        """``auto`` (CUDA whenever usable, else the CPU kernel), ``cupy_cuda`` or a CPU engine.
+
+        Inference on the GPU leaves the CPU to the camera reader, preprocessing and the other
+        stages, so ``auto`` takes CUDA whenever this process can use it. The CUDA engine must first
+        agree with the CPU on a self-test line (:meth:`_gpu_self_test`); otherwise, and after a GPU
+        failure while running, the CPU kernel runs, with the reason in ``engine_note``.
+        ``cupy``: a stand-in module (tests). Returns the engine.
+        """
+        names = ('auto', 'cupy_cuda') + self._CPU_ENGINES
+        if engine not in names:
+            raise ValueError(f"engine must be one of {', '.join(names)}, got {engine!r}")
+        self._gpu, self.engine_note = None, ''
+        if engine in self._CPU_ENGINES:
+            self.engine = engine
+            return engine
+        self.engine = self._CPU_ENGINES[0]
+        why = None if cupy is not None else _cuda_usable('cupy_cuda')
+        kind = type(self).__name__
+        name = os.path.basename(str(getattr(self, 'path', '')))
+        if why is not None:                              # no CUDA in this process: the CPU is the engine
+            if engine == 'cupy_cuda':
+                self.engine_note = f"cupy_cuda: {why}; CPU ({self.engine})"
+        else:
+            try:
+                gpu = self._make_gpu(cupy)
+                self._gpu_self_test(gpu)
+                self._gpu, self.engine = gpu, 'cupy_cuda'
+            except Exception as exc:
+                self.engine_note = f"cupy_cuda: {type(exc).__name__}: {exc}; CPU ({self.engine})"
+        if self.engine_note:
+            logger.warning("%s %s: %s", kind, name, self.engine_note)
+        logger.info("%s %s runs on %s", kind, name, self.engine)
+        return self.engine
+
+    def _gpu_inputs(self, binned: np.ndarray, columns) -> tuple:
+        """``(line, columns)`` the CUDA engine takes (checked as for the CPU)."""
+        self._check_columns(binned, columns)
+        return binned, columns
+
+    def _self_test_line(self) -> tuple[np.ndarray, np.ndarray]:
+        """``(line, columns)`` for :meth:`_gpu_self_test`: spectra around the package's training
+        class means where it has them (random otherwise), a NaN pixel and a constant one."""
+        rng = np.random.default_rng(0)
+        columns = np.asarray(self.selected_bands, dtype=np.intp)
+        training = (getattr(getattr(self, 'package', None), 'training', None) or {}).get('input')
+        if training:
+            means = np.stack([c.mean for c in training]).astype(np.float64)
+            spread = np.stack([c.sd for c in training]).astype(np.float64)
+            pick = rng.integers(0, len(training), 96)
+            x = means[pick] + spread[pick] * rng.standard_normal((96, means.shape[1])) * rng.uniform(0, 1.5, (96, 1))
+        else:
+            x = rng.random((96, int(columns.max()) + 1 if columns.size else 1))
+        x = x.astype(np.float32)
+        if columns.size:
+            x[5, columns[0]] = np.nan
+            x[7] = x[7, columns[0]]
+        return x, columns
+
+    def _reference_scores(self, binned: np.ndarray, columns) -> tuple[np.ndarray, np.ndarray]:
+        """``(scores (n, Q) float64, valid (n,))`` the CUDA engine's scores are checked against."""
+        scores = self._scores(binned, columns).astype(np.float64)
+        return scores, np.isfinite(scores).all(axis=1)
+
+    def _gpu_self_test(self, gpu: '_CupyLine') -> None:
+        """The CUDA engine on :meth:`_self_test_line` vs the CPU: the same valid pixels, scores
+        within ``_GPU_TOLERANCE`` (relative to 1 + |score|), the same class wherever the scores
+        do not nearly tie."""
+        x, columns = self._self_test_line()
+        inputs = self._gpu_inputs(x, columns)
+        got, valid = gpu.host_scores(*inputs)
+        expected, expected_valid = self._reference_scores(x, columns)
+        if not np.array_equal(valid, expected_valid):
+            raise RuntimeError('valid pixels differ from the CPU')
+        rows = expected_valid & np.isfinite(expected).all(axis=1)
+        if rows.any():
+            with np.errstate(invalid='ignore', over='ignore'):
+                error = float((np.abs(got[rows] - expected[rows]) / (1.0 + np.abs(expected[rows]))).max())
+            if not error <= _GPU_TOLERANCE:
+                raise RuntimeError(f"scores differ from the CPU by {error:.3g} (relative)")
+        winner, _ = gpu.predict(*inputs)
+        clear = rows & gpu.clear(expected, _GPU_TOLERANCE)
+        cpu = self._predict_cpu(x, columns)
+        if not np.array_equal(self._class_ids[winner][clear], cpu[clear]):
+            raise RuntimeError('classes differ from the CPU')
+
+    #: class id of a pixel without features on the CUDA engine; -1: the class it scores
+    @property
+    def _gpu_invalid(self) -> int:
+        return self._linear_invalid
+
+    def accepts_device(self, columns) -> bool:
+        """True when :meth:`predict_device` takes a line that is already on the GPU (a CuPy array)."""
+        return self._gpu is not None and self.engine == 'cupy_cuda'
+
+    def predict_device(self, binned, columns):
+        """Class ids (uint8, a CuPy array on the device) of a line on the device or the host;
+        ``None`` when the CUDA engine is not running (or just failed: the CPU from now on)."""
+        if self._gpu is None or self.engine != 'cupy_cuda':
+            return None
+        inputs = self._gpu_inputs(binned, columns)       # a wrong binding raises here, as on the CPU
+        try:
+            return self._gpu.predict_ids(*inputs)
+        except Exception as exc:                         # a GPU failure: the CPU kernel from here on
+            self._gpu, self.engine = None, self._CPU_ENGINES[0]
+            self.engine_note = f"cupy_cuda failed while running ({type(exc).__name__}: {exc}); CPU ({self.engine})"
+            logger.exception("%s on CUDA failed: CPU (%s) from now on", type(self).__name__, self.engine)
+            return None
+
+    def predict(self, binned, columns) -> np.ndarray:
+        """Class id (uint8) of every slit pixel of one ``(slit, n_bins)`` frame, on the engine
+        :meth:`set_engine` chose (the CUDA engine whenever usable, else the CPU kernel). The
+        frame may be on the device (a CuPy array): the CPU then downloads it."""
+        ids = self.predict_device(binned, columns)
+        if ids is not None:
+            return ids.get()                             # one download: uint8 per pixel
+        return self._predict_cpu(_host(binned), columns)
 
     @property
     def selected_wavelengths(self) -> np.ndarray | None:
@@ -731,8 +939,8 @@ class PushbroomLineClassifier:
         scores += self.b_fused
         return scores
 
-    def predict(self, binned: np.ndarray, columns: np.ndarray) -> np.ndarray:
-        """Class id (uint8) of every slit pixel of one ``(slit, n_bins)`` frame.
+    def _predict_cpu(self, binned: np.ndarray, columns: np.ndarray) -> np.ndarray:
+        """Class id (uint8) of every slit pixel of one ``(slit, n_bins)`` frame on the CPU.
 
         One numba call (:func:`_linear_classify`): no BLAS threads, no GIL held, no copies of
         the line. The classes are those of ``argmax(_scores)`` except where two scores tie to
@@ -802,6 +1010,8 @@ def load_classifier(model_artifact_path, mlc_reg_covar: float = 0.0) -> Pushbroo
             return HsiMlpClassifier(model_artifact_path, mlc_reg_covar, package=package)
         if package.xgb is not None:
             return HsiXgbClassifier(model_artifact_path, mlc_reg_covar, package=package)
+        if package.catboost is not None:
+            return HsiCatBoostClassifier(model_artifact_path, mlc_reg_covar, package=package)
         return HsiPackageClassifier(model_artifact_path, mlc_reg_covar, package=package)
     return PushbroomLineClassifier(model_artifact_path)
 
@@ -908,6 +1118,22 @@ class _HsiPackageBase(PushbroomLineClassifier):
             x[~good] = 0.0
         return x, good
 
+    def _gpu_inputs(self, binned: np.ndarray, columns) -> tuple:
+        """``(line, training band columns)``: a resampled input is resampled first (CPU); the L2
+        normalization and SNV run on the device (:meth:`_CupyLine.spectra`)."""
+        self._check_columns(binned, columns)
+        if isinstance(columns, Resampled):
+            return columns.apply(binned), self.selected_bands
+        return binned, np.asarray(columns, dtype=np.intp)
+
+    @property
+    def _gpu_invalid(self) -> int:
+        return self._invalid_id
+
+    def accepts_device(self, columns) -> bool:
+        """A resampled binding is resampled on the CPU: such a line must be on the host."""
+        return super().accepts_device(columns) and not isinstance(columns, Resampled)
+
 
 class HsiPackageClassifier(_HsiPackageBase):
     """A model trained in HSI MLOps (``.hsipkg``), run as its training software runs it.
@@ -981,10 +1207,15 @@ class HsiPackageClassifier(_HsiPackageBase):
         self._centers = np.ascontiguousarray(centers, dtype=np.float32)
         self._whitening = np.ascontiguousarray(whitening, dtype=np.float32)
         self._constants64 = constants
+        # the CUDA engine's (and its self-test's) numbers: features f = z @ feature_map (float64, as the
+        # kernel's taps), then per class |whiten (f - centre)|^2
+        self._feature_map64 = np.ascontiguousarray(to_features.T * self._inv_scale.astype(np.float64))   # (B, F)
+        self._centers64, self._whitening64 = centers, whitening
         # compile (or load from the Numba cache) now, not on the first camera line
         self.predict(np.zeros((1, self.n_bands), np.float32), self.selected_bands)
         _resample(np.zeros((1, 2), np.float32), np.zeros(1, np.intp), np.ones(1, np.intp), np.zeros(1, np.float32),
                   np.empty((1, 1), np.float32))
+        self.set_engine('auto')
 
     @property
     def chain(self) -> str:
@@ -1013,8 +1244,19 @@ class HsiPackageClassifier(_HsiPackageBase):
             valid[part] = good
         return scores, valid
 
-    def predict(self, binned: np.ndarray, columns: np.ndarray) -> np.ndarray:
-        """Class id (uint8) of every slit pixel of one ``(slit, n_bins)`` frame.
+    def _make_gpu(self, cupy):
+        return _MlcCupy(self, cupy)
+
+    def _reference_scores(self, binned: np.ndarray, columns) -> tuple[np.ndarray, np.ndarray]:
+        """``(scores (n, classes) float64, valid)``: the scores of the kernel, all in float64."""
+        binned, columns = self._inputs(binned, columns)
+        z, good = self._spectra(binned, columns, np.float64)
+        delta = (z @ self._feature_map64)[:, None, :] - self._centers64[None]
+        y = np.einsum('nkf,kgf->nkg', delta, self._whitening64)
+        return self._constants64 - 0.5 * (y * y).sum(axis=2), good
+
+    def _predict_cpu(self, binned: np.ndarray, columns: np.ndarray) -> np.ndarray:
+        """Class id (uint8) of every slit pixel of one ``(slit, n_bins)`` frame on the CPU.
 
         Runs :func:`_mlc_classify`: the arg max of the scores :meth:`_scores` computes in full,
         without finishing the classes that have already lost (a test compares the two).
@@ -1100,6 +1342,7 @@ class HsiSvmClassifier(_HsiPackageBase):
         self.predict_confidence(np.zeros((1, self.n_bands), np.float32), self.selected_bands)
         _resample(np.zeros((1, 2), np.float32), np.zeros(1, np.intp), np.ones(1, np.intp), np.zeros(1, np.float32),
                   np.empty((1, 1), np.float32))
+        self.set_engine('auto')
 
     @property
     def chain(self) -> str:
@@ -1136,7 +1379,13 @@ class HsiSvmClassifier(_HsiPackageBase):
             votes[rows, winner] += 1
         return votes.argmax(axis=1)
 
-    def predict(self, binned: np.ndarray, columns: np.ndarray) -> np.ndarray:
+    def _make_gpu(self, cupy):
+        return _SvmCupy(self, cupy)
+
+    def _reference_scores(self, binned: np.ndarray, columns) -> tuple[np.ndarray, np.ndarray]:
+        return self._decisions(binned, columns)
+
+    def _predict_cpu(self, binned: np.ndarray, columns: np.ndarray) -> np.ndarray:
         """Class id (uint8) of every slit pixel of one ``(slit, n_bins)`` frame (``SVC.predict``)."""
         decisions, valid = self._decisions(binned, columns)
         ids = self._class_ids[self._vote(decisions)]
@@ -1216,6 +1465,7 @@ class HsiLinearClassifier(_HsiPackageBase):
         self.predict(np.zeros((1, self.n_bands), np.float32), self.selected_bands)
         _resample(np.zeros((1, 2), np.float32), np.zeros(1, np.intp), np.ones(1, np.intp), np.zeros(1, np.float32),
                   np.empty((1, 1), np.float32))
+        self.set_engine('auto')
 
     @property
     def chain(self) -> str:
@@ -1229,13 +1479,19 @@ class HsiLinearClassifier(_HsiPackageBase):
         z, good = self._spectra(binned, columns, np.float64)
         return z @ self._weights64 + self._bias64, good
 
-    def predict(self, binned: np.ndarray, columns: np.ndarray) -> np.ndarray:
-        """Class id (uint8) of every slit pixel of one ``(slit, n_bins)`` frame."""
+    def _make_gpu(self, cupy):
+        return _PackageLinearCupy(self, cupy)
+
+    def _reference_scores(self, binned: np.ndarray, columns) -> tuple[np.ndarray, np.ndarray]:
+        return self._package_scores(binned, columns)
+
+    def _predict_cpu(self, binned: np.ndarray, columns: np.ndarray) -> np.ndarray:
+        """Class id (uint8) of every slit pixel of one ``(slit, n_bins)`` frame on the CPU."""
         if not self._snv and not self._l2:
-            return super().predict(binned, columns)            # one numba call with the folded weights
+            return super()._predict_cpu(binned, columns)            # one numba call with the folded weights
         binned, columns = self._inputs(binned, columns)
         if not self._snv:
-            return super().predict(binned, columns)            # L2-normalized rows, then the folded weights
+            return super()._predict_cpu(binned, columns)            # L2-normalized rows, then the folded weights
         z, good = self._spectra(binned, columns, np.float32)
         ids = self._class_ids[(z @ self.W_fused + self.b_fused).argmax(axis=1)]
         if self._invalid_class is not None and not good.all():
@@ -1331,6 +1587,7 @@ class HsiMlpClassifier(_HsiPackageBase):
         self.predict(np.zeros((1, self.n_bands), np.float32), self.selected_bands)
         _resample(np.zeros((1, 2), np.float32), np.zeros(1, np.intp), np.ones(1, np.intp), np.zeros(1, np.float32),
                   np.empty((1, 1), np.float32))
+        self.set_engine('auto')
 
     @property
     def chain(self) -> str:
@@ -1345,7 +1602,14 @@ class HsiMlpClassifier(_HsiPackageBase):
         with np.errstate(over='ignore', invalid='ignore'):
             return z @ self._affine + self._shift, good
 
-    def predict(self, binned: np.ndarray, columns: np.ndarray) -> np.ndarray:
+    def _make_gpu(self, cupy):
+        return _MlpCupy(self, cupy)
+
+    def _reference_scores(self, binned: np.ndarray, columns) -> tuple[np.ndarray, np.ndarray]:
+        features, good = self.features(binned, columns)
+        return self.package.mlp.scores(features), good
+
+    def _predict_cpu(self, binned: np.ndarray, columns: np.ndarray) -> np.ndarray:
         """Class id (uint8) of every slit pixel of one ``(slit, n_bins)`` frame (``MLPClassifier.predict``)."""
         binned, columns = self._inputs(binned, columns)
         x = np.ascontiguousarray(binned, dtype=np.float32)       # one compiled signature; no copy if float32
@@ -1423,6 +1687,7 @@ class HsiXgbClassifier(_HsiPackageBase):
         self.engine = 'numba'                             # 'numpy': XgbModel.margins (the reference walk)
         # compile (or load from the Numba cache) now, not on the first camera line
         self.predict(np.zeros((1, self.n_bands), np.float32), self.selected_bands)
+        self.set_engine('auto')
 
     @property
     def chain(self) -> str:
@@ -1460,7 +1725,15 @@ class HsiXgbClassifier(_HsiPackageBase):
             margins[start:stop] = self.margins(features[start:stop])
         return margins, good
 
-    def predict(self, binned: np.ndarray, columns: np.ndarray) -> np.ndarray:
+    _CPU_ENGINES = ('numba', 'numpy')
+
+    def _make_gpu(self, cupy):
+        return _XgbCupy(self, cupy)
+
+    def _reference_scores(self, binned: np.ndarray, columns) -> tuple[np.ndarray, np.ndarray]:
+        return self._margins(binned, columns)
+
+    def _predict_cpu(self, binned: np.ndarray, columns: np.ndarray) -> np.ndarray:
         """Class id (uint8) of every slit pixel of one ``(slit, n_bins)`` frame (``XGBClassifier.predict``)."""
         margins, good = self._margins(binned, columns)
         ids = self._class_ids[margins.argmax(axis=1)]
@@ -1488,6 +1761,554 @@ class HsiXgbClassifier(_HsiPackageBase):
         return ids, confidence
 
 
+def _host(x):
+    """``x`` on the host: a device (CuPy) array is downloaded."""
+    return x if isinstance(x, np.ndarray) else x.get()
+
+
+def _cuda_usable(name: str = 'cupy_cuda') -> str | None:
+    """``None`` when the CUDA engine ``name`` can be tried in this process, else why not."""
+    try:
+        from modules.compute_runtime import get_compute_capabilities
+        capability = getattr(get_compute_capabilities(), name)
+    except Exception as exc:                                   # no capability probe: try anyway
+        logger.debug("compute capabilities unknown: %s", exc)
+        return None
+    return None if capability.available else (capability.reason or 'not available')
+
+
+_GPU_TOLERANCE = 1e-3     # CUDA self-test: largest |GPU - CPU| score / (1 + |score|) (float32 products)
+
+
+class _CupyLine:
+    """The CUDA (CuPy) engine of a classifier: one line uploaded, the class of every pixel and
+    whether it had features downloaded (one transfer each way); everything between runs on the
+    device as CuPy array operations.
+
+    :meth:`spectra` is the package preprocessing every model shares (training bands of the line,
+    the L2 normalization, SNV with the population SD, float64 as the CPU kernels), the subclasses
+    the model (:meth:`scores`, :meth:`winner`) in the precision of their CPU kernel. A pixel without
+    features is scored as z = 0, as on the CPU. Lines are cut into ``chunk`` pixels (bounds the
+    device scratch). Shared by the worker threads (CuPy arrays belong to the device, not to a
+    thread); device copies of the column arrays are cached per array.
+    """
+    name = 'cupy_cuda'
+    chunk = 4096
+
+    def __init__(self, clf, cupy=None) -> None:
+        import importlib
+        self._cp = cupy if cupy is not None else importlib.import_module('cupy')
+        self._cache: dict = {}
+        self._class_ids = self.up(clf._class_ids, np.uint8)
+        self._invalid = int(clf._gpu_invalid)
+        self._snv = bool(getattr(clf, '_snv', False))
+        self._l2 = None
+        if getattr(clf, '_l2', False):                     # the norm of the step before it, at every band
+            package = clf.package
+            matrix = np.eye(clf.n_bands) if package.derivative is None else package.derivative
+            self._l2 = self.up(matrix.T, np.float64)
+
+    def up(self, host, dtype=None):
+        """A device copy of a host array; a device array (a line the pipeline kept on the GPU) as it is."""
+        if not isinstance(host, np.ndarray):
+            line = self._cp.ascontiguousarray(host)
+            return line if dtype is None else line.astype(dtype, copy=False)
+        return self._cp.asarray(np.ascontiguousarray(host, dtype=dtype))
+
+    def cached(self, host, dtype=np.int64):
+        """The device copy of ``host`` (columns, a binding's weights), made once per array."""
+        entry = self._cache.get(id(host))
+        if entry is None or entry[0] is not host:
+            if len(self._cache) >= 8:
+                self._cache = {}
+            entry = (host, self.up(host, dtype))
+            self._cache[id(host)] = entry
+        return entry[1]
+
+    def spectra(self, line, columns):
+        """``(z (n, B) float64, valid (n,) bool)`` on the device, as ``_HsiPackageBase._inputs`` and
+        ``_spectra`` give them on the CPU: an invalid pixel is all zero."""
+        cp = self._cp
+        z = line[:, self.cached(columns)].astype(cp.float64)
+        if self._l2 is not None:                           # _l2_rows: no direction to normalize -> NaN
+            g = z @ self._l2
+            norm = cp.sqrt((g * g).sum(axis=1))
+            size = cp.sqrt((z * z).sum(axis=1))
+            ok = (norm > _L2_FLAT * size) & (norm > 0.0) & cp.isfinite(norm)
+            z = cp.where(ok[:, None], z / cp.where(ok, norm, 1.0)[:, None], np.nan)
+            if line.dtype == np.float32:                   # the CPU keeps the line's float32
+                z = z.astype(cp.float32).astype(cp.float64)
+        if self._snv:
+            z = z - z.mean(axis=1)[:, None]
+            deviation = cp.sqrt((z * z).sum(axis=1) / z.shape[1])
+            valid = (deviation > 0.0) & cp.isfinite(deviation)
+            z = z / cp.where(valid, deviation, 1.0)[:, None]
+        else:
+            valid = cp.isfinite(z).all(axis=1)
+        return cp.where(valid[:, None], z, 0.0), valid
+
+    def _run(self, x, columns):
+        """``(scores (n, Q), valid (n,))`` on the device of one host line."""
+        line = self.up(x)
+        with np.errstate(invalid='ignore', over='ignore', divide='ignore'):     # NumPy stand-ins (tests)
+            return self.scores(*self.spectra(line, columns))
+
+    def scores(self, z, valid):
+        """``(scores (n, Q), valid (n,))`` of the spectra (device)."""
+        raise NotImplementedError
+
+    def winner(self, scores):
+        """Index (into the classes) of every pixel's class (device): the first largest score."""
+        return scores.argmax(axis=1)
+
+    @staticmethod
+    def clear(scores: np.ndarray, tolerance: float) -> np.ndarray:
+        """Rows (host scores) whose class cannot change within ``tolerance`` (the self-test)."""
+        if scores.shape[1] == 1:
+            return np.abs(scores[:, 0]) > 4 * tolerance * (1.0 + np.abs(scores[:, 0]))
+        top = np.sort(scores, axis=1)[:, -2:]
+        return top[:, 1] - top[:, 0] > 4 * tolerance * (1.0 + np.abs(top[:, 1]))
+
+    def predict(self, x, columns) -> tuple[np.ndarray, np.ndarray]:
+        """``(class index (n,) intp, valid (n,) bool)`` on the host: one download."""
+        cp = self._cp
+        n = x.shape[0]
+        if n == 0:
+            return np.zeros(0, np.intp), np.zeros(0, bool)
+        parts = []
+        for start in range(0, n, self.chunk):
+            scores, valid = self._run(x[start:start + self.chunk], columns)
+            parts.append(cp.stack([self.winner(scores).astype(cp.int64), valid.astype(cp.int64)]))
+        out = (parts[0] if len(parts) == 1 else cp.concatenate(parts, axis=1)).get()
+        return out[0].astype(np.intp), out[1] > 0
+
+    def predict_ids(self, x, columns):
+        """Class id (uint8) of every pixel, on the device: a pixel without features gets the
+        model's invalid class (if it has one). The caller downloads it (608 bytes a line)."""
+        cp = self._cp
+        n = x.shape[0]
+        parts = []
+        for start in range(0, n, self.chunk):
+            scores, valid = self._run(x[start:start + self.chunk], columns)
+            ids = self._class_ids[self.winner(scores)]
+            if self._invalid >= 0:
+                ids = cp.where(valid, ids, np.uint8(self._invalid)).astype(cp.uint8)
+            parts.append(ids)
+        if not parts:
+            return cp.zeros(0, cp.uint8)
+        return parts[0] if len(parts) == 1 else cp.concatenate(parts)
+
+    def host_scores(self, x, columns) -> tuple[np.ndarray, np.ndarray]:
+        """``(scores (n, Q) float64, valid (n,))`` on the host (self-test, offline checks)."""
+        scores, valid = self._run(x, columns)
+        return np.asarray(scores.get(), dtype=np.float64), np.asarray(valid.get(), dtype=bool)
+
+
+class _JoblibLinearCupy(_CupyLine):
+    """A joblib (quick / SGD) model: ``x[:, columns] @ W_fused + b_fused`` in float32 as
+    :func:`_linear_classify`; a pixel with a score that is not finite has no class. A resampled
+    binding brings its own (interpolation-folded) weights."""
+
+    def __init__(self, clf, cupy=None) -> None:
+        super().__init__(clf, cupy)
+        self._w = self.up(clf.W_fused, np.float32)
+        self._b = self.up(clf.b_fused, np.float32)
+
+    def _run(self, x, columns):
+        cp = self._cp
+        if isinstance(columns, Resampled):
+            columns, weights = columns.columns, self.cached(columns.linear_weights, np.float32)
+        else:
+            weights = self._w
+        line = self.up(x)
+        with np.errstate(invalid='ignore', over='ignore'):
+            scores = line[:, self.cached(columns)].astype(cp.float32) @ weights + self._b
+            return scores, cp.isfinite(scores).all(axis=1)
+
+
+class _PackageLinearCupy(_CupyLine):
+    """An SGD / PLS-DA package: ``z @ W_fused + b_fused`` (float32) after the device preprocessing."""
+
+    def __init__(self, clf, cupy=None) -> None:
+        super().__init__(clf, cupy)
+        self._w = self.up(clf.W_fused, np.float32)
+        self._b = self.up(clf.b_fused, np.float32)
+
+    def scores(self, z, valid):
+        return z.astype(self._cp.float32) @ self._w + self._b, valid
+
+
+class _MlcCupy(_CupyLine):
+    """Gaussian maximum likelihood (:func:`_mlc_classify` without its early drop): features
+    ``z @ feature_map`` (float64, then float32 as the kernel's), per class ``whiten @ (f - centre)``
+    for all pixels at once (float32 batched product), ``constant - 0.5 |.|^2`` (float64)."""
+
+    def __init__(self, clf, cupy=None) -> None:
+        super().__init__(clf, cupy)
+        self._map = self.up(clf._feature_map64, np.float64)                            # (B, F)
+        self._centers = self.up(clf._centers, np.float32)                              # (K, F)
+        self._whiten_t = self.up(clf._whitening.transpose(0, 2, 1), np.float32)        # (K, F, F)
+        self._constants = self.up(clf._constants64, np.float64)
+
+    def scores(self, z, valid):
+        cp = self._cp
+        f = (z @ self._map).astype(cp.float32)
+        delta = f[None, :, :] - self._centers[:, None, :]                              # (K, n, F)
+        y = delta @ self._whiten_t                                                      # (K, n, F)
+        distance = (y * y).sum(axis=2).astype(cp.float64)                               # (K, n)
+        return (self._constants[:, None] - 0.5 * distance).T, valid
+
+
+class _SvmCupy(_CupyLine):
+    """RBF SVM (:class:`HsiSvmClassifier`): features float32, ``f @ s.T`` and the exponentials in
+    float32, the pair sums in float64, one-vs-one votes (the lowest class on a tie)."""
+    chunk = 1024
+
+    def __init__(self, clf, cupy=None) -> None:
+        super().__init__(clf, cupy)
+        self._affine = self.up(clf._affine, np.float64)
+        self._shift = self.up(clf._shift, np.float64)
+        self._vectors_t = self.up(clf._vectors_t, np.float32)
+        self._vector_sq = self.up(clf._vector_sq, np.float32)
+        self._gamma = np.float32(clf._gamma)
+        self._pair_coef = self.up(clf._pair_coef, np.float64)
+        self._intercept = self.up(clf._intercept, np.float64)
+        self._pair_i = self.up(clf._pair_i, np.int64)
+        self._pair_j = self.up(clf._pair_j, np.int64)
+        self._classes = self.up(np.arange(clf.classes_.size), np.int64)
+
+    def scores(self, z, valid):
+        cp = self._cp
+        f = (z @ self._affine + self._shift).astype(cp.float32)
+        distance = (f * f).sum(axis=1)[:, None] + self._vector_sq[None, :] - np.float32(2.0) * (f @ self._vectors_t)
+        kernel = cp.exp(-self._gamma * cp.maximum(distance, np.float32(0.0)))
+        return kernel.astype(cp.float64) @ self._pair_coef + self._intercept, valid
+
+    def winner(self, decisions):
+        won = self._cp.where(decisions > 0, self._pair_i[None, :], self._pair_j[None, :])      # (n, pairs)
+        votes = (won[:, :, None] == self._classes[None, None, :]).sum(axis=1)                  # (n, K)
+        return votes.argmax(axis=1)
+
+    @staticmethod
+    def clear(scores: np.ndarray, tolerance: float) -> np.ndarray:
+        return (np.abs(scores) > 4 * tolerance * (1.0 + np.abs(scores))).all(axis=1)
+
+
+_CUPY_ACTIVATIONS = {
+    'relu': lambda cp, a: cp.maximum(a, np.float32(0.0)),
+    'tanh': lambda cp, a: cp.tanh(a),
+    'logistic': lambda cp, a: np.float32(1.0) / (np.float32(1.0) + cp.exp(-cp.clip(a, np.float32(-80.0),
+                                                                                    np.float32(80.0)))),
+    'identity': lambda cp, a: a,
+}
+
+
+class _MlpCupy(_CupyLine):
+    """Multilayer perceptron (:func:`_mlp_classify`): float32 layers, the first one folded with the
+    band selection / derivative, PCA and scaler; one output: the second class when > 0."""
+
+    def __init__(self, clf, cupy=None) -> None:
+        super().__init__(clf, cupy)
+        mlp = clf.package.mlp
+        self._first_w = self.up(clf._first_w, np.float32)
+        self._first_b = self.up(clf._first_b, np.float32)
+        self._rest = [(self.up(w, np.float32), self.up(b, np.float32))
+                      for w, b in zip(mlp.coefs[1:], mlp.intercepts[1:])]
+        self._activation = _CUPY_ACTIVATIONS[mlp.activation]
+
+    def scores(self, z, valid):
+        cp = self._cp
+        a = z.astype(cp.float32) @ self._first_w + self._first_b
+        for w, b in self._rest:
+            a = self._activation(cp, a) @ w + b
+        return a, valid
+
+    def winner(self, scores):
+        if scores.shape[1] == 1:
+            return (scores[:, 0] > 0).astype(self._cp.int64)
+        return scores.argmax(axis=1)
+
+
+class _XgbCupy(_CupyLine):
+    """Gradient-boosted trees (``XgbModel.leaves``): features float64, compared as float32; all
+    pixels and trees step one level at a time (a leaf points to itself), leaf values summed per
+    class in float64 (a product with the trees' one-hot classes)."""
+    chunk = 1024
+
+    def __init__(self, clf, cupy=None) -> None:
+        super().__init__(clf, cupy)
+        xgb = clf.package.xgb
+        self._affine = self.up(clf._affine, np.float64)
+        self._shift = self.up(clf._shift, np.float64)
+        self._feature = self.up(xgb.feature, np.int64)
+        self._threshold = self.up(xgb.threshold, np.float32)
+        self._left = self.up(xgb.left, np.int64)
+        self._value = self.up(xgb.value, np.float64)
+        self._roots = self.up(xgb.roots, np.int64)
+        onehot = np.zeros((xgb.roots.size, xgb.base_score.size))
+        onehot[np.arange(xgb.roots.size), xgb.tree_class] = 1.0
+        self._onehot = self.up(onehot, np.float64)
+        self._base = self.up(xgb.base_score, np.float64)
+        self._depth = int(xgb.depth)
+
+    def scores(self, z, valid):
+        cp = self._cp
+        features = z @ self._affine + self._shift
+        valid = valid & cp.isfinite(features).all(axis=1)
+        f = cp.where(valid[:, None], features, self._shift[None, :]).astype(cp.float32)
+        node = self._roots[None, :] + cp.zeros((f.shape[0], 1), cp.int64)              # (n, T)
+        for _ in range(self._depth):
+            v = cp.take_along_axis(f, self._feature[node], axis=1)
+            node = self._left[node] + (v >= self._threshold[node])
+        return self._value[node] @ self._onehot + self._base, valid
+
+
+class _CatBoostCupy(_CupyLine):
+    """:func:`_catboost_raw` on the device: the used features (float64, then float32 as catboost
+    compares), all trees' comparisons at once, the leaf values gathered and summed per class
+    (float64); :meth:`predict_confidence` also the winner's softmax probability, in one download.
+    The sum over trees is CuPy's reduction (not strictly in tree order): raw values may differ
+    from the CPU kernel in the last bits, never by more than ~1e-12."""
+
+    def __init__(self, clf: 'HsiCatBoostClassifier', cupy=None) -> None:
+        super().__init__(clf, cupy)
+        n_trees, depth = clf._split_feature.shape
+        self._split_feature = self.up(clf._split_feature, np.int64)
+        self._split_border = self.up(clf._split_border, np.float32)
+        self._power = self.up(np.int64(1) << np.arange(depth, dtype=np.int64))
+        self._tree_base = self.up(np.arange(n_trees, dtype=np.int64) * clf._leaf_values.shape[1])
+        self._leaves = self.up(clf._leaf_values.reshape(-1, clf._leaf_values.shape[2]), np.float64)
+        self._bias = self.up(clf._bias, np.float64)
+        self._model_scale = float(clf._model_scale)
+        self._fused = clf._fused
+        if clf._fused:
+            self._bands = self.up(clf._fused_bands, np.int64)
+            self._mean = self.up(clf._fused_mean, np.float64)
+            self._scale = self.up(clf._fused_scale, np.float64)
+        else:
+            self._affine = self.up(clf._affine_used, np.float64)
+            self._shift = self.up(clf._shift_used, np.float64)
+
+    def scores(self, z, valid):
+        cp = self._cp
+        if self._fused:                                    # sklearn's (x - mean) / scale of the used bands
+            f = ((z[:, self._bands] - self._mean) / self._scale).astype(cp.float32)
+        else:
+            features = z @ self._affine + self._shift
+            valid = valid & cp.isfinite(features).all(axis=1)
+            f = cp.where(valid[:, None], features, self._shift[None, :]).astype(cp.float32)
+        bits = f[:, self._split_feature] > self._split_border                      # (n, T, D)
+        leaf = (bits.astype(cp.int64) * self._power).sum(axis=2) + self._tree_base  # (n, T)
+        return self._leaves[leaf].sum(axis=1) * self._model_scale + self._bias, valid
+
+    def predict_confidence(self, x, columns):
+        """``(winner (n,) intp, confidence (n,) float32, valid (n,) bool)`` on the host."""
+        cp = self._cp
+        raw, valid = self._run(x, columns)
+        with np.errstate(invalid='ignore', over='ignore'):
+            top = raw.max(axis=1)
+            confidence = 1.0 / cp.exp(raw - top[:, None]).sum(axis=1)       # softmax of the largest
+            out = cp.stack([raw.argmax(axis=1).astype(cp.float64), confidence,
+                            valid.astype(cp.float64)]).get()
+        return out[0].astype(np.intp), out[1].astype(np.float32), out[2] > 0.5
+
+
+class HsiCatBoostClassifier(_HsiPackageBase):
+    """Gradient-boosted symmetric trees trained in HSI MLOps (``catboost.CatBoostClassifier`` in a
+    ``.hsipkg``), run without catboost.
+
+    Per slit pixel the package's preprocessing, selected bands, optional PCA and StandardScaler give
+    the features (float64, then float32 as catboost compares them); every tree asks one question per
+    level of every pixel (``f > border``) and the answers are the leaf index; the class is the
+    largest raw value, its confidence the softmax probability (``CatBoostClassifier.predict`` /
+    ``predict_proba``, MultiClass, not calibrated further). Only the features the trees use are
+    computed.
+
+    Engines (``engine``), chosen when made (:meth:`set_engine`; ``auto`` = CUDA whenever usable, so
+    the trees take no CPU time from the other stages):
+
+    * ``cupy_cuda``: :class:`_CatBoostCupy`, after a self-test against the CPU kernel; a GPU
+      failure while running switches to ``numba`` for good (``engine_note`` says why).
+    * ``numba``: :func:`_catboost_raw`, blocks of pixels through one tree after the other,
+      branch-free. Without SNV / derivative / PCA / L2 (the features are the scaled bands) it reads
+      the bands itself and scales them exactly as sklearn does (``(x - mean) / scale``, float64),
+      so the comparisons are the very ones of HSI Studio; otherwise the features come from one
+      ``(bands, used features)`` product first (as for XGBoost).
+    * ``numpy``: ``hsi_package.CatBoostModel.raw`` on the same features (the reference walk).
+
+    A pixel without features gets the package's background class (else the class of z = 0) and
+    confidence 0. ``mlc_reg_covar`` does not apply. Read-only after construction (workers share it).
+    """
+
+    _ROWS = 16            # pixels per parallel task of the kernel (fewer when threads would idle)
+
+    def __init__(self, model_artifact_path, mlc_reg_covar: float = 0.0, package=None, engine: str = 'auto') -> None:
+        """``package``: the already loaded ``hsi_package.HsiPackage`` of the file (else it is loaded)."""
+        to_features, offset = self._setup(model_artifact_path, mlc_reg_covar, package)
+        package = self.package
+        cb = package.catboost
+        if cb is None:
+            raise ValueError(f"{self.path}: {package.algorithm} package, not a CatBoost (use load_classifier)")
+        # only the features some split uses; the trees' feature numbers renumbered onto them
+        real = np.isfinite(cb.split_border)
+        used = np.unique(cb.split_feature[real]) if real.any() else np.zeros(1, np.intp)
+        compact = np.zeros(max(int(cb.split_feature.max()) + 1, int(used.max()) + 1), dtype=np.int32)
+        compact[used] = np.arange(used.size, dtype=np.int32)
+        self._used = used.astype(np.intp)
+        self._split_feature = np.ascontiguousarray(np.where(real, compact[cb.split_feature], 0), dtype=np.int32)
+        self._split_border = np.ascontiguousarray(cb.split_border, dtype=np.float32)
+        self._leaf_values = np.ascontiguousarray(cb.leaf_values, dtype=np.float64)
+        self._bias = np.ascontiguousarray(cb.bias, dtype=np.float64)
+        self._model_scale = float(cb.scale)
+        self._nan_true = bool(cb.nan_true[self._used].any())
+        # f = z @ affine + shift (the selected bands, or their derivative, or PCA scores, through the scaler)
+        self._affine = np.ascontiguousarray((to_features / package.scaler_scale[:, None]).T)          # (B, F)
+        self._shift = (offset - package.scaler_mean) / package.scaler_scale
+        self._affine_used = np.ascontiguousarray(self._affine[:, self._used])
+        self._shift_used = np.ascontiguousarray(self._shift[self._used])
+        # the features are scaled bands themselves: the kernel reads and scales them (sklearn's arithmetic)
+        selection = (package.derivative is None and package.pca_components is None and not package.snv
+                     and not self._l2 and getattr(package, 'minmax_scale', None) is None and not package.indices)
+        self._fused = bool(selection)
+        if self._fused:
+            self._fused_bands = package.selected.astype(np.intp)[self._used]       # training band of each
+            self._fused_mean = np.ascontiguousarray(package.scaler_mean[self._used], dtype=np.float64)
+            self._fused_scale = np.ascontiguousarray(package.scaler_scale[self._used], dtype=np.float64)
+        self._zeros = np.zeros(self._used.size)
+        self._ones = np.ones(self._used.size)
+        self._no_check = np.zeros(0, np.intp)
+        self._gpu = None
+        self.engine = 'numba'
+        self.engine_note = ''
+        # compile (or load from the Numba cache) now, not on the first camera line
+        self.predict(np.zeros((1, self.n_bands), np.float32), self.selected_bands)
+        self.set_engine(engine)
+
+    @property
+    def chain(self) -> str:
+        if not self.mlc_reg_covar:
+            return self.package.chain
+        return f"{self.package.chain} (model.mlc_reg_covar {self.mlc_reg_covar:g} ignored: not an MLC)"
+
+    # -------------------------------------------------------------------------- engines ---
+    _CPU_ENGINES = ('numba', 'numpy')
+
+    def _make_gpu(self, cupy):
+        return _CatBoostCupy(self, cupy)
+
+    def _gpu_self_test(self, gpu: _CatBoostCupy) -> None:
+        """Raw values of a random line (around the scaler means, and an invalid pixel) by the GPU
+        engine vs the CPU kernel: the same valid pixels and classes, raw values within 1e-9."""
+        rng = np.random.default_rng(0)
+        x = (0.3 + 0.3 * rng.random((64, self.n_bands))).astype(np.float32)
+        if self._fused:
+            x[:, self._fused_bands] = (self._fused_mean + self._fused_scale * rng.standard_normal(
+                (64, self._used.size))).astype(np.float32)
+        x[5, 0] = np.nan
+        columns = self.selected_bands
+        expected, expected_valid = self._raw_cpu(x, columns)
+        got, valid = gpu.host_scores(*self._gpu_inputs(x, columns))
+        if not np.array_equal(valid, expected_valid):
+            raise RuntimeError('valid pixels differ from the CPU kernel')
+        error = float(np.abs(got - expected).max())
+        if not error <= 1e-9 * max(1.0, float(np.abs(expected).max())) or \
+                not np.array_equal(got.argmax(axis=1), expected.argmax(axis=1)):
+            raise RuntimeError(f"raw values differ from the CPU kernel by {error:.3g}")
+
+    # -------------------------------------------------------------------------- raw values ---
+    def features(self, binned: np.ndarray, columns) -> tuple[np.ndarray, np.ndarray]:
+        """``(scaled features (n, F) float64, valid (n,))`` of every feature (offline use)."""
+        binned, columns = self._inputs(binned, columns)
+        z, good = self._spectra(binned, columns, np.float64)
+        with np.errstate(over='ignore', invalid='ignore'):
+            features = z @ self._affine + self._shift
+        good &= np.isfinite(features).all(axis=1)
+        features[~good] = self._shift                     # z = 0: finite, the class of an empty spectrum
+        return features, good
+
+    def _reference_scores(self, binned: np.ndarray, columns) -> tuple[np.ndarray, np.ndarray]:
+        return self._raw_cpu(binned, columns)
+
+    def _raw_cpu(self, binned: np.ndarray, columns) -> tuple[np.ndarray, np.ndarray]:
+        """``(raw (n, K) float64, valid (n,))`` by the numba kernel or the numpy reference."""
+        if self.engine == 'numpy':
+            features, good = self.features(binned, columns)
+            return self.package.catboost.raw(features), good
+        binned, columns = self._inputs(binned, columns)
+        n = binned.shape[0]
+        out = np.empty((n, self._bias.size))
+        valid = np.empty(n, np.bool_)
+        rows = _xgb_block_rows(n)
+        if self._fused:
+            self._check_columns(binned, columns)
+            x = np.ascontiguousarray(binned)
+            if x.dtype not in (np.float32, np.float64):
+                x = x.astype(np.float32)
+            columns = np.asarray(columns, dtype=np.intp)
+            _catboost_raw(x, np.ascontiguousarray(columns[self._fused_bands]), np.ascontiguousarray(columns),
+                          self._fused_mean, self._fused_scale, self._split_feature, self._split_border,
+                          self._leaf_values, self._model_scale, self._bias, rows, out, valid)
+            return out, valid
+        z, good = self._spectra(binned, columns, np.float64)
+        with np.errstate(over='ignore', invalid='ignore'):
+            features = z @ self._affine_used + self._shift_used
+        good &= np.isfinite(features).all(axis=1)
+        features[~good] = self._shift_used
+        _catboost_raw(np.ascontiguousarray(features), np.arange(self._used.size, dtype=np.intp), self._no_check,
+                      self._zeros, self._ones, self._split_feature, self._split_border, self._leaf_values,
+                      self._model_scale, self._bias, rows, out, valid)
+        return out, good
+
+    def raw(self, binned: np.ndarray, columns) -> tuple[np.ndarray, np.ndarray]:
+        """``(raw values (n, K) float64, valid (n,))`` of one ``(slit, n_bins)`` frame (offline checks)."""
+        if self._gpu is not None and self.engine == 'cupy_cuda':
+            return self._gpu.host_scores(*self._gpu_inputs(binned, columns))
+        return self._raw_cpu(binned, columns)
+
+    def _winners(self, binned, columns, confidence: bool):
+        """``(winner index (n,), confidence (n,) float32 | None, valid (n,))``."""
+        if self._gpu is not None and self.engine == 'cupy_cuda':
+            inputs = self._gpu_inputs(binned, columns)
+            try:
+                return self._gpu.predict_confidence(*inputs)
+            except Exception as exc:                     # a GPU failure: the CPU kernel from here on
+                self.engine_note = f"cupy_cuda failed while running ({type(exc).__name__}: {exc}); CPU (numba)"
+                logger.exception("CatBoost on CUDA failed: CPU (numba) from now on")
+                self._gpu, self.engine = None, 'numba'
+        raw, valid = self._raw_cpu(binned, columns)
+        winner = raw.argmax(axis=1)
+        conf = None
+        if confidence:
+            from hsi_package import mlp_probabilities
+            conf = mlp_probabilities(raw)[np.arange(winner.size), winner].astype(np.float32)
+        return winner, conf, valid
+
+    def _predict_cpu(self, binned: np.ndarray, columns: np.ndarray) -> np.ndarray:
+        """Class id (uint8) of every slit pixel of one ``(slit, n_bins)`` frame (``CatBoostClassifier.predict``)."""
+        raw, good = self._raw_cpu(binned, columns)
+        winner = raw.argmax(axis=1)
+        ids = self._class_ids[winner]
+        if self._invalid_class is not None and not good.all():
+            ids[~good] = self._invalid_class
+        return ids
+
+    def probabilities(self, binned: np.ndarray, columns: np.ndarray) -> np.ndarray:
+        """``(n, classes)`` ``CatBoostClassifier.predict_proba`` (float64); offline checks only."""
+        from hsi_package import mlp_probabilities
+        return mlp_probabilities(self.raw(binned, columns)[0])
+
+    def predict_confidence(self, binned: np.ndarray, columns: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """``(class ids, confidence)``: the largest raw value and its softmax probability; invalid pixels 0."""
+        winner, confidence, good = self._winners(binned, columns, True)
+        confidence[~np.isfinite(confidence)] = 0.0
+        ids = self._class_ids[winner]
+        if not good.all():
+            confidence[~good] = 0.0
+            if self._invalid_class is not None:
+                ids[~good] = self._invalid_class
+        return ids, confidence
+
+
 class HsiRegressor(_HsiPackageBase):
     """A regression package (``task_type`` "regression", e.g. moisture): one value per slit pixel.
 
@@ -1497,6 +2318,10 @@ class HsiRegressor(_HsiPackageBase):
     (after SNV if the package uses it). The engines of ``regression_engines`` run it (CPU kernel,
     CuPy, OpenCV CUDA); the worker passes its own :class:`regression_engines.RegressionRuntime`.
 
+    An MLP regression folds the same linear chain into its first layer
+    (:class:`regression_engines.MlpNet`, float64), then its hidden layers and output, times the
+    target SD plus its mean; the runtime's ``predict_net`` runs it (CPU kernel or CuPy).
+
     A pixel is an *object* pixel when its spectrum is valid (finite; with SNV not constant) and,
     when an object mask is set (``object_min_mean``: the package's ``object_mask.min_mean``, or set
     by the operator), the mean of its input bands reaches it; every other pixel is background.
@@ -1504,6 +2329,11 @@ class HsiRegressor(_HsiPackageBase):
     :meth:`predict` returns ``uint8`` codes (``regression.encode`` over the target's valid
     range), so the pipeline's belt map, counts and lost lines work as for classes; the float
     values come from :meth:`predict_values`. ``mlc_reg_covar`` does not apply.
+
+    A package of spectral indices (band-window means combined by formulas, then the scaler, the
+    Ridge and its target link) is not linear: it runs in float64 numpy on the CPU, the same
+    operations as ``hsi_lab_core`` (the ``runtime`` argument is not used); a pixel whose index is
+    NaN / inf (e.g. a zero denominator) is not an object.
     """
 
     task = 'regression'
@@ -1515,9 +2345,24 @@ class HsiRegressor(_HsiPackageBase):
         model = package.regression
         if model is None:
             raise ValueError(f"{self.path}: {package.algorithm} package, not a regression (use load_classifier)")
-        project = to_features.T / package.scaler_scale                     # (B, F)
-        self._weights64 = np.ascontiguousarray(project @ model.coef)        # (B,)
-        self._bias = float(model.intercept + ((shift - package.scaler_mean) / package.scaler_scale) @ model.coef)
+        self._indices = bool(package.indices)
+        self._net = None
+        if self._indices:                # not linear in the bands: see _predict_indices
+            self._weights64, self._bias = None, None
+        elif model.mlp is not None:      # the linear chain folded into the network's first layer
+            from regression_engines import MlpNet
+            project = to_features.T / package.scaler_scale                     # (B, F)
+            features_shift = (shift - package.scaler_mean) / package.scaler_scale
+            w1, b1 = model.mlp.coefs[0], model.mlp.intercepts[0]
+            self._net = MlpNet(first_w=project @ w1, first_b=features_shift @ w1 + b1,
+                               weights=tuple(model.mlp.coefs[1:]), biases=tuple(model.mlp.intercepts[1:]),
+                               activation=model.mlp.activation, y_scale=model.y_scale, y_mean=model.y_mean,
+                               snv=package.snv)
+            self._weights64, self._bias = None, None
+        else:
+            project = to_features.T / package.scaler_scale                     # (B, F)
+            self._weights64 = np.ascontiguousarray(project @ model.coef)        # (B,)
+            self._bias = float(model.intercept + ((shift - package.scaler_mean) / package.scaler_scale) @ model.coef)
         self.target = package.target
         self.input_units_declared = package.input_units_declared
         self.value_range = tuple(package.target.valid_range)
@@ -1538,17 +2383,47 @@ class HsiRegressor(_HsiPackageBase):
         """Background below this mean of the input bands (``None``: every valid pixel is an object)."""
         self.object_min_mean = None if min_mean is None else float(min_mean)
 
-    def predict_values(self, binned: np.ndarray, columns, runtime=None) -> tuple[np.ndarray, np.ndarray]:
-        """``(values (n,) float32, object (n,) bool)`` of one ``(slit, n_bins)`` frame; NaN off objects."""
+    def accepts_device(self, columns, runtime=None) -> bool:
+        """True when :meth:`predict_values` with ``runtime`` takes a line that is on the GPU: a CuPy
+        regression engine, and nothing of the chain on the CPU (indices, L2, a resampled binding)."""
+        return (getattr(runtime, 'name', '') == 'cupy_cuda' and not self._indices and not self._l2
+                and not isinstance(columns, Resampled))
+
+    def predict_values(self, binned, columns, runtime=None) -> tuple[np.ndarray, np.ndarray]:
+        """``(values (n,) float32, object (n,) bool)`` of one ``(slit, n_bins)`` frame; NaN off objects.
+        The frame may be on the device (a CuPy array) when :meth:`accepts_device` says so."""
+        if not isinstance(binned, np.ndarray) and not self.accepts_device(columns, runtime):
+            binned = binned.get()
         binned, columns = self._inputs(binned, columns)
-        values, means, valid = (runtime or self._cpu).predict(binned, columns, self._weights64, self._bias,
-                                                              self._snv)
+        if self._indices:
+            values, means, valid = self._predict_indices(binned, columns)
+        elif self._net is not None:
+            values, means, valid = (runtime or self._cpu).predict_net(binned, columns, self._net)
+        else:
+            values, means, valid = (runtime or self._cpu).predict(binned, columns, self._weights64, self._bias,
+                                                                  self._snv)
         threshold = self.object_min_mean
         if threshold is not None:
             valid &= means >= threshold
         if not valid.all():
             values[~valid] = np.nan
         return values, valid
+
+    def _predict_indices(self, x: np.ndarray, columns) -> tuple:
+        """``(values (n,) float32, means (n,) float32, valid (n,) bool)`` of a spectral-index package:
+        the indices, scaler, regression and link of ``hsi_package`` in float64 (hsi_lab_core's order)."""
+        from hsi_package import index_features
+        package, model = self.package, self.package.regression
+        z = np.take(x, columns, axis=1).astype(np.float64)
+        with np.errstate(invalid='ignore', over='ignore'):
+            means = z.mean(axis=1)
+            features = index_features(package, z)
+            valid = np.isfinite(features).all(axis=1) & np.isfinite(means)
+            features[~valid] = 0.0
+            r = ((features - package.scaler_mean) / package.scaler_scale) @ model.coef + model.intercept
+            values = r if model.link is None else model.link.inverse(r)
+        valid &= np.isfinite(values)
+        return values.astype(np.float32), means.astype(np.float32), valid
 
     def encode(self, values: np.ndarray, valid: np.ndarray) -> np.ndarray:
         from regression import encode
@@ -1566,8 +2441,17 @@ class HsiRegressor(_HsiPackageBase):
         if isinstance(columns, Resampled):
             flat = columns.apply(spectra.reshape(-1, spectra.shape[-1]))
             spectra, columns = flat.reshape(spectra.shape[:-1] + (flat.shape[-1],)), self.selected_bands
-        values, means, valid = predict_bulk(runtime or self._cpu, spectra, columns, self._weights64, self._bias,
-                                            self._snv)
+        if self._indices:
+            flat = spectra.reshape(-1, spectra.shape[-1])
+            values, means, valid = (np.empty(flat.shape[0], np.float32), np.empty(flat.shape[0], np.float32),
+                                    np.empty(flat.shape[0], bool))
+            for start in range(0, flat.shape[0], self._CHUNK):
+                part = slice(start, start + self._CHUNK)
+                values[part], means[part], valid[part] = self._predict_indices(flat[part], columns)
+            values, means, valid = (a.reshape(spectra.shape[:-1]) for a in (values, means, valid))
+        else:
+            values, means, valid = predict_bulk(runtime or self._cpu, spectra, columns, self._weights64, self._bias,
+                                                self._snv, net=self._net)
         if self.object_min_mean is not None:
             valid &= means >= self.object_min_mean
         values[~valid] = np.nan
@@ -1613,11 +2497,25 @@ class BackgroundMask:
     def path(self) -> str:
         return str(getattr(self.classifier, 'path', ''))
 
-    def objects(self, x: np.ndarray, source: int = 0) -> np.ndarray:
+    def objects(self, x, source: int = 0) -> np.ndarray:
         """``(n,)`` bool: True where the classifier gives the ``(n, bands)`` model input of plan
-        ``source`` a class that is not background."""
+        ``source`` a class that is not background (``x`` on the host or the device)."""
         ids = self.classifier.predict(x, self.columns[source])
         return ~np.isin(ids, self.background_ids)
+
+    def accepts_device(self, source: int = 0) -> bool:
+        return bool(getattr(self.classifier, 'accepts_device', lambda c: False)(self.columns[source]))
+
+    def objects_device(self, x, source: int = 0):
+        """:meth:`objects` of a line on the device, left on the device; ``None`` when the
+        classifier is not on its CUDA engine."""
+        ids = self.classifier.predict_device(x, self.columns[source])
+        if ids is None:
+            return None
+        objects = ids != np.uint8(self.background_ids[0]) if len(self.background_ids) else ids == ids
+        for c in self.background_ids[1:]:
+            objects &= ids != np.uint8(c)
+        return objects
 
 
 class SpeedTestClassifier(PushbroomLineClassifier):

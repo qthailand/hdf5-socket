@@ -151,10 +151,6 @@ QLabel#statusLabel { padding: 6px 8px; font-size: 13px; font-weight: 600; color:
 QLabel#statusLabel[accent="warn"]  { color: @on_warning; }
 QLabel#statusLabel[accent="error"] { color: @on_danger; }
 
-QLabel#operationState { padding: 6px 12px; font-size: 14px; font-weight: 600; }
-QLabel#operationState[accent="error"] { color: @on_danger; }
-QLabel#operationState[accent="warn"] { color: @on_warning; }
-QLabel#operationContext { padding: 4px 8px; color: @text_muted; }
 QTabWidget#workspaceTabs::pane { border: none; background: @bg; }
 QTabWidget#workspaceTabs::tab-bar { left: 0; }
 
@@ -182,8 +178,17 @@ QLabel#stepWarning { background: transparent; color: @warning; font-weight: 600;
 
 /* ------------------------------------------------------------ side tabs --- */
 
-QTabWidget#sideTabs::pane { border: none; background: @bg; }
-QTabWidget#sideTabs::tab-bar { left: 6px; }
+/* side panel: one rounded card; equal tabs with an icon and an underline track (accent when chosen) */
+QTabWidget#sideTabs { background-color: @surface; border-radius: 10px; }
+QTabWidget#sideTabs::pane { border: none; background: transparent; }
+QTabWidget#sideTabs::tab-bar { left: 0; }
+QTabWidget#sideTabs QTabBar { background: transparent; }
+QTabWidget#sideTabs QTabBar::tab {
+    color: @text_muted; background: transparent; border: none; border-bottom: 3px solid @border_strong;
+    margin: 10px 6px 4px 6px; padding: 8px 10px;
+}
+QTabWidget#sideTabs QTabBar::tab:hover { color: @text; }
+QTabWidget#sideTabs QTabBar::tab:selected { color: @text; border-bottom: 3px solid @accent; }
 QTabBar::tab {
     background: transparent;
     color: @text_faint;
@@ -261,6 +266,11 @@ QPushButton#modelTile:disabled { background-color: @surface; border-color: @bord
 QPushButton#modelTile[session="true"] { border-style: dashed; }
 QPushButton#modelTile[session="true"]:checked { border: 2px dashed @accent; }
 QLabel#modelTileName { background: transparent; font-size: 13px; font-weight: 700; color: @text; }
+/* the two model groups: classification and regression names (and their captions) in their own colour */
+QLabel#modelTileName[task="classification"], QLabel#modelGroupCaption[task="classification"] { color: @model_classification; }
+QLabel#modelTileName[task="regression"], QLabel#modelGroupCaption[task="regression"] { color: @model_regression; }
+QLabel#modelGroupCaption { background: transparent; font-size: 11px; font-weight: 700; color: @text_muted;
+                           padding-top: 4px; }
 QLabel#modelTileKind { background: transparent; font-size: 11px; color: @text_muted; }
 QLabel#modelTileKind[resampled="true"] { color: @warning; }
 QLabel#modelTileName:disabled, QLabel#modelTileKind:disabled { color: @text_faint; }
@@ -304,6 +314,10 @@ QGraphicsView#referenceView { background-color: @image_bg; border: 1px solid @bo
 QLabel#dialogTitle { background: transparent; font-size: 17px; font-weight: 700; color: @text; }
 QLabel#fieldLabel { background: transparent; color: @text_muted; font-size: 11px; }
 QLabel#fieldValue { background: transparent; color: @text; font-size: 12px; font-weight: 600; }
+/* regression: quality distribution beside its donut */
+QLabel#qualityTitle { background: transparent; color: @text; font-size: 14px; font-weight: 700; }
+QLabel#qualityName { background: transparent; color: @text; font-size: 13px; font-weight: 700; }
+QLabel#qualityShare { background: transparent; color: @text; font-size: 16px; font-weight: 700; }
 QLabel#fieldValue[state="warn"] { color: @warning; }
 QLabel#rowName { background: transparent; color: @text; font-size: 12px; font-weight: 600; }
 QLabel#rowSource { background: transparent; color: @text_muted; font-size: 11px; }
@@ -392,3 +406,82 @@ QFrame#focusPanel { border: 2px solid @border; border-radius: 8px; }
 QFrame#focusPanel[accent="ok"]   { border: 2px solid @success; }
 QFrame#focusPanel[accent="info"] { border: 2px solid @chart_2; }
 QFrame#focusPanel[accent="warn"] { border: 2px solid @warning; }
+
+/* ------------------------------------------------------------- top bar --- */
+/* widgets/top_bar.py: row 1 pages + clock, row 2 Start/Stop (solid: they act) + status tiles (flat: they report) */
+
+QFrame#topBar { background-color: @surface; border: 1px solid @border; border-radius: 10px; }
+QWidget#topBarRow { background: transparent; }
+QFrame#barLine { background-color: @border; border: none; }
+QFrame#barDivider { background-color: @border_strong; border: none; }
+QLabel#appBadge { background-color: @accent; border-radius: 8px; }
+QLabel#appTitle { background: transparent; color: @text; font-size: 17px; font-weight: 700; }
+QLabel#clockIcon, QLabel#clockLabel { background: transparent; color: @text_muted; }
+QLabel#clockLabel { font-size: 13px; }
+
+QPushButton#navButton {
+    background: transparent; color: @text_muted; border: 1px solid transparent; border-radius: 8px;
+    padding: 6px 14px; font-size: 14px; font-weight: 600;
+}
+QPushButton#navButton:hover { background-color: @surface_hover; color: @text; }
+QPushButton#navButton:checked { background-color: @surface_alt; color: @text; border-color: @accent; }  /* same weight: Qt sizes buttons before the checked style */
+
+QPushButton#runStart, QPushButton#runStop {
+    border: none; border-radius: 8px; min-height: 48px; min-width: 116px; padding: 0 18px;
+    font-size: 16px; font-weight: 700;
+}
+QPushButton#runStart { background-color: @success; color: @on_success; }
+QPushButton#runStop  { background-color: @danger;  color: @on_danger; }
+QPushButton#runStart:hover { border: 2px solid @text; }
+QPushButton#runStop:hover  { background-color: @danger_hover; }
+QPushButton#runStart:disabled, QPushButton#runStop:disabled {
+    background-color: transparent; color: @text_faint; border: 1px solid @border;
+}
+
+QFrame#statusTile { background-color: @surface_alt; border: none; border-radius: 8px; min-width: 150px; }
+QFrame#statusTile QLabel { background: transparent; }
+QLabel#tileIcon { color: @text_muted; }
+QLabel#tileCaption { color: @text_muted; font-size: 12px; }
+QLabel#tileState { font-size: 14px; font-weight: 700; }
+
+QFrame#alertBanner { background-color: @surface_alt; border: 1px solid @warning; border-radius: 8px; }
+QFrame#alertBanner QLabel { background: transparent; }
+QLabel#alertTitle { font-size: 14px; font-weight: 700; }
+QLabel#alertDetail { color: @text; font-size: 12px; }
+
+/* --------------------------------------------------------- composition --- */
+/* widgets/composition_widget.py: flat, numbers large and right-aligned in fixed-width columns */
+
+QLabel#compTitle { background: transparent; color: @text; font-size: 16px; font-weight: 700; }
+QLabel#compCaption { background: transparent; color: @text_muted; font-size: 11px; }
+QFrame#compSegment { background: transparent; border: none; }
+QPushButton#compMode {
+    background: transparent; color: @text_muted; border: none; border-radius: 12px;
+    padding: 4px 14px; font-size: 12px; font-weight: 600; min-height: 16px;
+}
+QPushButton#compMode:hover { color: @text; }
+QPushButton#compMode:checked { background-color: @surface_hover; color: @text; }
+QPushButton#compIconButton { background: transparent; border: none; padding: 4px; }
+QPushButton#compIconButton:hover { background-color: @surface_hover; }
+QFrame#compositionTable { background: transparent; }
+QFrame#compRule { background-color: @border; border: none; }
+QLabel#compShare  { background: transparent; color: @text; font-size: 13px; }
+QLabel#compLive   { background: transparent; color: @accent_hover; font-size: 13px; }
+QLabel#compPixels { background: transparent; color: @text; font-size: 13px; }
+QLabel#compValue  { background: transparent; color: @text; font-size: 22px; font-weight: 700; }
+QPushButton#compReset {
+    background: transparent; color: @text; border: 1px solid @border_strong; border-radius: 6px;
+    min-height: 36px; font-size: 14px;
+}
+QPushButton#compReset:hover { background-color: @surface_hover; }
+
+/* status tile info button and its peek (widgets/top_bar.py: details instead of tooltips) */
+QPushButton#tileInfo { background: transparent; border: none; border-radius: 10px; padding: 0; }
+QPushButton#tileInfo:hover { background-color: @surface_hover; }
+QFrame#infoPeek { background-color: @surface; border: 1px solid @border_strong; border-radius: 8px; }
+QFrame#infoPeek QLabel { background: transparent; }
+QLabel#peekTitle { color: @text; font-size: 14px; font-weight: 700; }
+QLabel#peekState { font-size: 13px; font-weight: 600; }
+QLabel#peekKey { color: @text_muted; font-size: 12px; }
+QLabel#peekValue { color: @text; font-size: 12px; }
+QLabel#peekNote { color: @text_muted; font-size: 12px; }

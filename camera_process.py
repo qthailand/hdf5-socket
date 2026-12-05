@@ -47,6 +47,8 @@ from multiprocessing import shared_memory
 
 import numpy as np
 
+from modules.profiling import nvtx as _nv
+
 logger = logging.getLogger(__name__)
 
 _CTX = mp.get_context('spawn')       # never fork: Qt, CUDA and SDK threads do not survive a fork
@@ -387,7 +389,9 @@ def _read_loop(camera, shared: SharedFrames, conn, stop_event, jobs_ready, slots
         while not stop_event.is_set():
             slot = take_slot()
             target = scratch if slot is None else frames[slot]
+            reading = _nv.push('camera_read')
             frame = camera.read_frame_raw_into(provide, timeout_ms=timeout_ms)
+            _nv.pop(reading)
             t_arrival = time.perf_counter()
             if temperature.due(t_arrival):
                 value = temperature.read(t_arrival)
@@ -407,6 +411,8 @@ def _read_loop(camera, shared: SharedFrames, conn, stop_event, jobs_ready, slots
                 lost += missed
                 lost_camera += missed
                 line += missed
+                if _nv.enabled():
+                    _nv.mark('lost', f"camera lost {missed} before l{line}")
             t_sensor = clock.sensor_time(t_arrival)
             if slot is None:                 # a buffer may have come free during the read
                 slot = take_slot()
@@ -414,6 +420,8 @@ def _read_loop(camera, shared: SharedFrames, conn, stop_event, jobs_ready, slots
                     target = frames[slot]
             if slot is None:                 # overrun: no free buffer for this line
                 lost += 1
+                if _nv.enabled():
+                    _nv.mark('lost', f"overrun l{line}")
                 line += 1
             else:
                 if frame is not target:

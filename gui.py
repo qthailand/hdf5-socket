@@ -41,7 +41,8 @@ from pipeline_overview import (calibration_files, describe, flatfield_state, inp
                                status_items)
 from quick_model import LabelSet
 from regression import (BACKGROUND_CODE, COLORMAPS, canonical_colormap, colormap_name, colour_hex,
-                        histogram_quantiles, objects as find_objects, summary as value_summary, value_lut)
+                        histogram_quantiles, objects as find_objects, summary as value_summary, threshold_lut,
+                        value_lut)
 from sim_config import load_config, parse_set_overrides
 from themes import apply_theme, make_panel, repolish, set_accent, use_dark_title_bar
 from utils import generate_tab10_lut
@@ -49,15 +50,19 @@ from widgets.background_model_box import BackgroundModelBox
 from widgets.class_legend_widget import ClassLegendWidget
 from widgets.composition_widget import CompositionWidget
 from widgets.focus_panel import FocusPanel
-from widgets.collapsible_splitter import CollapsedBar, GripSplitter
+from widgets.collapsible_splitter import GRIP_WIDTH, CollapsedBar, GripSplitter
 from widgets.model_selector import ModelSelector, display_name
 from widgets.performance_panel import PerformancePanel, ThroughputStrip
+from modules.profiling import nvtx as _nv
 from widgets.line_plot import LinePlot, RangeBar
 from widgets.pipeline_view import PipelineView, drop_widget as _drop
 from widgets.reflectance_dialog import ReflectanceDialog
 from widgets.regression_panel import ColorBar, RegressionPanel
 from widgets.sensor_dialog import SensorDialog, SensorForm
 from widgets.spectrum_panel import SpectrumPanel, TrainingBand
+from widgets.icons import icon as fa_icon
+from widgets.side_tabs import SideTabs
+from widgets.top_bar import CAMERA as CAMERA_ICON, SOURCE_FILE, TopBar
 from widgets.temperature_peek import RANGES as TEMPERATURE_RANGES, TemperaturePeek, reference_band, show_window
 
 #: binned lines kept before Flat-field/Reflectance while the calibration dialog is open
@@ -93,13 +98,14 @@ class PushbroomScannerMainWindow(QMainWindow):
         self._scanned_entries: list = []           # the model files of the last scan
         self._background_entries: dict = {}        # key -> (entry, label): models with a background class
         self._live = config.live_camera
-        self.setWindowTitle("HSI Industrial Scanner — " +
+        self.setWindowTitle("HSI Conveyor Sorting — " +
                             ("live camera" if self._live else "pushbroom simulation"))
         self.resize(1440, 900)
         self._init_ui()
 
         try:
-            self._pipeline = build_pipeline(config)
+            self._pipeline = self._build_with_last_model(config)
+            config = self.config
         except Exception as exc:
             logger.critical("Initialization failed: %s", exc, exc_info=True)
             QMessageBox.critical(self, "Initialization Error",
@@ -115,6 +121,22 @@ class PushbroomScannerMainWindow(QMainWindow):
             self._pipeline.stop()
             QMessageBox.critical(self, "Initialization Error", f"Start Failed:\n{exc}")
             raise
+
+    def _build_with_last_model(self, config):
+        """The first pipeline: with the model the operator chose last (kept between sessions, see
+        :meth:`_on_model_chosen`) when that file is still there and fits; otherwise with
+        ``model.path`` (whose own fallback, a deleted file, is ``pipeline._start_model``)."""
+        last = str(self._settings().value(self._LAST_MODEL_KEY, '') or '')
+        if last and Path(last).exists() and last != str(config.resolve(config.model.path) or ''):
+            chosen = replace(config, model=replace(config.model, path=last))
+            try:
+                pipeline = build_pipeline(chosen)
+                self.config = chosen
+                logger.info("Starting with the last chosen model %s", last)
+                return pipeline
+            except Exception as exc:                    # another camera / input: model.path instead
+                logger.warning("The last chosen model %s is not used: %s", last, exc)
+        return build_pipeline(config)
 
     def _start(self, config) -> None:
         """Bind the controls to the pipeline that was just built and start it."""
@@ -142,6 +164,9 @@ class PushbroomScannerMainWindow(QMainWindow):
         self.class_background.changed.connect(lambda _key: self._apply_background_model())
         self.class_background.mask_changed.connect(self._on_class_object_mask_changed)
         self.regression_panel.auto_range_requested.connect(self._auto_display_range)
+        self.regression_panel.threshold_changed.connect(self._on_threshold_changed)
+        self.regression_panel.settings_requested.connect(
+            lambda: self._side_tabs.setCurrentWidget(self.regression_panel.settings_page))
         self._setup_backend_selector()
         self._restore_steps()
         self._setup_step_switches()
@@ -182,10 +207,8 @@ class PushbroomScannerMainWindow(QMainWindow):
         self._canvas_label.setObjectName("imagePanel")
         self._canvas_label.setAlignment(Qt.AlignCenter)
         self._canvas_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
-        self._canvas_label.setToolTip("Belt map at true proportions (display.line_aspect, canvas_line_stride); "
-                                      "the belt moves right to left: new lines enter the RAW zone on the right "
-                                      "(grey: what the model receives, before classification) and continue "
-                                      "into the CLASSIFIED zone (class colours); magenta = lines lost to overrun")
+        # No tooltip: it covered the map while the operator watched it; OUTPUT / INPUT and the arrow
+        # say what it shows (the belt moves right to left, magenta = lines lost to overrun).
         self._raw_range: tuple[float, float] | None = None   # grey scale of the raw zone (smoothed)
 
         self._status_label = QLabel("Starting…")
@@ -223,12 +246,13 @@ class PushbroomScannerMainWindow(QMainWindow):
         self._spectrum_button.toggled.connect(self._set_spectrum_visible)
         self.spectrum_panel.cleared.connect(self._repaint_belt)
 
-        self._side_button = QPushButton("Analytics")
+        # The Spectrum and Results-panel switches are not shown: the splitter handles (grip dots) do
+        # it (drag, or double-click). The buttons stay as the state the rest of the window reads.
+        self._side_button = QPushButton("Results panel")
         self._side_button.setObjectName("toggleButton")
         self._side_button.setCheckable(True)
         self._side_button.setChecked(True)
-        self._side_button.setToolTip(
-            "Show / hide Composition and Materials (or drag the vertical handle)")
+        self._side_button.setToolTip("Show / hide the results panel (Composition, Materials)")
         self._side_button.toggled.connect(self._set_side_visible)
 
         self._reflectance_button = QPushButton("Reflectance…")
@@ -268,9 +292,9 @@ class PushbroomScannerMainWindow(QMainWindow):
         self._regression_combo = QComboBox()
         self._regression_combo.setToolTip(
             "Engine of a regression model's per-pixel prediction (model.regression_engine).\n"
-            "Auto = the CPU kernel: a dot product per pixel (~0.2 ms per 1024-pixel line), less than an upload\n"
-            "to a discrete GPU. CuPy / OpenCV CUDA run it on the GPU (self-tested against the CPU, falling back\n"
-            "in hsi's order). Classification models are not affected.")
+            "Auto = CUDA whenever usable (CuPy, then OpenCV CUDA, else the CPU kernel), so the prediction\n"
+            "takes no CPU time from the other stages. Every GPU engine is self-tested against the CPU and falls\n"
+            "back in hsi's order; an MLP regression runs on CuPy or the CPU. Classification models are not affected.")
         backend_row.addWidget(self._regression_combo)
         self._backend_label = QLabel("")
         self._backend_label.setObjectName("backendLabel")
@@ -364,7 +388,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         self._splitter.setCollapsible(1, True)
         for index, stretch in enumerate((2, 1)):
             self._splitter.setStretchFactor(index, stretch)
-        self._splitter.setHandleWidth(8)
+        self._splitter.setHandleWidth(GRIP_WIDTH)
         self._splitter.splitterMoved.connect(lambda *_: self._sync_spectrum_button())
         self._splitter.handle_double_clicked.connect(lambda _index: self._spectrum_button.toggle())
         self._splitter.handle(1).setToolTip("Drag down or double-click to close the spectrum preview")
@@ -403,17 +427,31 @@ class PushbroomScannerMainWindow(QMainWindow):
         self.class_legend_widget.add_section(self.model_selector)
         self.composition_widget = CompositionWidget()
         self.class_legend_widget.shares_changed.connect(self.composition_widget.set_shares)
+        # one batch: Reset Batch on Composition does what the one on Materials does
+        self.composition_widget.reset_requested.connect(self.class_legend_widget.reset_btn.click)
         self.performance_panel = PerformancePanel()
-        self._side_tabs = QTabWidget()
+        self._side_tabs = SideTabs()               # equal tabs: icon + title above an underline track
         self._side_tabs.setObjectName("sideTabs")
-        self._side_tabs.tabBar().setElideMode(Qt.ElideNone)
-        self._side_tabs.tabBar().setExpanding(False)
         self._side_tabs.addTab(self.composition_widget, "Composition")
         self._side_tabs.addTab(self.class_legend_widget, "Materials")
-        # regression model (e.g. moisture): replaces Composition and Materials while it runs
+        # regression model (e.g. moisture): its two tabs (result, map & model) replace Composition
+        # and Materials while it runs
         self.regression_panel = RegressionPanel()
         self._side_tabs.addTab(self.regression_panel, "Prediction")
-        self._side_tabs.setTabVisible(self._side_tabs.indexOf(self.regression_panel), False)
+        self._side_tabs.addTab(self.regression_panel.settings_page, "Map && Model")
+        for page in self._regression_pages():
+            self._side_tabs.setTabVisible(self._side_tabs.indexOf(page), False)
+        side_bar = self._side_tabs.tabBar()
+        tab_font = QFont(side_bar.font())
+        tab_font.setPointSizeF(10.5)
+        tab_font.setBold(True)
+        side_bar.setFont(tab_font)                 # in code: Qt sizes tabs before the stylesheet's font
+        self._side_icons = {self.composition_widget: 'fa5s.chart-pie',
+                            self.class_legend_widget: 'fa5s.layer-group',
+                            self.regression_panel: 'fa5s.chart-line',
+                            self.regression_panel.settings_page: 'fa5s.sliders-h'}
+        self._side_tabs.currentChanged.connect(lambda _i: self._paint_side_tabs())
+        self._paint_side_tabs()
         self._regression = None                    # the regression model shown (None: classes)
         # colour map of value maps (regression.COLORMAPS, '_r' = reversed), remembered between runs
         self._cmap = canonical_colormap(self._settings().value(self._COLORMAP_KEY, ''))
@@ -424,9 +462,9 @@ class PushbroomScannerMainWindow(QMainWindow):
         left_pane.setLayout(left)
         left_pane.setMinimumWidth(320)
 
-        # Second splitter, side by side: [left (images + bottom pane) | Material Analytics].
-        # Dragging the handle right can hide the analytics panel completely.
-        self._side_splitter = QSplitter(Qt.Horizontal)
+        # Second splitter, side by side: [left (images + bottom pane) | results panel].
+        # Dragging the grip handle right (or a double-click on it) hides the results panel completely.
+        self._side_splitter = GripSplitter(Qt.Horizontal)
         self._side_splitter.setObjectName("sideSplitter")
         self._side_splitter.setChildrenCollapsible(False)
         self._side_splitter.addWidget(left_pane)
@@ -434,28 +472,19 @@ class PushbroomScannerMainWindow(QMainWindow):
         self._side_splitter.setCollapsible(1, True)
         self._side_splitter.setStretchFactor(0, 1)           # extra width goes to the images
         self._side_splitter.setStretchFactor(1, 0)
-        self._side_splitter.setHandleWidth(8)
+        self._side_splitter.setHandleWidth(GRIP_WIDTH)
         self._side_splitter.splitterMoved.connect(lambda *_: self._sync_side_button())
-        self._side_width = None                    # analytics width before the last hide
+        self._side_splitter.handle_double_clicked.connect(lambda _index: self._side_button.toggle())
+        self._side_splitter.handle(1).setToolTip("Results panel: drag right or double-click to hide it, "
+                                                 "drag left or double-click to show it again")
+        self._side_width = None                    # results panel width before the last hide
 
         self._operation_page = QWidget()
         operation = QVBoxLayout(self._operation_page)
         operation.setContentsMargins(0, 0, 0, 0)
         operation.setSpacing(8)
-        heading = QHBoxLayout()
-        self._run_label = QLabel("Starting…")
-        self._run_label.setObjectName("operationState")
-        make_panel(self._run_label, accent='info')
-        self._context_label = QLabel("")
-        self._context_label.setObjectName("operationContext")
-        self._context_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        heading.addWidget(self._run_label)
-        heading.addWidget(self._context_label, stretch=1)
-        heading.addWidget(self._spectrum_button)
-        heading.addWidget(self._side_button)
-        operation.addLayout(heading)
-        self._units_warning.setWordWrap(True)
-        operation.addWidget(self._units_warning)
+        # Camera, model and input are in the top bar's status tiles (no heading row: more belt map);
+        # the input warning stays beside the step switches (Setup) and is the top bar's alert here.
         operation.addWidget(self._side_splitter, stretch=1)
         operation.addWidget(self.throughput_strip)
 
@@ -477,9 +506,23 @@ class PushbroomScannerMainWindow(QMainWindow):
         self._workspace.addTab(self._setup_page, "Setup && Calibration")
         self._workspace.addTab(diagnostic_scroll, "Diagnostics")
         self._workspace.currentChanged.connect(lambda _i: self._temperature_peek.close_peek())
+        # The pages are chosen in the top bar; Start / Stop and the system status live there too.
+        self._workspace.tabBar().hide()
+        self.top_bar = TopBar("HSI Conveyor Sorting")
+        self.top_bar.page_requested.connect(self._workspace.setCurrentIndex)
+        self._workspace.currentChanged.connect(self.top_bar.set_page)
+        self.top_bar.start_requested.connect(self._start_run)
+        self.top_bar.stop_requested.connect(self._stop_run)
+        self.top_bar.alert_clicked.connect(lambda: self._workspace.setCurrentWidget(self._setup_page))
+        self.top_bar.set_page(self._workspace.currentIndex())
+        self._input_alert = None                   # (title, detail, tooltip) from _update_units_warning
+        self._input_wrong = False
+        self._run_busy = False                     # Start / Stop in progress: both buttons wait
 
         main = QVBoxLayout()
         main.setContentsMargins(10, 10, 10, 10)
+        main.setSpacing(10)
+        main.addWidget(self.top_bar)
         main.addWidget(self._workspace)
         container = QWidget()
         container.setLayout(main)
@@ -535,7 +578,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         page.setContentsMargins(0, 0, 0, 0)
         self._sensor_splitter = GripSplitter(Qt.Vertical)
         self._sensor_splitter.setObjectName("sensorSplitter")
-        self._sensor_splitter.setHandleWidth(8)
+        self._sensor_splitter.setHandleWidth(GRIP_WIDTH)
         page.addWidget(self._sensor_splitter)
         top = QWidget()
         frame = QVBoxLayout(top)
@@ -1012,6 +1055,7 @@ class PushbroomScannerMainWindow(QMainWindow):
     _SIDE_LAYOUT_KEY = "operation_side_v2"
     _FOCUS_KEY = "focus_panel_visible"
     _COLORMAP_KEY = "value_colormap"
+    _LAST_MODEL_KEY = "last_model_path"           # the model file the operator chose last: the next start
     _SPECTRUM_KEY = "operation_spectrum_visible_v2"
 
     _SENSOR_LAYOUT_KEY = "sensor_splitter_v1"
@@ -1112,7 +1156,7 @@ class PushbroomScannerMainWindow(QMainWindow):
                 self._repaint_belt()
 
     def _set_side_visible(self, visible: bool) -> None:
-        """Hide / reopen the analytics panel; its width goes to / comes from the images."""
+        """Hide / reopen the results panel; its width goes to / comes from the images."""
         main, side = self._side_splitter.sizes()
         if visible and side == 0:
             width = self._side_width or max(self._side_tabs.minimumWidth(), (main + side) // 4)
@@ -1152,7 +1196,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         if total == 0 or width == 0:                # not laid out yet: try again shortly
             QTimer.singleShot(50, lambda: self._finish_layout(restored, side_restored))
             return
-        if not side_restored:                       # analytics panel a quarter of the width
+        if not side_restored:                       # results panel a quarter of the width
             side = max(self._side_tabs.minimumWidth(), width // 4)
             self._side_splitter.setSizes([width - side, side])
         self._sync_side_button()
@@ -1534,6 +1578,138 @@ class PushbroomScannerMainWindow(QMainWindow):
             self._units_warning.setToolTip(
                 f"{classifier.path}: input units {classifier.input_units} ({source}).\n"
                 "Speed measurements stay valid; the classes are not meaningful.")
+        self._show_model_input(classifier.input_units, reflectance, wrong, placeholder)
+
+    def _show_model_input(self, units: str, reflectance: bool, wrong: bool, placeholder: bool) -> None:
+        """Model input tile and alert of the top bar (the step warning keeps the full text)."""
+        given = 'Reflectance' if reflectance else 'Counts'
+        tip = self._units_warning.toolTip() if (wrong or placeholder) else ''
+        self._input_wrong = wrong
+        if wrong:
+            self.top_bar.model_input.set_state('Mismatch', 'warn', info=tip)
+            self._input_alert = ('Model input mismatch',
+                                 f"Expected: {units.capitalize()}  ·  Received: {given}", tip)
+        elif placeholder:
+            self.top_bar.model_input.set_state('Placeholder', 'warn', info=tip)
+            self._input_alert = ('Placeholder reflectance', 'Calibrate with a white reference', tip)
+        else:
+            self.top_bar.model_input.set_state(given, 'ok', f"The model gets {self._input_text()}"
+                                               + ('' if units == 'any' else f" (trained on {units})"))
+            self._input_alert = None
+
+    def _update_top_bar(self, s, stalled: bool, source_name: str = '') -> None:
+        """Start/Stop, the status tiles and the alert of the top bar from one snapshot.
+
+        The tiles carry what the heading row used to: the camera model (Camera), the model file
+        (Inference) and the model input (Model input); rates are in the throughput strip below."""
+        bar = self.top_bar
+        running = s.state in ('starting', 'running')
+        if not self._run_busy:
+            bar.set_running(running)
+        # No separate source / run tile: the Camera tile names the source (the camera model with a camera
+        # icon, or the file being played with a file icon) and its state; Start / Stop show whether it
+        # runs, Composition the batch time.
+        live = s.source_kind == 'camera'
+        meta = getattr(self._pipeline.sources[0], 'metadata', None) or {}
+        camera, serial = meta.get('camera_model'), meta.get('camera_serial')
+        if live:
+            bar.camera.set_caption(str(camera or 'Camera'), CAMERA_ICON)
+        else:
+            bar.camera.set_caption(source_name or 'File playback', SOURCE_FILE)
+        classifier = self._pipeline.classifier
+        path = Path(str(getattr(classifier, 'path', 'model')))
+        target = getattr(classifier, 'target', None)
+        bar.inference.set_caption(path.stem)
+        if s.error:
+            bar.camera.set_state('Error', 'error', s.error)
+        elif s.state == 'starting':
+            bar.camera.set_state('Starting…', 'info')
+        elif not running:
+            bar.camera.set_state('Finished' if s.state == 'finished' else 'Stopped', 'idle')
+        elif stalled:
+            bar.camera.set_state('No frames', 'warn', 'The camera delivered no frame in the last second')
+        else:
+            bar.camera.set_state('Acquiring' if live else 'Playing', 'ok')
+        if s.error:
+            bar.inference.set_state('Error', 'error', s.error)
+        elif not running:
+            bar.inference.set_state('Idle', 'idle')
+        elif self._input_wrong:
+            bar.inference.set_state('Check input', 'warn', 'Running, but the model gets other units than it was '
+                                                           'trained on: the classes are not meaningful')
+        else:
+            bar.inference.set_state('Running', 'ok')
+        self._top_bar_details(s, live, source_name, camera, serial, path)
+        if s.error:
+            bar.alert.show_alert('Pipeline error', s.error, 'error', s.error)
+        elif stalled:
+            bar.alert.show_alert('No frames from the camera', 'Check the camera, its cable and trigger', 'warn')
+        elif self._input_alert is not None:
+            title, detail, tip = self._input_alert
+            bar.alert.show_alert(title, detail, 'warn', tip)
+        elif classifier is not None and classifier is getattr(self._pipeline, 'model_substitute', None):
+            # model.path was deleted: another model runs until the operator picks one
+            bar.alert.show_alert('Default model missing', f"Running {path.name} instead", 'warn',
+                                 self._pipeline.model_note)
+        else:
+            bar.alert.clear()
+
+    def _top_bar_details(self, s, live: bool, source_name: str, camera, serial, model_path) -> None:
+        """Rows of the status tiles' info peeks (what used to be tooltips, and more)."""
+        bar = self.top_bar
+        if live:
+            acq = getattr(self.config, 'acquisition', None)
+            bar.camera.set_details([
+                ('Model', camera), ('Serial', serial),
+                ('Frame rate', f"{s.camera_fps:,.1f} fps"),
+                ('Exposure', f"{acq.exposure_ms:g} ms" if getattr(acq, 'exposure_ms', None) else None),
+                ('Gain', f"{acq.gain:g}" if getattr(acq, 'gain', None) is not None else None),
+                ('Lost lines', f"{s.lines_lost:,}")])
+        else:
+            src = self._pipeline.sources[0]
+            _, index, n_frames, cycle = s.position
+            bar.camera.set_details([
+                ('File', source_name), ('Path', getattr(src, 'path', '')),
+                ('Position', f"frame {index + 1:,} of {n_frames:,} · cycle {cycle}"),
+                ('Line rate', 'max' if s.target_fps == 0 else f"{s.target_fps:g} lines/s"),
+                ('Lost lines', f"{s.lines_lost:,}")])
+        classifier = self._pipeline.classifier
+        target = getattr(classifier, 'target', None)
+        bar.inference.set_details([
+            ('Model', model_path.name), ('Path', str(model_path)),
+            ('Task', f"regression · predicts {target.label}" if target is not None else 'classification'),
+            ('Backend', s.backend),
+            ('Processed', f"{s.processed_fps:,.1f} lines/s"),
+            ('Latency', f"p50 {s.latency_ms['p50']:.1f} ms · p99 {s.latency_ms['p99']:.1f} ms")])
+        units = getattr(classifier, 'input_units', 'any')
+        declared = getattr(classifier, 'input_units_declared', False)
+        bar.model_input.set_details([
+            ('Trained on', f"{units} ({'declared in the model' if declared else 'assumed: not declared'})"),
+            ('Receives', self._input_text())])
+
+    def _stop_run(self) -> None:
+        """Stop button: end scanning and release the camera; the window and its counts stay."""
+        self._run_busy = True
+        self.top_bar.set_running(None)
+        self._status_label.setText("Stopping…")
+        QApplication.processEvents()
+        try:
+            if not self._pipeline.stop():
+                QMessageBox.warning(self, "Stop", "Still busy: " + ', '.join(self._pipeline.busy_threads())
+                                    + ".\nWait a moment and press Start or Stop again.")
+            logger.info("Scanning stopped by the operator")
+        finally:
+            self._run_busy = False
+
+    def _start_run(self) -> None:
+        """Start button: build the pipeline again with the current settings and start it (a new batch)."""
+        self._run_busy = True
+        self.top_bar.set_running(None)
+        try:
+            if self._restart_pipeline(self.config, "Starting…"):
+                logger.info("Scanning started by the operator")
+        finally:
+            self._run_busy = False
 
     # --------------------------------------------------------------------------- models ---
 
@@ -1634,6 +1810,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         # not a file, so the restart goes back to the last model file
         if not entry.session:
             self.config = replace(self.config, model=replace(self.config.model, path=str(entry.path)))
+            self._settings().setValue(self._LAST_MODEL_KEY, str(Path(entry.path).resolve()))
         self._select_current_model()
         self._update_units_warning()
         self._info_label.setText(self._plan_text())
@@ -1676,29 +1853,62 @@ class PushbroomScannerMainWindow(QMainWindow):
     def _regression_display_range(self, model) -> tuple:
         return self._display_ranges.get(str(model.path), tuple(model.target.display_range))
 
+    _THRESHOLDS_KEY = "regression_thresholds"     # JSON: model path -> [enabled, lower, upper, map by range]
+
+    def _saved_thresholds(self) -> dict:
+        """The sorting thresholds the operator set, per regression model (kept between runs)."""
+        try:
+            saved = json.loads(str(self._settings().value(self._THRESHOLDS_KEY, '') or '{}'))
+        except ValueError:
+            return {}
+        return {str(k): v for k, v in saved.items() if isinstance(v, list) and len(v) == 4} \
+            if isinstance(saved, dict) else {}
+
+    def _on_threshold_changed(self, threshold) -> None:
+        """Sorting threshold edited: remembered for this model; a map coloured by range recolours."""
+        model = self._regression
+        if model is None:
+            return
+        enabled, lower, upper, map_on = threshold
+        saved = self._saved_thresholds()
+        saved[str(model.path)] = [bool(enabled), float(lower), float(upper), bool(map_on)]
+        self._settings().setValue(self._THRESHOLDS_KEY, json.dumps(saved))
+        self._lut = self._regression_lut(model)
+        self._repaint_belt()
+
+    def _regression_lut(self, model):
+        """The belt-map LUT of a regression model: its values on the colour map, or the three
+        sorting-range colours (no colour bar then: the threshold's legend explains them)."""
+        enabled, lower, upper, map_on = self.regression_panel.threshold()
+        by_range = enabled and map_on
+        self.color_bar.setVisible(not by_range)
+        if by_range:
+            return threshold_lut(model.value_range, lower, upper)
+        return value_lut(model.value_range, self._regression_display_range(model), cmap=self._cmap)
+
     def _show_regression_model(self, model) -> None:
         """A regression model (``task == 'regression'``): value colours, colour bar, the Prediction tab."""
         self._regression = model
         display = self._regression_display_range(model)
-        self._lut = value_lut(model.value_range, display, cmap=self._cmap)
         self.color_bar.set_colormap(self._cmap)
         self.regression_panel.set_colormap(self._cmap)
         self.color_bar.set_scale(model.target.label, display, model.value_range)
         self.color_bar.setVisible(True)
         self.regression_panel.setup(model.target, model.value_range, display, model.object_min_mean)
+        saved = self._saved_thresholds().get(str(model.path))
+        if saved is not None:                         # this model's sorting threshold of an earlier run
+            self.regression_panel.set_threshold(*saved)
+        self._lut = self._regression_lut(model)
         self.regression_panel.add_section(self.model_selector)       # the model tiles stay at hand
         tabs = self._side_tabs
         index = tabs.indexOf(self.regression_panel)
         name = model.target.name
         tabs.setTabText(index, f"{name[:1].upper()}{name[1:]}")
-        tabs.setTabVisible(index, True)
+        for page in self._regression_pages():
+            tabs.setTabVisible(tabs.indexOf(page), True)
         for widget in (self.composition_widget, self.class_legend_widget):
             tabs.setTabVisible(tabs.indexOf(widget), False)
         tabs.setCurrentWidget(self.regression_panel)
-        self._canvas_label.setToolTip(f"Belt map at true proportions: predicted {model.target.label} per pixel "
-                                      "(colour bar above; black = no object; magenta = lines lost to overrun). "
-                                      "New lines enter the RAW zone on the right (grey) and continue into the "
-                                      "PREDICTED zone")
         self._show_training_spectra(model)
         self._apply_background_model(model)          # also after a pipeline restart (sensor settings)
 
@@ -1713,14 +1923,17 @@ class PushbroomScannerMainWindow(QMainWindow):
         current = tabs.currentWidget()
         for widget in (self.composition_widget, self.class_legend_widget):
             tabs.setTabVisible(tabs.indexOf(widget), True)
-        tabs.setTabVisible(tabs.indexOf(self.regression_panel), False)
+        for page in self._regression_pages():
+            tabs.setTabVisible(tabs.indexOf(page), False)
         self.class_legend_widget.add_section(self.model_selector)
         if current is self.regression_panel:
             tabs.setCurrentWidget(self.composition_widget)
-        self._canvas_label.setToolTip("Belt map at true proportions (display.line_aspect, canvas_line_stride); "
-                                      "the belt moves right to left: new lines enter the RAW zone on the right "
-                                      "(grey: what the model receives, before classification) and continue "
-                                      "into the CLASSIFIED zone (class colours); magenta = lines lost to overrun")
+        elif current is self.regression_panel.settings_page:       # the model tiles' tab: Materials
+            tabs.setCurrentWidget(self.class_legend_widget)
+
+    def _regression_pages(self) -> tuple:
+        """The side tabs of a regression model: result, then map & model (with the model tiles)."""
+        return self.regression_panel, self.regression_panel.settings_page
 
     def _on_display_range_changed(self, lo: float, hi: float) -> None:
         """New colour range: the whole map recolours (it holds value codes)."""
@@ -1728,7 +1941,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         if model is None or not hi > lo:
             return
         self._display_ranges[str(model.path)] = (float(lo), float(hi))
-        self._lut = value_lut(model.value_range, (lo, hi), cmap=self._cmap)
+        self._lut = self._regression_lut(model)
         self.color_bar.set_scale(model.target.label, (lo, hi), model.value_range)
         self._repaint_belt()
 
@@ -1789,7 +2002,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         model = self._regression
         if model is None:
             return
-        self._lut = value_lut(model.value_range, self._regression_display_range(model), cmap=cmap)
+        self._lut = self._regression_lut(model)
         self._show_training_spectra(model)
         self._repaint_belt()
 
@@ -1886,8 +2099,23 @@ class PushbroomScannerMainWindow(QMainWindow):
         # starts from zero even when the batch is already as long again by the next refresh.
         self._prev_counts = np.zeros(256, np.int64)
         self._prev_counted_lines = 0
+        # ELAPSED TIME of the batch: scanning seconds since the reset, added up while running only
+        self._batch_seconds = 0.0
+        self._batch_mark = None                    # snapshot elapsed_s at the previous refresh
+
+    def _paint_side_tabs(self) -> None:
+        """Side tab icons: accent on the chosen tab, muted on the others."""
+        tokens = QApplication.instance().property('theme_tokens') or {}
+        tabs = self._side_tabs
+        for index in range(tabs.count()):
+            colour = tokens.get('accent' if index == tabs.currentIndex() else 'text_muted', 'gray')
+            tabs.setTabIcon(index, fa_icon(self._side_icons.get(tabs.widget(index), ''), colour))
 
     def _refresh_gui_slot(self) -> None:
+        with _nv.nvtx_range('gui_tick'):              # NVTX (Diagnostics > Advanced Profiling)
+            self._refresh_gui()
+
+    def _refresh_gui(self) -> None:
         columns, step = self._canvas_columns(), self._belt_step()
         # The raw zone shows lines not yet classified on screen; once the stream has ended (a file
         # played to its end, a stopped camera) no line will move on, so every line is shown classified
@@ -1913,6 +2141,14 @@ class PushbroomScannerMainWindow(QMainWindow):
 
         self._last_snapshot = s
         self._record_temperature(s)
+        if s.state == 'running':
+            if self._batch_mark is not None and s.elapsed_s >= self._batch_mark:
+                self._batch_seconds += s.elapsed_s - self._batch_mark
+            self._batch_mark = s.elapsed_s
+        else:
+            self._batch_mark = None
+        if legend_due:
+            self.composition_widget.set_elapsed(self._batch_seconds)
         if self._tick % max(1, round(hz / 2)) == 0 and self.pipeline_view.isVisible():
             self._refresh_pipeline_view()                  # 2 Hz, only on the Setup tab
         if s.raw_frame is not None and not self._preview_collapsed():
@@ -1923,7 +2159,8 @@ class PushbroomScannerMainWindow(QMainWindow):
         if s.canvas.shape[1] > 0:
             self._belt = {'canvas': s.canvas, 'raw': s.raw_canvas, 'lines': s.canvas_lines, 'step': step,
                           'values': getattr(s, 'value_canvas', None)}
-            self._show_belt(s.canvas, s.raw_canvas, step[1])
+            with _nv.nvtx_range('gui_render'):
+                self._show_belt(s.canvas, s.raw_canvas, step[1])
 
         regression = getattr(s, 'task', 'classification') == 'regression' and self._regression is not None
         if legend_due and regression:
@@ -1937,7 +2174,8 @@ class PushbroomScannerMainWindow(QMainWindow):
             self._prev_counts, self._prev_counted_lines = s.counts, s.counted_lines
             self.class_legend_widget.update_counts(recent, s.counts, s.counted_lines)
         if charts_due and self.performance_panel.isVisible():
-            self.performance_panel.update_snapshot(s)
+            with _nv.nvtx_range('gui_charts'):
+                self.performance_panel.update_snapshot(s)
 
         name, index, n_frames, cycle = s.position
         total = s.frames_delivered + s.lines_lost
@@ -1964,30 +2202,26 @@ class PushbroomScannerMainWindow(QMainWindow):
         text = (f"{state} | {where} | "
                 f"line rate {target}/s{mm} | camera {s.camera_fps:,.0f}/s · processed {s.processed_fps:,.0f}/s\n"
                 f"lines {s.lines_processed:,} · lost {s.lines_lost:,} ({lost_pct:.2f}%{lost_detail}) · "
-                f"buffers {s.buffers_in_use}/{s.buffer_frames} · latency p50 {s.latency_ms['p50']:.2f} "
+                f"buffers {s.buffers_in_use}/{s.buffer_frames} · backlog {getattr(s, 'backlog', 0)} · "
+                f"latency ({s.line_clock} clock) p50 {s.latency_ms['p50']:.2f} "
                 f"p99 {s.latency_ms['p99']:.2f} max {s.latency_ms['max']:.1f} ms · "
                 f"{s.backend} {stage_total:.2f} ms/line/worker")
         if s.error:
             text += f"\nERROR: {s.error}"
         self._status_label.setText(text)
-        run_text = ('ERROR' if s.error else 'NO FRAMES' if stalled else state)
-        source_text = 'LIVE CAMERA' if s.source_kind == 'camera' else 'PLAYBACK'
-        self._run_label.setText(f"{run_text} · {source_text}")
-        model_name = Path(str(getattr(self._pipeline.classifier, 'path', 'model'))).name
-        target = getattr(self._pipeline.classifier, 'target', None)
-        if target is not None:
-            model_name += f" (predicts {target.label})"
-        context = f"{name}  ·  Model: {model_name}  ·  Input: {self._input_text()}"
-        if s.error:
-            context = f"{s.error}  ·  {context}"
-        self._context_label.setText(context)
-        self._context_label.setToolTip(context)
-        set_accent(self._run_label, 'error' if s.error else 'warn' if s.lines_lost or stalled else 'ok')
+        self._update_top_bar(s, stalled, name)
         note = f" — {s.backend_note}" if s.backend_note else ""
         engine = getattr(s, 'regression_engine', '')
         engine_note = getattr(s, 'regression_engine_note', '')
         if engine:
             note += f" · regression on {engine}" + (f" — {engine_note}" if engine_note else "")
+        classifier_engine = getattr(s, 'classifier_engine', '')
+        classifier_note = getattr(s, 'classifier_engine_note', '')
+        if classifier_engine:
+            note += f" · classifier on {classifier_engine}" + (f" — {classifier_note}" if classifier_note else "")
+            engine_note = engine_note or classifier_note
+        if getattr(s, 'gpu_line', ''):
+            note += f" · line {s.gpu_line}"
         self._backend_label.setText(
             f"running: {s.backend}  (requested {s.requested_backend}){note}")
         set_accent(self._backend_label, 'warn' if s.backend_note or engine_note else 'ok')
@@ -2070,7 +2304,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         zone = self._raw_zone_columns(needed)
         pixmap = self._canvas_label.pixmap()
         marks = self._spectrum_marks()
-        if (zone == 0 and not marks) or pixmap is None or pixmap.isNull():
+        if pixmap is None or pixmap.isNull():
             return
         tokens = QApplication.instance().property('theme_tokens')
         pixmap = pixmap.copy()
@@ -2081,21 +2315,28 @@ class PushbroomScannerMainWindow(QMainWindow):
         font.setBold(True)
         painter.setFont(font)
         metrics = painter.fontMetrics()
-        if zone:
-            x = int(round(w * (needed - zone) / needed))
-            painter.setPen(QPen(QColor(tokens['accent']), 2, Qt.DashLine))
-            painter.drawLine(x, 0, x, h)
-            done = (f"◀ PREDICTED  ({self._regression.target.name})" if self._regression is not None
-                    else "◀ CLASSIFIED  (inference zone)")
-            before = "RAW  (before prediction)" if self._regression is not None else "RAW  (before classification)"
-            for text, left in ((done, 6), (before, x + 6)):
-                box = metrics.boundingRect(text).adjusted(-5, -2, 5, 2)
-                box.moveTo(left, 6)
-                painter.fillRect(box, QColor(tokens['image_overlay']))   # #AARRGGBB
-                painter.setPen(QColor(tokens['image_overlay_text']))
-                painter.drawText(box, Qt.AlignCenter, text)
-        # clicked pixels (spectrum preview): they travel with the belt until they leave the map
         painter.setRenderHint(QPainter.Antialiasing)
+        x = int(round(w * (needed - zone) / needed)) if zone else w
+        if zone:
+            # INPUT | OUTPUT: a thin divider, one bold caption on a dark box per zone
+            painter.setPen(QPen(QColor(tokens['belt_divider']), 1))
+            painter.drawLine(x, 0, x, h)
+            caption = QFont(font)
+            caption.setPointSize(11)
+            painter.setFont(caption)
+            big = painter.fontMetrics()
+            output = "OUTPUT" if self._regression is None else f"OUTPUT · {self._regression.target.name}"
+            for text, left in ((output, 8), ("INPUT", x + 8)):
+                box = big.boundingRect(text).adjusted(-10, -5, 10, 5)
+                box.moveTo(left, 8)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(tokens['belt_caption_bg']))
+                painter.drawRoundedRect(box, 4, 4)
+                painter.setPen(QColor(tokens['belt_caption_text']))
+                painter.drawText(box, Qt.AlignCenter, text)
+            painter.setFont(font)
+        self._draw_belt_direction(painter, w, h)
+        # clicked pixels (spectrum preview): they travel with the belt until they leave the map
         for point, fx, fy in marks:
             cx, cy = fx * w, fy * h
             painter.setBrush(Qt.NoBrush)
@@ -2112,6 +2353,23 @@ class PushbroomScannerMainWindow(QMainWindow):
             painter.drawText(box, Qt.AlignCenter, text)
         painter.end()
         self._canvas_label.setPixmap(pixmap)
+
+    @staticmethod
+    def _draw_belt_direction(painter: QPainter, w: int, h: int) -> None:
+        """Guideline along the bottom of the belt map: an arrow pointing the way the belt moves
+        (right to left), with a dark halo so it shows on any class colour (theme belt_guide*)."""
+        tokens = QApplication.instance().property('theme_tokens')
+        y = h - max(10, round(h * 0.075))
+        left, right = 0.05 * w, w - 0.06 * w
+        head = max(8.0, min(14.0, h * 0.04))
+        path = [((right, y), (left, y)), ((left, y), (left + head, y - head * 0.6)),
+                ((left, y), (left + head, y + head * 0.6))]
+        for colour, width in ((tokens['belt_guide_halo'], 4.0), (tokens['belt_guide'], 1.5)):
+            pen = QPen(QColor(colour), width)
+            pen.setCapStyle(Qt.RoundCap)
+            painter.setPen(pen)
+            for (x0, y0), (x1, y1) in path:
+                painter.drawLine(QPointF(x0, y0), QPointF(x1, y1))
 
     def _repaint_belt(self) -> None:
         """Draw the belt map again from the last snapshot (marks added or cleared)."""
@@ -2539,11 +2797,11 @@ class PushbroomScannerMainWindow(QMainWindow):
             except Exception as exc:
                 QMessageBox.warning(self, "Sensor", f"Settings not saved to the config file:\n{exc}")
 
-    def _restart_pipeline(self, config) -> bool:
+    def _restart_pipeline(self, config, message: str = "Restarting with the new sensor settings…") -> bool:
         """Stop the pipeline (closes the camera) and build it again with ``config``."""
         self._gui_timer.stop()
         old_config = self.config
-        self._status_label.setText("Restarting with the new sensor settings…")
+        self._status_label.setText(message)
         QApplication.processEvents()
         if not self._pipeline.stop():
             QMessageBox.warning(self, "Sensor", "The pipeline did not stop (camera busy); try again.")

@@ -159,8 +159,11 @@ class DeviceArray(np.ndarray):
         self[...] = array
 
 
-def _device(array):
-    return np.array(array, copy=True).view(DeviceArray)
+def _device(array, dtype=None):
+    """``cupy.asarray``: a device array as it is (cast if ``dtype`` differs), a host array copied."""
+    if isinstance(array, DeviceArray):
+        return array if dtype is None or array.dtype == dtype else array.astype(dtype)
+    return np.array(array, dtype=dtype, copy=True).view(DeviceArray)
 
 
 def _remap16(src, dst, xy, frac, weights, n, width, height, taps, vtaps, inverted, identity):
@@ -279,8 +282,20 @@ def fake_cupy():
         zeros=lambda shape, dtype: np.zeros(shape, dtype).view(DeviceArray),
         ones=lambda shape, dtype: np.ones(shape, dtype).view(DeviceArray),
         asarray=_device,
-        maximum=np.maximum, subtract=np.subtract, where=np.where, rint=np.rint,
+        ascontiguousarray=lambda a, dtype=None: np.ascontiguousarray(a, dtype=dtype).view(DeviceArray),
+        maximum=_on_device(np.maximum), subtract=_on_device(np.subtract), where=_on_device(np.where),
+        rint=_on_device(np.rint), divide=_on_device(np.divide), multiply=_on_device(np.multiply),
+        concatenate=_on_device(np.concatenate),
         # array calls of regression_engines.CupyEngine
-        sqrt=np.sqrt, isfinite=np.isfinite,
+        sqrt=_on_device(np.sqrt), isfinite=_on_device(np.isfinite),
         stack=lambda arrays: np.stack(arrays).view(DeviceArray),
+        uint8=np.uint8, bool_=np.bool_, intp=np.intp,
     )
+
+
+def _on_device(fn):
+    """A NumPy call whose result is a device array, as CuPy's is (``.get()`` works on it)."""
+    def run(*args, **kwargs):
+        out = fn(*args, **kwargs)
+        return out.view(DeviceArray) if isinstance(out, np.ndarray) else out
+    return run

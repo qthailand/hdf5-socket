@@ -212,3 +212,53 @@ def colour_hex(value: float, display_range: tuple, cmap: str = DEFAULT_COLORMAP)
     lo, hi = float(display_range[0]), float(display_range[1])
     r, g, b = colormap((value - lo) / max(hi - lo, 1e-12), cmap)
     return f"#{int(r):02X}{int(g):02X}{int(b):02X}"
+
+
+# ---------------------------------------------------------------------- sorting threshold ---
+
+#: verdicts of a value against a sorting threshold, with their colours (map, donut, legend): in
+#: range green, above amber, below red
+VERDICTS = ('below', 'in', 'above')
+VERDICT_COLOURS = {'below': (208, 91, 91), 'in': (42, 154, 108), 'above': (224, 160, 48)}
+
+
+def verdict(value: float, lower: float, upper: float) -> str:
+    """``'below'`` / ``'in'`` / ``'above'`` of ``value`` against the acceptable range
+    ``lower <= value <= upper`` (both limits accepted); ``''`` for no value."""
+    if value is None or not np.isfinite(value):
+        return ''
+    return 'below' if value < lower else 'above' if value > upper else 'in'
+
+
+def range_shares(counts, value_range: tuple, lower: float, upper: float) -> tuple:
+    """``(below, in, above)`` fractions of the object pixels a code histogram counts.
+
+    A code covers a bin of ``(hi - lo) / (LEVELS - 1)`` around its value; a limit inside a bin
+    splits its pixels in proportion, as :func:`histogram_quantiles` reads quantiles. ``(nan,)*3``
+    when nothing is counted yet.
+    """
+    hist = np.asarray(counts[:LEVELS], np.float64) if counts is not None else np.zeros(LEVELS)
+    total = hist.sum()
+    if total <= 0:
+        return (np.nan, np.nan, np.nan)
+    lo, hi = float(value_range[0]), float(value_range[1])
+    step = (hi - lo) / (LEVELS - 1)
+    left = lo + (np.arange(LEVELS) - 0.5) * step                     # bin edges around the code values
+
+    def below(x: float) -> float:
+        return float((hist * np.clip((x - left) / step, 0.0, 1.0)).sum())
+
+    under, over = below(float(lower)), total - below(float(upper))
+    under, over = min(under, total), max(over, 0.0)
+    return (under / total, max(total - under - over, 0.0) / total, over / total)
+
+
+def threshold_lut(value_range: tuple, lower: float, upper: float, background=(0, 0, 0),
+                  lost=(255, 0, 255)) -> np.ndarray:
+    """``(256, 3)`` belt-map LUT colouring each code by its :func:`verdict` (the code's value)."""
+    lut = np.zeros((256, 3), np.uint8)
+    for code, value in enumerate(code_values(value_range)):
+        lut[code] = VERDICT_COLOURS[verdict(value, lower, upper)]
+    lut[BACKGROUND_CODE] = background
+    lut[LOST_CODE] = lost
+    return lut
