@@ -2389,6 +2389,28 @@ class HsiRegressor(_HsiPackageBase):
         return (getattr(runtime, 'name', '') == 'cupy_cuda' and not self._indices and not self._l2
                 and not isinstance(columns, Resampled))
 
+    def predict_values_device(self, binned, columns, runtime=None):
+        """:meth:`predict_values` of a line on the device, the results left there: ``(values (n,)
+        float32, NaN off objects; object (n,) bool)`` CuPy arrays, so that the pipeline downloads them
+        with the rest of the line at once. ``None`` when it cannot run so (see :meth:`accepts_device`;
+        an MLP's first line on a runtime; a GPU failure): then :meth:`predict_values`."""
+        if runtime is None or not hasattr(binned, 'get') or not self.accepts_device(columns, runtime):
+            return None
+        binned, columns = self._inputs(binned, columns)
+        if self._net is not None:
+            out = runtime.predict_net_device(binned, columns, self._net)
+        else:
+            out = runtime.predict_device(binned, columns, self._weights64, self._bias, self._snv)
+        if out is None:
+            return None
+        values, means, valid = out
+        threshold = self.object_min_mean
+        if threshold is not None:
+            cp = runtime.engine._cp
+            valid = valid & (means >= threshold)
+            values = cp.where(valid, values, np.float32(np.nan))
+        return values, valid
+
     def predict_values(self, binned, columns, runtime=None) -> tuple[np.ndarray, np.ndarray]:
         """``(values (n,) float32, object (n,) bool)`` of one ``(slit, n_bins)`` frame; NaN off objects.
         The frame may be on the device (a CuPy array) when :meth:`accepts_device` says so."""

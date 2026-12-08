@@ -259,6 +259,9 @@ class Snapshot:
     position: tuple                  # (source name, frame index, n frames, cycle); live: n frames = 0
     source_kind: str = 'file'        # file | camera
     lines_lost_camera: int = 0       # live: part of lines_lost the camera/link lost (never delivered)
+    device_lines: int = 0            # lines that ran the GPU device line (gpu_line) since the start
+    host_lines: int = 0              # lines on the host path (no CuPy backend, or the device line declined)
+    device_declined: str = ''        # why the newest declined line left the device line ('' = none)
     grab_timeouts: int = 0           # live: reads that returned no frame within live.read_timeout_ms
     line_clock: str = 'schedule'     # sensor time = file: 'schedule'; live: 'camera' timestamps or 'arrival'
     raw_lines: np.ndarray | None = None   # line number of each raw_canvas column (-1 = none yet)
@@ -594,6 +597,9 @@ class Pipeline:
         self._ring_note = 'frames uploaded'      # how CuPy gets the frames (kept after stop)
         self._device_steps: list = [None] * self._n_workers
         self._device_line = [False] * self._n_workers
+        self._lines_device = [0] * self._n_workers      # per worker: lines on the device line / host path
+        self._lines_host = [0] * self._n_workers
+        self._declined = ''                              # why the device line last declined a line
         self._reg_requested = str(getattr(config.model, 'regression_engine', 'auto'))
         self._reg_generation = 0
         self._position = (sources[0].name, 0, sources[0].n_frames, 0)
@@ -1251,6 +1257,8 @@ class Pipeline:
                 raw_frame=self._raw_frame, position=self._position,
                 source_kind='file' if self.camera is None else 'camera',
                 lines_lost_camera=self._lost_camera, grab_timeouts=self._grab_timeouts,
+                device_lines=sum(self._lines_device), host_lines=sum(self._lines_host),
+                device_declined=self._declined,
                 line_clock=self._line_clock, raw_lines=raw_lines,
                 canvas_lines=self._canvas_lines[columns[offsets]],
                 calibration_lines=0 if self._cal_ids is None else int((self._cal_ids >= 0).sum()),
@@ -1640,6 +1648,10 @@ class Pipeline:
                 if runtime is not None and self._cal_ring is None:
                     done = self._device_job(k, runtime, plan, on, lines, job, prof)
                 self._device_line[k] = done is not None
+                if done is not None:
+                    self._lines_device[k] += len(lines)
+                else:
+                    self._lines_host[k] += len(lines)
                 if done is None:
                     done = self._host_job(k, runtime, plan, on, lines, job, prof)
                 for _line in lines:                                  # stage times per line, as 'total'
@@ -1740,8 +1752,13 @@ class Pipeline:
         regression = getattr(classifier, 'task', 'classification') == 'regression'
         accepts = getattr(classifier, 'accepts_device', None)
         if accepts is None or not (accepts(cols, self._reg_runtimes[k]) if regression else accepts(cols)):
+            self._declined = f"model {os.path.basename(str(getattr(classifier, 'path', '')))} not on CUDA here"
             return None
         if background is not None and not background.accepts_device(job.source):
+            from inference_engine import Resampled
+            self._declined = (f"background model {os.path.basename(str(background.path))} not on CUDA "
+                              f"({getattr(background.classifier, 'engine', '?')}"
+                              f"{', resampled bands' if isinstance(background.columns[job.source], Resampled) else ''})")
             return None
         steps = self._device_steps[k]
         if steps is None or steps.cp is not cp:
@@ -1772,17 +1789,40 @@ class Pipeline:
         values = valid = None
         in_model = _nv.push('model')
         if regression:
-            values, valid = classifier.predict_values(x, cols, self._reg_runtimes[k])
-            if background is not None:
-                objects = background.objects_device(x, job.source)
-                if objects is None:
-                    _nv.pop(in_model)
-                    return None
-                objects = objects.get()
-                valid &= objects
-                values[~objects] = np.nan
+            on_device = getattr(classifier, 'predict_values_device', None)
+            device = on_device(x, cols, self._reg_runtimes[k]) if on_device is not None else None
+            if device is not None:
+                # values, objects (with the background model's) and brightness stay on the device:
+                # one download per line, as a classification model's (each .get() waits for the
+                # GPU work of every worker queued before it)
+                values, valid = device
+                if background is not None:
+                    objects = background.objects_device(x, job.source)
+                    if objects is None:
+                        _nv.pop(in_model)
+                        return None
+                    valid = valid & objects
+                    values = cp.where(objects, values, np.float32(np.nan))
+                n = int(x.shape[0])
+                out = cp.concatenate([values.astype(cp.float32), valid.astype(cp.float32),
+                                      x.mean(axis=1, dtype=cp.float32)])
+                with _nv.nvtx_range('gpu_download', 'model_download'):
+                    t_get = time.perf_counter()
+                    out = out.get()
+                    prof._record('gpu_download', (time.perf_counter() - t_get) * 1000.0)
+                values, valid, intensity = out[:n].copy(), out[n:2 * n] > 0.5, out[2 * n:]
+            else:      # the regression comes down by itself (an MLP's first line on this worker)
+                values, valid = classifier.predict_values(x, cols, self._reg_runtimes[k])
+                if background is not None:
+                    objects = background.objects_device(x, job.source)
+                    if objects is None:
+                        _nv.pop(in_model)
+                        return None
+                    objects = objects.get()
+                    valid &= objects
+                    values[~objects] = np.nan
+                intensity = x.mean(axis=1, dtype=cp.float32).get()
             ids = classifier.encode(values, valid)
-            intensity = x.mean(axis=1, dtype=cp.float32).get()
             _nv.pop(in_model)
         else:
             ids = classifier.predict_device(x, cols)

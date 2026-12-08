@@ -81,6 +81,7 @@ def run_one(args, cfg: dict, models: list[str], out_dir: Path, gpu_path) -> dict
     label = _label(cfg)
     plan = {'models': models, 'steady_s': args.steady_s, 'switch_window_s': args.switch_window_s,
             'settle_timeout_s': args.settle_timeout, 'warmup_timeout_s': 300.0, 'tab': 0,
+            'background': args.background,
             'maximize': not args.no_maximize}
     plan_path = out_dir / f'{label}.plan.json'
     plan_path.write_text(json.dumps(plan, indent=2), encoding='utf-8')
@@ -177,6 +178,10 @@ def _path_issues(backend: str, result: dict) -> list[str]:
         if not w:
             continue
         pre = str(w.get('backend') or '')
+        share = w.get('device_share')
+        if backend == 'gpu' and (share is None or share < 0.99):
+            issues.append(f"{name}: device line on {0 if share is None else share:.0%} of the lines"
+                          + (f" ({w['device_declined']})" if w.get('device_declined') else ''))
         if want['corrections.backend'] not in pre:
             issues.append(f"{name}: preprocessing {pre} (asked {want['corrections.backend']})"
                           + (f": {w['backend_note']}" if w.get('backend_note') else ''))
@@ -247,6 +252,9 @@ def _row(r: dict) -> dict:
                   'jitter_p99_p50', 'jitter_line_to_line', 'queue_max', 'backlog_max', 'buffers_max',
                   'buffers_growth'):
             row[f'{k}_{tag}'] = w.get(k)
+    row.update({'device_share_a': a.get('device_share'), 'device_share_b': b.get('device_share'),
+                'background_model': a.get('background_model') or b.get('background_model') or '',
+                'object_mask': a.get('object_mask')})
     row.update({'model_a': a.get('model'), 'model_b': b.get('model'),
                 'gpu_load_mean': la.get('gpu_load_mean'), 'gpu_load_max': max(la.get('gpu_load_max') or 0,
                                                                               lb.get('gpu_load_max') or 0) or None,
@@ -327,7 +335,8 @@ def write_summary(out_dir: Path, results: list[dict], top: int) -> None:
              'dropped_switch', 'latency_p50_a', 'latency_p99_a', 'latency_p999_a', 'latency_max_a', 'latency_p50_b',
              'latency_p99_b', 'latency_p999_b', 'latency_max_b', 'jitter_std_a', 'jitter_std_b', 'queue_max_a',
              'backlog_max_a', 'buffers_max_a', 'buffers_growth_a', 'gpu_load_mean', 'cpu_app_cores', 'cpu_gui_pct',
-             'cpu_workers_pct', 'cpu_camera_process_cores', 'rss_peak_mb', 'system_used_mb', 'startup_s',
+             'cpu_workers_pct', 'cpu_camera_process_cores', 'device_share_a', 'device_share_b',
+             'background_model', 'rss_peak_mb', 'system_used_mb', 'startup_s',
              'warmup_total_s', 'switch_cold_ms', 'switch_warm_ms', 'switch_cold_latency_max', 'shutdown_s',
              'camera_released', 'path_issues', 'why_not']
     md += ['', '## Runs', '', '| ' + ' | '.join(short) + ' |', '|' + '---|' * len(short)]
@@ -397,6 +406,8 @@ def main(argv=None) -> int:
     p.add_argument('--no-cold-cache', dest='cold_cache', action='store_false',
                    help='full run: skip the start with empty CuPy / numba caches (one per backend)')
     p.add_argument('--no-maximize', action='store_true', help='keep the window size the operator left')
+    p.add_argument('--background', choices=('keep', 'off'), default='keep',
+                   help="the operator's 'background from model' choice: keep it (as in production) or off")
     p.add_argument('--quick', action='store_true', help='screening: 15 s steady phases, 3 s after a switch, '
                                                         'no cold-cache start')
     p.add_argument('--shortlist', default=None, help='shortlist.json of a --quick run: only those, full length')

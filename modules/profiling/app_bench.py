@@ -112,6 +112,8 @@ def phase_stats(rows: np.ndarray, samples: list, buffers: int) -> dict:
         delivered = b['delivered'] - a['delivered']
         dropped = lost - camera_lost
         used = np.array([x['buffers'] for x in samples], float)
+        device = b['device'] - a['device']
+        host = b['host'] - a['host']
         third = max(1, len(used) // 3)
         out.update({
             'seconds': round(span, 2),
@@ -129,7 +131,11 @@ def phase_stats(rows: np.ndarray, samples: list, buffers: int) -> dict:
             'queue_mean': round(float(np.mean([x['queue'] for x in samples])), 1),
             'queue_max': int(max(x['queue'] for x in samples)),
             'buffers_mean': round(float(used.mean()), 1), 'buffers_max': int(used.max()),
-            'buffers_growth': round(float(used[-third:].mean() - used[:third].mean()) / max(1, buffers), 4)})
+            'buffers_growth': round(float(used[-third:].mean() - used[:third].mean()) / max(1, buffers), 4),
+            # GPU device line (gpu_line) vs host path: a background model not on CUDA, e.g., sends lines to the host
+            'device_lines': int(device), 'host_lines': int(host),
+            'device_share': round(device / (device + host), 4) if device + host else None,
+            'device_declined': b['declined']})
     for i, name in enumerate(('latency', 'camera', 'queue', 'work', 'after')):
         col = rows[:, i] if len(rows) else []
         for q, tag in ((50, 'p50'), (95, 'p95'), (99, 'p99'), (99.9, 'p999')):
@@ -156,6 +162,15 @@ class AppBench:
         for key in user.allKeys():
             private.setValue(key, user.value(key))
         private.remove(window_cls._LAST_MODEL_KEY)     # start with model.path: the bench's first model
+        key = getattr(window_cls, '_BACKGROUND_KEY', None)
+        if plan.get('background', 'keep') == 'off' and key:
+            try:                                       # remembered for every model: off in this copy
+                state = json.loads(str(private.value(key, '') or 'null')) or {}
+            except ValueError:
+                state = {}
+            if isinstance(state, dict):
+                state['model_on'] = False
+                private.setValue(key, json.dumps(state))
         private.sync()
         window_cls._settings = lambda self: private
         bench = cls(plan)
@@ -235,7 +250,9 @@ class AppBench:
                               'lost_camera': s.lines_lost_camera, 'timeouts': s.grab_timeouts,
                               'delivered': s.frames_delivered, 'backlog': getattr(s, 'backlog', 0),
                               'buffers': s.buffers_in_use, 'camera_rate': s.target_fps,
-                              'queue': work.qsize() if work is not None else 0})
+                              'queue': work.qsize() if work is not None else 0,
+                              'device': getattr(s, 'device_lines', 0), 'host': getattr(s, 'host_lines', 0),
+                              'declined': getattr(s, 'device_declined', '')})
 
     def _start(self, name: str) -> None:
         self._latency()                                # lines before the phase are not its own
@@ -261,7 +278,24 @@ class AppBench:
                 'classifier_engine': getattr(s, 'classifier_engine', ''),
                 'classifier_engine_note': getattr(s, 'classifier_engine_note', ''),
                 'regression_engine': s.regression_engine, 'regression_engine_note': s.regression_engine_note,
-                'workers': s.workers}
+                'workers': s.workers, 'background_model': self._background(),
+                'object_mask': getattr(self.pipeline, 'object_min_mean', None)}
+
+    def _background(self) -> str:
+        mask = self.pipeline.background_model
+        return os.path.basename(str(mask.path)) if mask is not None else ''
+
+    def _background_off(self) -> None:
+        """The operator's background-model choice off for this run (``plan['background'] = 'off'``),
+        through the panels' own boxes, so the window shows it."""
+        w = self.window
+        for box in (getattr(w, 'class_background', None), getattr(getattr(w, 'regression_panel', None), 'background_box', None)):
+            if box is not None and hasattr(box, 'set_choice'):
+                box.set_choice(False, None)
+        if hasattr(w, '_apply_background_model'):
+            w._apply_background_model()
+        if self.pipeline.background_model is not None:
+            self.pipeline.set_background_model(None)
 
     # ----------------------------------------------------------------------------- script ---
 
@@ -294,6 +328,8 @@ class AppBench:
     def _run(self):
         plan = self.plan
         models = plan['models']
+        if plan.get('background', 'keep') == 'off':
+            self._background_off()
         threads = {t.name: t.native_id for t in threading.enumerate() if t.native_id}
         process = getattr(getattr(self.pipeline, 'camera', None), 'process', None)
         _emit('threads', threads=threads, camera_pid=getattr(process, 'pid', None))

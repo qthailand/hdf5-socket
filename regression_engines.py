@@ -289,6 +289,21 @@ class CupyEngine:
 
     def predict_net(self, x, columns, net: MlpNet):
         """:meth:`CpuEngine.predict_net` on the device, float64 (the network's products by cuBLAS)."""
+        values, means, ok = self._net_device(x, columns, net)
+        out = self._cp.stack([values, means, ok.astype(self._cp.float64)]).get()
+        good = out[2] > 0.5
+        values = np.where(good, out[0], np.nan).astype(np.float32)
+        return values, out[1].astype(np.float32), good
+
+    def predict_net_device(self, x, columns, net: MlpNet):
+        """:meth:`predict_net` left on the device: ``(values float32 (NaN where not valid), means
+        float32, valid bool)`` CuPy arrays, for the caller to download with the rest of its line."""
+        cp = self._cp
+        values, means, ok = self._net_device(x, columns, net)
+        return cp.where(ok, values, np.nan).astype(cp.float32), means.astype(cp.float32), ok
+
+    def _net_device(self, x, columns, net: MlpNet):
+        """``(values, means, ok)`` of the network on the device (float64, nothing downloaded)."""
         cp = self._cp
         if net is not self._net_host:
             self._net = ([cp.asarray(net.first_w), cp.asarray(net.first_b)],
@@ -314,10 +329,7 @@ class CupyEngine:
                 a = _activate_np(a, net.activation, cp) @ w + b
             values = a[:, 0] * float(net.y_scale) + float(net.y_mean)
             ok &= cp.isfinite(values)
-            out = cp.stack([values, means, ok.astype(cp.float64)]).get()
-        good = out[2] > 0.5
-        values = np.where(good, out[0], np.nan).astype(np.float32)
-        return values, out[1].astype(np.float32), good
+        return values, means, ok
 
     def _device_constants(self, columns, weights):
         cp = self._cp
@@ -336,8 +348,27 @@ class CupyEngine:
         with np.errstate(invalid='ignore', divide='ignore', over='ignore'):    # NumPy stand-ins (tests)
             return self._predict(cp, line, columns_d, weights_d, bias, snv)
 
+    def predict_device(self, x, columns, weights, bias: float, snv: bool):
+        """:meth:`predict` left on the device: ``(values float32 (NaN where not valid), means
+        float32, valid bool)`` CuPy arrays, for the caller to download with the rest of its line."""
+        cp = self._cp
+        columns_d, weights_d = self._device_constants(columns, weights)
+        line = _on_device(cp, x, np.float32)
+        with np.errstate(invalid='ignore', divide='ignore', over='ignore'):
+            values, means, valid = self._on_line(cp, line, columns_d, weights_d, bias, snv)
+            return cp.where(valid, values, np.float32(np.nan)), means, valid
+
     @staticmethod
     def _predict(cp, line, columns_d, weights_d, bias, snv):
+        values, means, valid = CupyEngine._on_line(cp, line, columns_d, weights_d, bias, snv)
+        out = cp.stack([values, means, valid.astype(cp.float32)]).get()
+        good = out[2] > 0.5
+        values = np.where(good, out[0], np.float32(np.nan)).astype(np.float32)
+        return values, out[1].astype(np.float32), good
+
+    @staticmethod
+    def _on_line(cp, line, columns_d, weights_d, bias, snv):
+        """``(values float32, means float32, valid)`` of one line, on the device."""
         z = line[:, columns_d]
         n_bands = float(z.shape[1])
         means = z.sum(axis=1) / np.float32(n_bands)
@@ -349,10 +380,7 @@ class CupyEngine:
         else:
             values = z @ weights_d + np.float32(bias)
             valid = cp.isfinite(values) & cp.isfinite(means)
-        out = cp.stack([values.astype(cp.float32), means.astype(cp.float32), valid.astype(cp.float32)]).get()
-        good = out[2] > 0.5
-        values = np.where(good, out[0], np.float32(np.nan)).astype(np.float32)
-        return values, out[1].astype(np.float32), good
+        return values.astype(cp.float32), means.astype(cp.float32), valid
 
 
 class OpenCVEngine:
@@ -553,6 +581,40 @@ class RegressionRuntime:
             self.engine = self._cpu
             return self._cpu.predict(_host(x), columns, weights, bias, snv)
 
+
+    def predict_device(self, x, columns, weights, bias: float, snv: bool):
+        """:meth:`predict` with the results left on the device (CuPy arrays, see
+        :meth:`CupyEngine.predict_device`); ``None`` when this engine has no such path (CPU, OpenCV)
+        or just failed (the CPU from now on): the caller then takes :meth:`predict`."""
+        run = getattr(self.engine, 'predict_device', None)
+        if run is None:
+            return None
+        try:
+            return run(x, columns, weights, bias, snv)
+        except Exception as exc:                            # a GPU failure: CPU from here on
+            self.fallback_reason = f"{self.engine.name} failed while running ({type(exc).__name__}: {exc}); CPU"
+            logger.exception("Regression engine %s failed: CPU from now on", self.engine.name)
+            self.engine = self._cpu
+            return None
+
+    def predict_net_device(self, x, columns, net: MlpNet):
+        """:meth:`predict_net` with the results left on the device; ``None`` before the network's
+        first line on this runtime (:meth:`predict_net` checks it against the CPU first), on an
+        engine without it, or after a GPU failure."""
+        entry = self._net_engine.get(id(net))
+        if entry is None or entry[0] is not net:
+            return None
+        run = getattr(entry[1], 'predict_net_device', None)
+        if run is None:
+            return None
+        try:
+            return run(x, columns, net)
+        except Exception as exc:                            # a GPU failure: CPU from here on
+            self.fallback_reason = (f"{entry[1].name} failed while running the MLP "
+                                    f"({type(exc).__name__}: {exc}); CPU")
+            logger.exception("Regression engine %s failed on the MLP: CPU from now on", entry[1].name)
+            self._net_engine = {id(net): (net, self._cpu)}
+            return None
 
     def predict_net(self, x, columns, net: MlpNet):
         """:meth:`CpuEngine.predict_net` on this runtime's engine. The first line of a network on a
