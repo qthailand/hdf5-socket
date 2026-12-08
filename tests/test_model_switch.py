@@ -1,5 +1,7 @@
 """Switching the model while the pipeline runs, the list of usable models, and the GUI selector."""
+import inspect
 import sys
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -106,6 +108,90 @@ def test_model_that_does_not_fit_changes_nothing(tmp_path):
         assert pipeline.snapshot().model_generation == 0
     finally:
         assert pipeline.stop()
+
+
+class SlowFirstCall:
+    """A classifier whose first ``predict`` in each thread takes ``delay`` s (a JIT compile), and
+    which notes whether that call was a warm-up."""
+
+    def __init__(self, inner, delay=0.4):
+        self.inner, self.delay = inner, delay
+        self.local = threading.local()
+        self.first_calls = []                       # (thread name, in a warm-up)
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    def predict(self, x, columns):
+        if not getattr(self.local, 'warm', False):
+            self.local.warm = True
+            in_warm_up = any(f.function == '_warm_model' for f in inspect.stack())
+            self.first_calls.append((threading.current_thread().name, in_warm_up))
+            time.sleep(self.delay)
+        return self.inner.predict(x, columns)
+
+
+def test_a_model_set_while_running_is_warmed_up_in_every_worker_first(tmp_path):
+    """The first (slow) call of the new model happens in each worker's warm-up, never on a camera
+    line; the lines keep the old model meanwhile and none is lost."""
+    config, package, linear, cube = setup(tmp_path, fps=300.0)
+    pipeline = build_pipeline(config)
+    second = SlowFirstCall(load_classifier(linear))
+    pipeline.start()
+    try:
+        assert wait_for(lambda: pipeline.snapshot().lines_processed > 50)
+        assert pipeline.set_classifier(second) == 1
+        assert pipeline.classifier is second             # the choice shows at once ...
+        before = pipeline.snapshot()
+        assert before.model_generation == 0              # ... the lines get it once it is warm
+        assert wait_for(lambda: pipeline.snapshot().model_generation == 1)
+        during = pipeline.snapshot().lines_processed - before.lines_processed
+        assert during > 0.5 * 300.0 * 0.4                # the line went on with the old model
+        assert wait_for(lambda: pipeline.snapshot().counted_lines > 50)
+        after = pipeline.snapshot()
+        assert set(np.flatnonzero(after.counts).tolist()) <= {7, 9}
+        assert after.lines_lost == 0 and after.state == 'running'
+        workers = sorted(name for name, _ in second.first_calls)
+        assert workers == ['worker-0', 'worker-1']       # one first call per worker thread ...
+        assert all(warm for _, warm in second.first_calls), second.first_calls   # ... in its warm-up
+    finally:
+        assert pipeline.stop()
+    assert pipeline.snapshot().error is None
+
+
+def test_a_worker_that_does_not_warm_up_in_time_does_not_hold_the_model_back(tmp_path, monkeypatch):
+    from pipeline import Pipeline
+    monkeypatch.setattr(Pipeline, 'WARM_UP_TIMEOUT_S', 0.3)
+    config, package, linear, cube = setup(tmp_path, fps=300.0)
+    pipeline = build_pipeline(config)
+    second = SlowFirstCall(load_classifier(linear), delay=2.0)
+    pipeline.start()
+    try:
+        assert wait_for(lambda: pipeline.snapshot().lines_processed > 50)
+        t = time.perf_counter()
+        pipeline.set_classifier(second)
+        assert wait_for(lambda: pipeline._model[0] == 1)  # the lines get it ...
+        assert time.perf_counter() - t < 2.0             # ... before the first worker's 2 s warm-up ended
+        assert wait_for(lambda: pipeline.snapshot().model_generation == 1)
+    finally:
+        assert pipeline.stop()
+
+
+def test_a_model_set_while_stopped_applies_at_once_and_a_pending_one_at_the_stop(tmp_path):
+    config, package, linear, cube = setup(tmp_path, fps=300.0)
+    pipeline = build_pipeline(config)
+    second = load_classifier(linear)
+    pipeline.set_classifier(second)
+    assert pipeline._model[1] is second and pipeline._pending_model is None
+    pipeline.start()
+    try:
+        assert wait_for(lambda: pipeline.snapshot().lines_processed > 20)
+        third = SlowFirstCall(load_classifier(package), delay=1.0)
+        pipeline.set_classifier(third)
+        assert pipeline._pending_model is not None
+    finally:
+        assert pipeline.stop()
+    assert pipeline._model[1] is third and pipeline._pending_model is None
 
 
 def test_lines_follow_the_model_they_were_stamped_with(tmp_path):

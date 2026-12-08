@@ -7,8 +7,8 @@ why they stay off and the capture buttons explain how to start the program under
 from __future__ import annotations
 
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
-from PyQt5.QtWidgets import (QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSpinBox,
-                             QVBoxLayout)
+from PyQt5.QtWidgets import (QApplication, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
+                             QSpinBox, QVBoxLayout)
 
 from modules import profiling
 from widgets import icons
@@ -42,11 +42,14 @@ class ProfilingBox(QFrame):
     so the GUI needs no wiring) and drives :mod:`modules.profiling` itself."""
 
     detail_toggled = pyqtSignal(bool)
+    #: ``nsys stats`` finished (ok, message): emitted from the export thread, shown in the GUI thread
+    _export_done = pyqtSignal(bool, str)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName('profilingBox')
         self._capture = profiling.CaptureControl()
+        self._export_done.connect(self._on_export_done)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 8, 0, 0)
         outer.setSpacing(4)
@@ -105,7 +108,8 @@ class ProfilingBox(QFrame):
         self.export = QPushButton("Export Report")
         self.export.setIcon(icons.icon('fa5s.file-export', _colour('text')))
         self.export.setToolTip("CSV summaries (NVTX ranges, kernels, CUDA API, memcpy, OS runtime) of the\n"
-                               "newest .nsys-rep, written next to it with 'nsys stats'")
+                               "newest .nsys-rep, written next to it with 'nsys stats'\n"
+                               "(no report in the profiles folder: choose one)")
         self.export.clicked.connect(self._on_export)
         buttons.addWidget(self.start)
         buttons.addWidget(self.export)
@@ -159,8 +163,23 @@ class ProfilingBox(QFrame):
         self._refresh()
 
     def _on_export(self) -> None:
-        _, text = self._capture.export(done=lambda ok, msg: QTimer.singleShot(0, lambda: self.message.setText(msg)))
+        report = self._capture.latest_report()
+        if report is None:                           # e.g. nsys profile -o elsewhere: pick the file
+            report, _ = QFileDialog.getOpenFileName(self, "Nsight Systems report to export",
+                                                    profiling.report_dir(create=True), "Nsight Systems report (*.nsys-rep)")
+            if not report:
+                _, text = self._capture.export()     # says where it looked and why
+                self.message.setText(text)
+                return
+        # the export thread emits the signal: Qt queues it to this (the GUI) thread
+        _, text = self._capture.export(report, done=self._export_done.emit)
         self.message.setText(text)
+        self._refresh()
+
+    def _on_export_done(self, ok: bool, message: str) -> None:
+        self._last_shown = message
+        self.message.setText(message)
+        self._refresh()
 
     def _refresh(self) -> None:
         backend = profiling.backend_name() if profiling.enabled() else ''
@@ -170,6 +189,9 @@ class ProfilingBox(QFrame):
         self.start.setText("Stop Capture" if capturing else "Start Capture")
         self.start.setIcon(icons.icon('fa5s.stop-circle' if capturing else 'fa5s.play-circle', _colour('text')))
         self.duration.setEnabled(not capturing)
+        exporting = self._capture.exporting
+        self.export.setEnabled(exporting is None)
+        self.export.setText("Export Report" if exporting is None else f"Exporting… {exporting:.0f} s")
         last = self._capture.last_message              # e.g. the timer ended the capture
         if last and last != getattr(self, '_last_shown', ''):
             self._last_shown = last

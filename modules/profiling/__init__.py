@@ -14,7 +14,8 @@ are the rows Nsight Systems draws, so they are not repeated in the names.
 """
 from .nvtx import (enabled, set_enabled, backend_name, push, pop, mark, nvtx_range,
                    NvtxStageTimer, COLOURS)
-from .capture import (profiler_attached, capture_supported, CaptureControl)
+from .capture import (profiler_attached, capture_supported, CaptureControl, report_dir, find_nsys)
 
 __all__ = ['enabled', 'set_enabled', 'backend_name', 'push', 'pop', 'mark', 'nvtx_range',
-           'NvtxStageTimer', 'COLOURS', 'profiler_attached', 'capture_supported', 'CaptureControl']
+           'NvtxStageTimer', 'COLOURS', 'profiler_attached', 'capture_supported', 'CaptureControl',
+           'report_dir', 'find_nsys']

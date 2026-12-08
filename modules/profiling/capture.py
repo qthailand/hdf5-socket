@@ -41,9 +41,18 @@ def profiler_attached() -> bool:
     return False
 
 
-def report_dir() -> str:
-    """Where reports go: ``HSI_NSYS_DIR`` (set by tools/nsys_capture.sh), else ``./profiles``."""
-    return os.environ.get('HSI_NSYS_DIR') or os.path.join(os.getcwd(), 'profiles')
+def report_dir(create: bool = False) -> str:
+    """Where reports go: ``HSI_NSYS_DIR`` (set by tools/nsys_capture.sh), else ``./profiles``.
+    ``create``: make the folder (and its parents) when it does not exist yet; a folder that cannot
+    be made is logged, the path is returned all the same."""
+    path = os.path.abspath(os.environ.get('HSI_NSYS_DIR') or os.path.join(os.getcwd(), 'profiles'))
+    if create and not os.path.isdir(path):
+        try:
+            os.makedirs(path, exist_ok=True)
+            logger.info("Created the report folder %s", path)
+        except OSError as exc:
+            logger.warning("Cannot create the report folder %s: %s", path, exc)
+    return path
 
 
 def _profiler_api():
@@ -80,6 +89,7 @@ class CaptureControl:
         self._timer: threading.Timer | None = None
         self._until = 0.0
         self._api = None
+        self._export_since: float | None = None   # perf_counter of the running export
         self.last_message = ''
 
     # ------------------------------------------------------------------------- state ---
@@ -107,6 +117,7 @@ class CaptureControl:
             self._api = _profiler_api()
         if self._api is None:
             return False, "CUDA profiler API not found (no CuPy / libcudart)"
+        folder = report_dir(create=True)         # nsys writes the report there when the range ends
         with self._lock:
             if self._timer is not None:
                 return False, "A capture is running"
@@ -118,7 +129,7 @@ class CaptureControl:
             self._timer = threading.Timer(duration_s, self.stop)
             self._timer.daemon = True
             self._timer.start()
-        self.last_message = f"Capturing {duration_s:g} s into {report_dir()}"
+        self.last_message = f"Capturing {duration_s:g} s into {folder}"
         logger.info(self.last_message)
         return True, self.last_message
 
@@ -139,38 +150,90 @@ class CaptureControl:
         logger.info(self.last_message)
 
     # ------------------------------------------------------------------------ export ---
+    #: one export of a long capture (OS runtime trace: millions of events) can take minutes
+    EXPORT_TIMEOUT_S = 1800.0
+    REPORTS = 'nvtx_pushpop_sum,cuda_gpu_kern_sum,cuda_api_sum,cuda_gpu_mem_time_sum,osrt_sum'
+
     @staticmethod
     def latest_report() -> str | None:
-        reports = glob.glob(os.path.join(report_dir(), '*.nsys-rep'))
+        reports = glob.glob(os.path.join(report_dir(create=True), '*.nsys-rep'))
         return max(reports, key=os.path.getmtime) if reports else None
 
-    def export(self, done=None) -> tuple[bool, str]:
-        """Write CSV summaries (NVTX ranges, kernels, CUDA API, OS runtime) of the newest report
-        next to it with ``nsys stats``, on a background thread; ``done(ok, message)`` at the end.
-        Returns at once with ``(started, message)``."""
-        report = self.latest_report()
+    @property
+    def exporting(self) -> float | None:
+        """Seconds the running export has taken, or ``None`` when none runs."""
+        with self._lock:
+            since = self._export_since
+        return None if since is None else time.perf_counter() - since
+
+    def export(self, report: str | None = None, done=None) -> tuple[bool, str]:
+        """Write CSV summaries (NVTX ranges, kernels, CUDA API, memcpy, OS runtime) of ``report``
+        (default: the newest in :func:`report_dir`) next to it with ``nsys stats``, on a background
+        thread; ``done(ok, message)`` is called from that thread at the end (and
+        :attr:`last_message` set). Returns at once with ``(started, message)``."""
+        report = report or self.latest_report()
         if report is None:
-            return False, f"No .nsys-rep in {report_dir()} yet (finish a capture first)"
-        nsys = shutil.which('nsys')
+            return False, (f"No .nsys-rep in {report_dir()}. Reports land there only when the program "
+                           "was started with tools/nsys_capture.sh and a capture has ended; a report made "
+                           "by the Nsight Systems GUI stays on the machine that runs that GUI.")
+        nsys = find_nsys()
         if nsys is None:
-            return False, f"Report: {report} (nsys not on PATH: copy it and open in Nsight Systems)"
+            return False, (f"Report: {report}. 'nsys' not found (PATH, /opt/nvidia/nsight-systems): "
+                           "copy the report and open it in Nsight Systems")
+        with self._lock:
+            if self._export_since is not None:
+                return False, "An export is running"
+            self._export_since = time.perf_counter()
+        base = os.path.splitext(report)[0]
+        sqlite = base + '.sqlite'
+        # a database of an older report of the same name (nsys -o hsi_<pid> --force-overwrite)
+        if os.path.exists(sqlite) and os.path.getmtime(sqlite) < os.path.getmtime(report):
+            try:
+                os.remove(sqlite)
+            except OSError:
+                pass
+        cmd = [nsys, 'stats', '--format', 'csv', '--output', base, '--report', self.REPORTS, report]
 
         def run():
-            base = os.path.splitext(report)[0]
-            cmd = [nsys, 'stats', '--force-export=true', '--format', 'csv', '--output', base,
-                   '--report', 'nvtx_pushpop_sum,cuda_gpu_kern_sum,cuda_api_sum,cuda_gpu_mem_time_sum,osrt_sum',
-                   report]
+            t0 = time.time()
             try:
-                out = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-                ok = out.returncode == 0
-                message = (f"Exported {os.path.basename(report)} summaries to {os.path.dirname(report)}"
-                           if ok else f"nsys stats failed: {(out.stderr or out.stdout).strip()[-300:]}")
+                out = subprocess.run(cmd, capture_output=True, text=True, timeout=self.EXPORT_TIMEOUT_S)
+                written = sorted(f for f in glob.glob(base + '_*.csv') if os.path.getmtime(f) >= t0 - 1)
+                ok = out.returncode == 0 and bool(written)
+                if ok:
+                    message = (f"Exported {len(written)} CSV in {time.time() - t0:.0f} s to {os.path.dirname(report)}: "
+                               + ', '.join(os.path.basename(f) for f in written))
+                else:
+                    detail = (out.stderr or out.stdout).strip()[-300:] or f"exit code {out.returncode}, no CSV written"
+                    message = f"nsys stats failed: {detail}"
+            except subprocess.TimeoutExpired:
+                ok, message = False, f"nsys stats did not finish in {self.EXPORT_TIMEOUT_S:.0f} s"
             except Exception as exc:
-                ok, message = False, f"nsys stats failed: {exc}"
+                ok, message = False, f"nsys stats failed: {type(exc).__name__}: {exc}"
+            with self._lock:
+                self._export_since = None
             self.last_message = message
             (logger.info if ok else logger.warning)(message)
             if done is not None:
                 done(ok, message)
 
+        logger.info("Export: %s", ' '.join(cmd))
         threading.Thread(target=run, name='nsys-export', daemon=True).start()
-        return True, f"Exporting summaries of {os.path.basename(report)} ..."
+        return True, (f"Exporting {os.path.basename(report)} with nsys stats (the first export of a "
+                      "long capture can take minutes) ...")
+
+
+def find_nsys() -> str | None:
+    """The ``nsys`` command: on PATH, else in the usual install folders (Jetson: /opt/nvidia)."""
+    found = shutil.which('nsys')
+    if found:
+        return found
+    patterns = (['C:/Program Files/NVIDIA Corporation/Nsight Systems*/target-windows-x64/nsys.exe']
+                if os.name == 'nt' else
+                ['/opt/nvidia/nsight-systems/*/bin/nsys', '/opt/nvidia/nsight-systems-cli/*/bin/nsys',
+                 '/usr/local/cuda*/bin/nsys', '/usr/local/cuda/nsight-systems*/bin/nsys'])
+    for pattern in patterns:
+        hits = sorted(glob.glob(pattern))
+        if hits:
+            return hits[-1]                       # the newest version (by name)
+    return None

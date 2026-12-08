@@ -1,6 +1,7 @@
 """Frame sources, acquisition plan, classifier binding and the lossless pipeline."""
 import importlib.util
 import json
+import inspect
 import sys
 import threading
 import time
@@ -1395,8 +1396,9 @@ def test_hdf5_playback_delivers_every_frame_once_in_order(tmp_path, cache, worke
         dispatch(job)
 
     def record_input(runtime, plan, on, frame, prof):   # a worker, before any processing
-        with lock:
-            received.append(np.array(frame, copy=True))
+        if not any(f.function == '_warm_model' for f in inspect.stack()):    # a still line, no frame
+            with lock:
+                received.append(np.array(frame, copy=True))
         return model_input(runtime, plan, on, frame, prof)
 
     pipeline._dispatch, pipeline._model_input = record_dispatch, record_input

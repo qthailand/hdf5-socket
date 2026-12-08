@@ -34,7 +34,7 @@ import os
 import queue
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
 import numpy as np
@@ -220,6 +220,10 @@ class _Job:
     partner: '_Job | None' = None  # the next line, binned with this one (spatial_bin 2); None: alone
     t_start: float = 0.0  # perf_counter time a worker took the line (queue wait ends)
     t_end: float = 0.0    # perf_counter time the worker handed the result on (processing ends)
+
+
+#: put in the workers' queue to wake a waiting worker: a pending model is to be warmed up
+_WARM_UP = object()
 
 
 @dataclass
@@ -453,6 +457,13 @@ class Pipeline:
         # mask). The mask (inference_engine.BackgroundMask, or None) cuts the belt out of the map
         # with a classification model's background class (set_background_model).
         self._model = (0, classifier, [plan.columns for plan in plans], None)
+        # A model set while the workers run waits here until every worker has run it once on a
+        # still line (_warm_pending: CuPy compiles its kernels, numba its functions); the camera
+        # lines go on with the previous model meanwhile, then _model takes it (_promote).
+        self._pending_model: tuple | None = None
+        self._pending_t = 0.0                    # perf_counter time it was set
+        self._warmed: set[int] = set()           # workers that have run the pending model (lock)
+        self._warm_lock = threading.Lock()       # one worker warms at a time: the others keep the line
         self.object_min_mean: float | None = None      # classification belt cut by brightness (set_object_mask)
         self._drawn_generation = 0               # generation of the lines in counts / canvas (lock)
         self._task = getattr(classifier, 'task', 'classification')   # of the drawn model (lock)
@@ -626,6 +637,7 @@ class Pipeline:
         elif self.camera is not None:
             timeout = max(timeout, self.config.live.read_timeout_ms / 1000.0 + 1.0)
         self._stop.set()
+        self._promote(force=True)                # a model still warming up is the model, as set
         deadline = time.perf_counter() + timeout
         for thread in self._threads:
             thread.join(max(0.0, deadline - time.perf_counter()))
@@ -732,6 +744,11 @@ class Pipeline:
         the same): ``Snapshot.model_generation`` then takes the returned value, which is when a
         display should change its class names and colours.
 
+        While the pipeline runs, the new model first runs once in every worker on a still line
+        (:meth:`_warm_pending`), so that its first camera lines do not wait for CuPy or numba to
+        compile; until then the lines keep the previous model. ``classifier`` and the plans'
+        columns are the new model's at once.
+
         Returns:
             The generation of the new model.
         """
@@ -740,20 +757,44 @@ class Pipeline:
         bound = [classifier.bind(plan.wavelengths, plan.n_columns, tolerance_nm, self.config.model.resample)
                  for plan in self.plans]
         with self._lock:
-            generation = self._model[0] + 1
+            generation = self._latest_model()[0] + 1
             for plan, src, (columns, binding) in zip(self.plans, self.sources, bound):
                 plan.columns = columns
                 _describe_model(plan, classifier, binding, src.name)
             self.classifier = classifier
             # one reference swap; a background mask belongs to the model it was set for: a new one has none
-            self._model = (generation, classifier, [columns for columns, _ in bound], None)
-        logger.info("Model -> %s (generation %d)", classifier.path, generation)
+            staged = self._stage_model((generation, classifier, [columns for columns, _ in bound], None))
+        self._wake_workers(staged)
+        logger.info("Model -> %s (generation %d)%s", classifier.path, generation,
+                    ': warming up in the workers first' if staged else '')
         return generation
+
+    def _latest_model(self) -> tuple:
+        """The model the next lines get once warmed: the pending one, else the running one."""
+        pending = self._pending_model
+        return self._model if pending is None else pending
+
+    def _stage_model(self, model: tuple) -> bool:
+        """Take ``model`` for the next lines (call with ``_lock`` held): while the workers run it is
+        pending until they have warmed it up (True), else it applies at once (False)."""
+        if self._state != 'running' or self._stop.is_set():
+            self._model, self._pending_model = model, None
+            return False
+        self._pending_model = model
+        self._pending_t = time.perf_counter()
+        self._warmed = set()
+        return True
+
+    def _wake_workers(self, staged: bool) -> None:
+        """A worker waiting for a line warms the pending model now (see _worker_loop)."""
+        if staged:
+            for _ in range(self._n_workers):
+                self._work.put(_WARM_UP)
 
     @property
     def background_model(self):
-        """The ``BackgroundMask`` of the running model, or ``None``."""
-        return self._model[3]
+        """The ``BackgroundMask`` of the model the next lines get, or ``None``."""
+        return self._latest_model()[3]
 
     def set_background_model(self, classifier, tolerance_nm: float | None = None):
         """Cut the background out with a classification model, from the next line.
@@ -782,12 +823,15 @@ class Pipeline:
             columns = [classifier.bind(plan.wavelengths, plan.n_columns, tolerance_nm, self.config.model.resample)[0]
                        for plan in self.plans]
             mask = BackgroundMask(classifier, columns)
-            model = self._model[1]
+            model = self._latest_model()[1]
             if getattr(model, 'task', 'classification') != 'regression':
                 mask.cut_id = cut_class(model)
         with self._lock:
-            generation, model, columns, _ = self._model
-            self._model = (generation, model, columns, mask)
+            # the mask goes with the model the next lines get (a pending one: set_classifier was
+            # just called), and is warmed up with it
+            generation, model, columns, _ = self._latest_model()
+            staged = self._stage_model((generation, model, columns, mask))
+        self._wake_workers(staged)
         logger.info("Background mask -> %s", 'off' if mask is None else
                     f"{mask.path} (background: {', '.join(mask.background_names)})")
         return mask
@@ -1548,19 +1592,23 @@ class Pipeline:
                 runtime = self._new_runtime(k, self._requested_backend)
             if getattr(self.classifier, 'task', 'classification') == 'regression':
                 self._new_regression_runtime(k)                   # in this thread (CUDA context)
-            self._warm_up(runtime, prof)
+            self._warm_up(k, runtime, prof)
             self._ready[k].set()
             while True:
+                if self._pending_model is not None:                   # a model set while running
+                    self._warm_pending(k, runtime)
                 waited = _nv.push('worker_wait')
                 job = self._work.get()
                 _nv.pop(waited)
                 if job is None:
                     return
+                if job is _WARM_UP:                                   # woken for the pending model
+                    continue
                 in_job = _nv.push('job', f"job w{k} l{job.line} s{job.seq}") if _nv.enabled() else False
                 if raw and generation != self._backend_generation:      # switch at a frame boundary
                     generation = self._backend_generation
                     runtime = self._new_runtime(k, self._requested_backend)
-                    self._warm_up(runtime, prof)
+                    self._warm_up(k, runtime, prof)
                     logger.info("worker-%d now on %s (requested %s)", k, runtime.backend_name,
                                 self._requested_backend)
                 plan = self.plans[job.source]
@@ -1614,13 +1662,17 @@ class Pipeline:
         finally:
             self._results.put(None)
 
-    def _host_job(self, k: int, runtime, plan, on: dict, lines: list, job, prof) -> '_LineDone':
+    def _host_job(self, k: int, runtime, plan, on: dict, lines: list, job, prof,
+                  frames: list | None = None) -> '_LineDone':
         """One job (one line, or the two lines of a 2 x 2 bin) on the host: the model input
         downloaded from the preprocessing backend, flat-field / reflectance / bin on the CPU, the
-        model on its engine (a GPU engine uploads the line)."""
+        model on its engine (a GPU engine uploads the line). ``frames``: the lines' frames when
+        they are not in the buffers (a warm-up)."""
         inputs, pres, clips = [], [], []
-        for line_job in lines:
-            binned, pre, clipped = self._model_input(runtime, plan, on, self._buffers[line_job.slot], prof)
+        if frames is None:
+            frames = [self._buffers[line_job.slot] for line_job in lines]
+        for frame in frames:
+            binned, pre, clipped = self._model_input(runtime, plan, on, frame, prof)
             # the runtime may reuse its output for the next frame: keep a copy of a first one
             inputs.append(binned.astype(np.float32, copy=True) if len(lines) > 1 else binned)
             pres.append(pre)
@@ -1663,7 +1715,7 @@ class Pipeline:
         return _LineDone(ids, values, valid, slit, spec, intensities, pres, clips,
                          (t1 - t0) * 1000.0, (t2 - t1) * 1000.0)
 
-    def _device_job(self, k: int, runtime, plan, on: dict, lines: list, job, prof):
+    def _device_job(self, k: int, runtime, plan, on: dict, lines: list, job, prof, frames: list | None = None):
         """:meth:`_host_job` with the line kept on the GPU (gpu_line): the binned line stays on
         the device, flat-field / reflectance / bin run there, the model takes the device line
         and one array comes down (class ids with the display brightness; a regression's values,
@@ -1686,9 +1738,11 @@ class Pipeline:
             from gpu_line import DeviceSteps
             steps = self._device_steps[k] = DeviceSteps(cp)
         inputs = []
-        for line_job in lines:
+        if frames is None:
+            frames = [self._buffers[line_job.slot] for line_job in lines]
+        for frame in frames:
             binned = runtime.process_binned_device(
-                self._buffers[line_job.slot], plan.dark_processor(on['dark']), plan.binner,
+                frame, plan.dark_processor(on['dark']), plan.binner,
                 calibration=geometry_model(plan, on), inverted=on['flip'], profiler=prof)
             if binned is None:
                 return None
@@ -1825,8 +1879,9 @@ class Pipeline:
                     f": {runtime.fallback_reason}" if runtime.fallback_reason else '')
         return runtime
 
-    def _warm_up(self, runtime, prof) -> None:
-        """Select the backend, JIT-compile binning and touch the model before the clock starts."""
+    def _warm_up(self, k: int, runtime, prof) -> None:
+        """Select the backend, JIT-compile binning and run the model on the path the lines take
+        (:meth:`_warm_model`) before the clock starts."""
         frame = np.zeros(self._buffers.shape[1:], self._buffers.dtype)
         for plan in self.plans:
             if plan.stage == 'raw':
@@ -1835,7 +1890,90 @@ class Pipeline:
             else:
                 binned = frame
             self.classifier.predict(binned, plan.columns)
+        self._warm_model(k, runtime, self._model)
         prof.take()
+
+    #: a model set while running applies after this long even if a worker has not warmed it up
+    #: yet (a worker busy for that long warms it on its first line, as without a warm-up)
+    WARM_UP_TIMEOUT_S = 20.0
+
+    def _warm_model(self, k: int, runtime, model: tuple) -> None:
+        """Run ``model`` (a ``_model`` tuple) once in worker ``k``'s thread on a still line of
+        each file, the way a job does: the device line when it takes one, else the host line.
+        CuPy compiles and loads the model's kernels (and the device steps') here, a numba engine
+        its functions, so that the first camera lines do not wait for them (the Jetson capture
+        of 2026-12: 2.0-2.4 s per worker). A failure is logged: the lines then show it."""
+        rng = np.random.default_rng(0)
+        shape, dtype = self._buffers.shape[1:], self._buffers.dtype
+        prof = StageProfiler()                                    # its times are no line's
+        regression = getattr(model[1], 'task', 'classification') == 'regression'
+        try:
+            if regression and self._reg_runtimes[k] is None:
+                self._new_regression_runtime(k)                   # in this thread (CUDA context)
+            for source, plan in enumerate(self.plans):
+                # a varied still frame: data-dependent branches (belt cut, NaN) go both ways
+                if np.issubdtype(dtype, np.integer):
+                    frames = [rng.integers(0, np.iinfo(dtype).max // 2, shape, dtype=dtype)]
+                else:
+                    frames = [rng.random(shape, dtype=np.float32).astype(dtype)]
+                job = _Job(-1, -1, -1, 0.0, source, 0, 0, 0.0, model, spatial_bin=self._spatial_bin)
+                lines = [job]
+                if self._spatial_bin == 2:
+                    frames.append(frames[0][::-1].copy())
+                    lines.append(replace(job))
+                on = _effective(plan, self._steps)
+                if runtime is not None and self._cal_ring is None and plan.stage == 'raw':
+                    # the first frame of a configuration runs the backend's checked host path:
+                    # then the device line once more
+                    for _ in range(2):
+                        if self._device_job(k, runtime, plan, on, lines, job, prof, frames) is not None:
+                            break
+                        self._host_job(k, runtime, plan, on, lines, job, prof, frames)
+                else:
+                    self._host_job(k, runtime, plan, on, lines, job, prof, frames)
+        except Exception as exc:                                  # noqa: BLE001 - logged, the lines go on
+            logger.warning("worker-%d could not warm up %s: %s: %s", k, getattr(model[1], 'path', 'the model'),
+                           type(exc).__name__, exc)
+
+    def _warm_pending(self, k: int, runtime) -> None:
+        """Warm the pending model up in worker ``k`` (one worker at a time: the others keep taking
+        lines with the running model), then let it run once every worker has (:meth:`_promote`)."""
+        pending = self._pending_model
+        if pending is None:
+            return
+        if k not in self._warmed and self._warm_lock.acquire(blocking=False):
+            try:
+                if self._pending_model is pending and k not in self._warmed:
+                    pushed = _nv.push('warm_up', f"warm-up w{k} generation {pending[0]}") if _nv.enabled() else False
+                    t = time.perf_counter()
+                    self._warm_model(k, runtime, pending)
+                    _nv.pop(pushed)
+                    logger.info("worker-%d warmed up %s in %.0f ms", k, getattr(pending[1], 'path', 'the model'),
+                                (time.perf_counter() - t) * 1000.0)
+                    with self._lock:
+                        if self._pending_model is pending:
+                            self._warmed.add(k)
+            finally:
+                self._warm_lock.release()
+        self._promote()
+
+    def _promote(self, force: bool = False) -> None:
+        """The pending model becomes the lines' model once every worker has warmed it up, after
+        :attr:`WARM_UP_TIMEOUT_S`, or when ``force`` (the pipeline stops)."""
+        with self._lock:
+            pending = self._pending_model
+            if pending is None:
+                return
+            late = time.perf_counter() - self._pending_t > self.WARM_UP_TIMEOUT_S
+            if not (force or late or len(self._warmed) >= self._n_workers):
+                return
+            self._model, self._pending_model = pending, None
+        if late and not force:
+            logger.warning("Model %s runs before every worker warmed it up (%d of %d after %.0f s)",
+                           getattr(pending[1], 'path', ''), len(self._warmed), self._n_workers,
+                           self.WARM_UP_TIMEOUT_S)
+        if _nv.enabled():
+            _nv.mark('model', f"model -> {getattr(pending[1], 'path', '')} generation {pending[0]}")
 
     # ----------------------------------------------------------------------- aggregator ---
 
