@@ -210,9 +210,9 @@ class ModelConfig:
     # trained. Raise it (0.03 .. 1) when live data falls to Background: the input is noisier than
     # the training cubes. Not the validated model any more: check the result on known material.
     mlc_reg_covar: float = 0.0
-    # regression packages (e.g. moisture): engine of the per-line prediction. 'auto' = the CPU
-    # kernel per line (a dot product per pixel: microseconds, less than one upload to a GPU);
-    # 'cupy_cuda' / 'opencv_cuda' run it on the GPU (falling back in hsi's order, then CPU).
+    # regression packages (e.g. moisture): engine of the per-line prediction. 'auto' = CUDA whenever
+    # usable (cupy_cuda, then opencv_cuda, then the CPU kernel: the CPU stays for the other stages);
+    # 'cupy_cuda' / 'opencv_cuda' start with that one (same fallbacks); 'cpu' = the CPU kernel only.
     regression_engine: str = 'auto'
     # classification models: engine of the per-line predict. 'auto' = CUDA whenever this process
     # can use it (self-tested against the CPU), else the CPU kernel; 'cupy_cuda' the same; 'cpu'
