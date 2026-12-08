@@ -7,8 +7,8 @@ why they stay off and the capture buttons explain how to start the program under
 from __future__ import annotations
 
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
-from PyQt5.QtWidgets import (QApplication, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
-                             QSpinBox, QVBoxLayout)
+from PyQt5.QtWidgets import (QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSpinBox,
+                             QVBoxLayout)
 
 from modules import profiling
 from widgets import icons
@@ -108,8 +108,7 @@ class ProfilingBox(QFrame):
         self.export = QPushButton("Export Report")
         self.export.setIcon(icons.icon('fa5s.file-export', _colour('text')))
         self.export.setToolTip("CSV summaries (NVTX ranges, kernels, CUDA API, memcpy, OS runtime) of the\n"
-                               "newest .nsys-rep, written next to it with 'nsys stats'\n"
-                               "(no report in the profiles folder: choose one)")
+                               "newest .nsys-rep, written next to it with 'nsys stats'")
         self.export.clicked.connect(self._on_export)
         buttons.addWidget(self.start)
         buttons.addWidget(self.export)
@@ -163,16 +162,10 @@ class ProfilingBox(QFrame):
         self._refresh()
 
     def _on_export(self) -> None:
-        report = self._capture.latest_report()
-        if report is None:                           # e.g. nsys profile -o elsewhere: pick the file
-            report, _ = QFileDialog.getOpenFileName(self, "Nsight Systems report to export",
-                                                    profiling.report_dir(create=True), "Nsight Systems report (*.nsys-rep)")
-            if not report:
-                _, text = self._capture.export()     # says where it looked and why
-                self.message.setText(text)
-                return
-        # the export thread emits the signal: Qt queues it to this (the GUI) thread
-        _, text = self._capture.export(report, done=self._export_done.emit)
+        # No file dialog: with no report the message says where it looked and how reports get there
+        # (a native GTK dialog on the Jetson hangs while the pipeline keeps the GIL busy).
+        # The export thread emits the signal: Qt queues it to this (the GUI) thread.
+        _, text = self._capture.export(done=self._export_done.emit)
         self.message.setText(text)
         self._refresh()
 

@@ -86,32 +86,72 @@ CuPy CatBoost มีราว 31 launch ต่อบรรทัด จึงม
 
 ## 7. Benchmark บน Jetson (`tools/bench_workers.py`)
 
-แต่ละ run เป็น child process ใหม่ สร้าง pipeline แบบเดียวกับ app จาก `simulation.json` เปลี่ยนแค่ workers, model, backend และ line rate
+แต่ละ run เป็น child process ใหม่ สร้าง pipeline แบบเดียวกับ app จาก `simulation.json` โดยเปลี่ยนแค่ workers, numba_threads, model, backend และ line rate
 ใช้ file playback (`source.kind=file`) เพราะกล้องจริงกำหนด rate ไม่ได้ ส่วน CPU/GPU load วัดจาก process แม่ผ่าน `/proc` และ sysfs จึงไม่แย่ง GIL ของตัวที่วัด
 
-ต่อ (model, backend, workers):
-1. **capacity**: `fps=0, overrun=block` วัดว่าทำได้สูงสุดกี่ lines/s
-2. **sustain** ที่ 122 / 250 / 492 และ 0.9 × capacity (`overrun=drop`): ผ่านเมื่อ lost = 0, processed ≥ 98 %, buffers ไม่โต และ p99 ≤ 250 ms
-   ค่า *sustainable throughput* = rate สูงสุดที่ผ่าน
+**แกนที่ทดสอบ:** model × backend (`gpu`, `gpu_pre` = hybrid, `cpu`, `opencv`) × workers × `--numba-threads` (เฉพาะ gpu_pre/cpu/opencv; `gpu` ใช้ค่าจาก config เพราะไม่เรียก numba ต่อบรรทัด) × `--omp-wait` (default / passive / active)
 
-ค่าที่วัดได้: processed lines/s, lost, latency p50/p95/p99/max (แยก queue/work/after), backlog, buffers, GPU load (sysfs `load`), CPU ทั้งเครื่อง, CPU ของ process (core) และของแต่ละ thread, GIL probe (sleep 2 ms ตื่นช้าไปเท่าไร), warm-up, เวลาสลับโมเดล, RSS, CuPy pool
+**ชนิดของ run:**
+- capacity (`fps=0, block`)
+- sustain ที่ 122 / 250 / 492 และ 0.9 × capacity (`drop`) ผ่านเมื่อ lost = 0, processed ≥ 98 %, buffers ไม่โต, p99 ≤ 250 ms และ drain ครบ
+- cold: cache ของ CuPy และ numba ว่าง (เหมือนเปิดครั้งแรกบนเครื่องใหม่)
 
-Backend presets: `gpu` (cupy_cuda + โมเดล CUDA), `gpu_pre` (cupy_cuda + โมเดล numba), `cpu` (cpu_fused + numba), `opencv`
+**Phase ของแต่ละ run (เก็บตัวเลขแยกกันทุก phase):**
 
+| phase | วัดอะไร |
+|---|---|
+| `cold_start` | launch → import → สร้าง pipeline (โหลดโมเดล, bind) |
+| `startup_warmup` | start → worker พร้อมทุกตัว |
+| `early` | บรรทัดช่วงแรกหลัง warm-up (`--settle` s) |
+| `steady` | ช่วงที่ใช้ตัดสิน: throughput, latency p50/p95/p99/**p99.9**, backlog, buffers, GPU/CPU |
+| `idle` | ลด rate เหลือ 5 lines/s: CPU ที่ยังถูกใช้ตอนไม่มีงาน = OpenMP spin |
+| `switch_cold` / `switch_warm` | สลับไปโมเดลใหม่ครั้งแรก กลับมา แล้วสลับไปโมเดลเดิมอีกครั้ง: ครั้งที่สองบอกว่าถ้า warm-up ไว้ตั้งแต่เริ่มโปรแกรมจะเหลือเท่าไร |
+| `drain` | หยุดแล้วนับว่าบรรทัดที่เข้าคิวถูกประมวลผลครบ (`processed == delivered`) |
+
+**Oversubscription / OpenMP:** `oversubscription` = numba threads ที่ worker ใช้จริงรวมกัน / core, run queue (`procs_running`), involuntary context switch ต่อวินาที, CPU ของ numba/OpenMP pool แยกจาก Python thread และ CPU ตอน idle
+
+**Execution path:** นับบรรทัดที่วิ่ง device line, ที่ device line ปฏิเสธ และที่ไปทาง host path พร้อม preprocessing backend ของทุก worker, engine ของโมเดล/regression และ fallback
+`path_ok` = run นั้นใช้ backend ตาม preset จริงหรือไม่ (`path_issues` บอกว่าต่างตรงไหน) run ที่ `path_ok = NO` จะถูกจัดอันดับไว้ท้ายสุด
+
+### ผล smoke test บน PC (ยืนยันว่าเครื่องมือทำงานได้ ไม่ใช้ตัดสิน)
+- ตรวจ fallback ได้: preset `gpu` บน PC ที่ไม่มี CUDA ถูกตีเป็น `path_ok = NO` ("classifier engine numba", "device line on 0 %")
+- **`numba_threads` มีผลเฉพาะ input แบบ raw:** ไฟล์ทดสอบเป็น binned ไม่มี preprocessing runtime worker จึงใช้ pool เต็ม 24 threads ทั้งที่ตั้งไว้ 4 เครื่องมือจะแจ้งเป็น path issue ไฟล์ทดสอบบน Jetson ต้องเป็น raw
+- **OpenMP spin ใหญ่มาก:** MLC บน CPU ที่ 122 lines/s และ 2 workers ใช้ CPU 17 core (ตอน idle ยัง 12 core) แต่ถ้าตั้ง `OMP_WAIT_POLICY=PASSIVE` จะเหลือ 0.9 core (idle 0.25) โดย p99 ขึ้นจาก 1.3 เป็น 2.7 ms บน Jetson ต้องดูว่า spin นี้แย่ง CPU จาก process กล้องหรือไม่
+- เวลาสลับโมเดลบน CPU ราว 50–65 ms ทั้งครั้งแรกและครั้งที่สอง (numba cache) บน GPU คาดว่าครั้งแรกจะนานกว่ามาก
+
+### ขั้นตอนบน Jetson
 ```bash
 sudo nvpmodel -m 0 && sudo jetson_clocks
-cd ~/hdf5-socket   # โฟลเดอร์ repo บน Jetson
-python3 tools/bench_workers.py \
-  --models models/CatBoost_20261204_Raw_1796364233.hsipkg models/MLC_SVN_20261204_1796351284.hsipkg \
-           models/XGBoost_pix_20261203_1796264510.hsipkg models/Mitragynine_Ridge_950-1650.hsipkg \
-  --backends gpu gpu_pre cpu --workers 1 2 3 4 --rates 122 250 492 \
-  --switch-model models/MLP_20261204_Raw_1796375870.hsipkg
+git pull
+# ต้องมีไฟล์ raw จากกล้อง (ไม่มี wavelength ใน header) แล้วใส่ --source <ไฟล์หรือโฟลเดอร์> ในทุกคำสั่งด้านล่าง
+# ก่อนเริ่ม tool จะเช็ก input และโหลดทุกโมเดล (preflight ~วินาที): ไม่มีไฟล์หรือโมเดลโหลดไม่ได้จะหยุดทันที
+# input ที่ไม่ใช่ raw จะเตือน (preset gpu ใช้ device line ไม่ได้) และถ้า 3 run ติดกันพังแบบเดียวกันจะหยุดทั้งชุด
+# 1) คัดกรอง (run ละ 6 s: capacity, 122, 492) -> shortlist.json (2 อันดับแรกต่อ model × backend)
+python3 tools/bench_workers.py --quick   --models models/CatBoost_20261204_Raw_1796364233.hsipkg models/MLC_SVN_20261204_1796351284.hsipkg            models/XGBoost_pix_20261203_1796264510.hsipkg models/Mitragynine_Ridge_950-1650.hsipkg   --backends gpu gpu_pre cpu --workers 1 2 3 4 --numba-threads 1 2 4 6 --omp-wait default passive
+# 2) วัดเต็มเฉพาะที่ผ่านการคัด: rate ทั้งหมด, cold start, idle, สลับโมเดล cold/warm
+python3 tools/bench_workers.py --shortlist bench_workers_<เวลา>/shortlist.json   --switch-model models/MLP_20261204_Raw_1796375870.hsipkg
 ```
+ผลอยู่ใน `bench_workers_<เวลา>/` (สร้างให้อัตโนมัติ): `summary.md` (อันดับดีที่สุดต่อ model × backend แล้วตามด้วยทุก run), `summary.csv`, `results.jsonl` (ทุก phase), `shortlist.json`, `platform.json` และ log ของแต่ละ run ส่งกลับมาทั้งโฟลเดอร์
 
-- ใช้เวลาราว 1.5–2 ชั่วโมง ถ้าอยากเช็คก่อนให้ใช้ `--quick` (workers 1 และ 4, run ละ 8 s)
-- ผลอยู่ใน `bench_workers_<เวลา>/`: `summary.md`, `summary.csv`, `results.jsonl` และ log ของแต่ละ run ส่งกลับมาทั้งโฟลเดอร์
-- `--source` หรือ `--set source.path=...` ถ้าไฟล์ทดสอบไม่ได้อยู่ใน `data/` (ควรเป็น cache ใน RAM ไม่ใช่ stream)
-- ข้อจำกัด: จำลองแค่การเรียก `snapshot` ของ GUI ที่ 30 Hz ไม่ได้วาดจริง ซึ่ง nsys พบว่าการวาดใช้ GIL ราว 62–65 % ดังนั้นค่าที่ได้คือขอบบน หลังได้จำนวน worker ที่ดีที่สุดแล้วควรยืนยันด้วยการรัน app จริงกับกล้อง แล้วอ่าน log `[profile]`
+### Startup warm-up เพื่อลดผลตอนสลับโมเดล (ยังไม่ทำ รอผล)
+- ตัดสินจาก `switch_cold_ms` เทียบกับ `switch_warm_ms` และ `switch_cold_buffers_max` เมื่อ workers = 1
+- ถ้าครั้งแรกนานกว่ามาก และที่ workers = 1 buffers ใกล้เต็ม (เกิน ~50 % ของ 256) ทางเลือกคือ warm-up ทุกโมเดลในโฟลเดอร์ที่ GUI ให้เลือก ใน worker ทุกตัวตอนเริ่มโปรแกรม (ก่อนเปิดกล้อง)
+  - CuPy โหลด kernel ตาม op และ dtype ไม่ใช่ตามโมเดล ดังนั้นแค่ warm-up โมเดลหนึ่งตัวต่อชนิด (MLC, CatBoost, XGB, MLP, SVM, linear, regression) ก็อาจพอ
+  - แลกกับเวลาเปิดโปรแกรมที่นานขึ้น ซึ่งดูได้จาก `startup_warmup_s`
+- ถ้า `switch_warm` ก็ยังนาน แปลว่าต้นทุนอยู่ที่การ bind หรืออัปโหลดน้ำหนัก ไม่ใช่การ compile kernel การ warm-up ตอนเริ่มโปรแกรมจะไม่ช่วย
 
-smoke test บน PC (CPU, MLC_SVN, ไม่มี GPU): workers 1 = 1,605 lines/s, workers 2 = 2,363 lines/s, 60 lines/s ผ่านทั้งคู่ สลับไป XGBoost ใช้ 6–11 ms
-ตัวเลขนี้ใช้ยืนยันแค่ว่าเครื่องมือทำงานได้ ไม่ได้ใช้ตัดสิน
+### ยืนยันกับ app จริง (GUI + กล้อง บน Jetson)
+หลังได้ configuration ที่ดีที่สุดของแต่ละ backend ให้รัน app จริงด้วย config นั้น แล้วเก็บ log
+```bash
+python3 gui.py --live --workers 2 --set processing.numba_threads=4 --set corrections.backend=cupy_cuda   2>&1 | tee app_gpu_w2.log      # ใช้งานจริงอย่างน้อย 5 นาที สลับโมเดล 1-2 ครั้ง
+OMP_WAIT_POLICY=PASSIVE python3 gui.py ...   # ถ้า benchmark ชี้ว่า passive ดีกว่า
+python3 tools/profile_log_summary.py app_gpu_w2.log
+```
+`profile_log_summary.py` สรุปจาก `[profile]` ทุก 5 s:
+- steady state (ตัดช่วง 30 s แรกและ 15 s หลังสลับโมเดล): rate ของกล้องและที่ประมวลผลได้, lost, buffers, backlog, ค่า median และ max ของ p50/p99
+- การสลับโมเดลแต่ละครั้ง: เวลา warm-up ของแต่ละ worker และ p99/buffers หลังสลับ
+- backend ที่ใช้จริงและ fallback ทุกบรรทัดใน log
+
+app log มีแค่ p50/p99 ต่อช่วง ไม่มี p99.9 จึงต้องใช้ตัวเลขจาก benchmark ส่วนที่ app เพิ่มเข้ามาคือภาระของ GUI ที่วาดจริงและ process กล้องจริง
+
+ยังไม่ refactor CUDA stream หรือ worker architecture จนกว่าจะได้ผลรอบนี้
