@@ -223,15 +223,55 @@ def _hot16(img, target, neighbour, count, n):
     flat[target.view(np.ndarray)] = np.rint(average).astype(np.uint16)
 
 
-_KERNELS = {'remap16': _remap16, 'bin16': _bin16, 'dark16': _dark16, 'hot16': _hot16}
+def _xgb_line(line, row_stride, columns, n_bands, snv, affine, shift, n_features, feature, threshold,
+              left, value, roots, tree_class, n_trees, depth, base, n_classes, class_ids, invalid,
+              margins, winner, valid_out, ids):
+    """``inference_engine._XGB_LINE``: per pixel (block) the bands, SNV, features, the tree walk
+    (float32 comparisons), the margins and the class, in the kernel's arithmetic."""
+    h = lambda a: a.view(np.ndarray)                                      # noqa: E731
+    x = h(line).reshape(-1, int(row_stride))
+    z = x[:, h(columns)].astype(np.float64)
+    with np.errstate(invalid='ignore', over='ignore', divide='ignore'):
+        if snv:
+            z = z - z.sum(axis=1, keepdims=True) / int(n_bands)
+            deviation = np.sqrt((z * z).sum(axis=1) / int(n_bands))
+            valid = (deviation > 0.0) & np.isfinite(deviation)
+            z = np.where(valid[:, None], z / np.where(valid, deviation, 1.0)[:, None], 0.0)
+        else:
+            valid = np.isfinite(z).all(axis=1)
+            z = np.where(valid[:, None], z, 0.0)
+        g = z @ h(affine).reshape(int(n_bands), int(n_features)) + h(shift)
+    valid &= np.isfinite(g).all(axis=1)
+    g = np.where(valid[:, None], g, h(shift)[None, :]).astype(np.float32)
+    feature, threshold, left = h(feature), h(threshold), h(left)
+    node = np.broadcast_to(h(roots), (g.shape[0], int(n_trees))).astype(np.int64)
+    for _ in range(int(depth)):
+        node = left[node] + (np.take_along_axis(g, feature[node], axis=1) >= threshold[node])
+    onehot = np.zeros((int(n_trees), int(n_classes)))
+    onehot[np.arange(int(n_trees)), h(tree_class)] = 1.0
+    m = h(value)[node] @ onehot + h(base)
+    h(margins).reshape(-1, int(n_classes))[:] = m
+    best = m.argmax(axis=1)
+    h(winner)[:] = best
+    h(valid_out)[:] = valid
+    out = h(class_ids)[best]
+    if invalid >= 0:
+        out = np.where(valid, out, np.uint8(invalid))
+    h(ids)[:] = out
+
+
+_KERNELS = {'remap16': _remap16, 'bin16': _bin16, 'dark16': _dark16, 'hot16': _hot16, 'xgb_line': _xgb_line}
 
 
 class _RawKernel:
+    launches = 0
+
     def __init__(self, source, name):
         assert f'void {name}(' in source
         self.run = _KERNELS[name]
 
-    def __call__(self, grid, block, args):
+    def __call__(self, grid, block, args, shared_mem=0):
+        _RawKernel.launches += 1
         self.run(*args)
 
 
@@ -289,7 +329,7 @@ def fake_cupy():
         # array calls of regression_engines.CupyEngine
         sqrt=_on_device(np.sqrt), isfinite=_on_device(np.isfinite),
         stack=lambda arrays: np.stack(arrays).view(DeviceArray),
-        uint8=np.uint8, bool_=np.bool_, intp=np.intp,
+        uint8=np.uint8, bool_=np.bool_, intp=np.intp, int32=np.int32,
     )
 
 
