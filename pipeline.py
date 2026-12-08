@@ -1169,7 +1169,13 @@ class Pipeline:
                 # never below zero when the zone was resized after a reset
                 counts = np.maximum(counts - held_counts, 0)
                 counted_lines = max(counted_lines - held_lines, 0)
-                value_stats = np.maximum(value_stats - held_stats, 0.0)
+                # the sum (index 1) may be negative (a regression predicts below zero): clamp
+                # only the counts and the sum of squares, else a negative mean reads 0.0
+                value_stats = value_stats - held_stats
+                if value_stats[0] <= 0.0:
+                    value_stats[:] = 0.0
+                else:
+                    value_stats[[0, 2, 3]] = np.maximum(value_stats[[0, 2, 3]], 0.0)
             regression = self._task == 'regression'
             value_canvas = (self._value_canvas[::rs, columns[offsets]]
                             if regression and self._value_canvas is not None else None)
