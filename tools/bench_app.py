@@ -80,7 +80,8 @@ def _label(cfg) -> str:
 def run_one(args, cfg: dict, models: list[str], out_dir: Path, gpu_path) -> dict:
     label = _label(cfg)
     plan = {'models': models, 'steady_s': args.steady_s, 'switch_window_s': args.switch_window_s,
-            'settle_timeout_s': args.settle_timeout, 'warmup_timeout_s': 300.0, 'tab': 0,
+            'settle_timeout_s': args.settle_timeout, 'drain_timeout_s': args.drain_timeout,
+            'warmup_timeout_s': 300.0, 'tab': 0,
             'background': args.background,
             'maximize': not args.no_maximize}
     plan_path = out_dir / f'{label}.plan.json'
@@ -217,6 +218,10 @@ def _verdict(result: dict, max_p99: float) -> tuple[bool, list[str]]:
             why.append(f"{name}: buffers growing ({w['buffers_growth']})")
         if (w.get('latency_p99') or 0.0) > max_p99:
             why.append(f"{name}: p99 {w['latency_p99']:.1f} ms")
+    for name, before in (('steady_a', 'warmup'), ('steady_b', 'drain_b')):
+        w = phases.get(before)
+        if w and not w.get('settled'):
+            why.append(f"{name}: began with a backlog ({before} not worked off in {w.get('settle_s')} s)")
     for name in SWITCHES:
         w = phases.get(name)
         if w and w.get('pipeline_dropped'):
@@ -270,6 +275,8 @@ def _row(r: dict) -> dict:
     row.update({'startup_s': ph.get('startup', {}).get('seconds'), 'warmup_running_s': warm.get('running_s'),
                 'warmup_total_s': warm.get('seconds'), 'warmup_settled': warm.get('settled'),
                 'warmup_latency_max': warm.get('latency_max'), 'warmup_dropped': warm.get('pipeline_dropped')})
+    drain = ph.get('drain_b', {})
+    row.update({'drain_b_s': drain.get('settle_s'), 'drain_b_settled': drain.get('settled')})
     for name in SWITCHES:
         w = ph.get(name, {})
         row[f'{name}_ms'], row[f'{name}_latency_max'] = w.get('switch_ms'), w.get('latency_max')
@@ -337,7 +344,7 @@ def write_summary(out_dir: Path, results: list[dict], top: int) -> None:
              'backlog_max_a', 'buffers_max_a', 'buffers_growth_a', 'gpu_load_mean', 'cpu_app_cores', 'cpu_gui_pct',
              'cpu_workers_pct', 'cpu_camera_process_cores', 'device_share_a', 'device_share_b',
              'background_model', 'rss_peak_mb', 'system_used_mb', 'startup_s',
-             'warmup_total_s', 'switch_cold_ms', 'switch_warm_ms', 'switch_cold_latency_max', 'shutdown_s',
+             'warmup_total_s', 'warmup_settled', 'drain_b_s', 'drain_b_settled', 'switch_cold_ms', 'switch_warm_ms', 'switch_cold_latency_max', 'shutdown_s',
              'camera_released', 'path_issues', 'why_not']
     md += ['', '## Runs', '', '| ' + ' | '.join(short) + ' |', '|' + '---|' * len(short)]
     md += ['| ' + ' | '.join(_fmt(r.get(k)) for k in short) + ' |' for r in rows]
@@ -399,7 +406,11 @@ def main(argv=None) -> int:
                    help='OMP_WAIT_POLICY of the numba pool (environment, not configuration)')
     p.add_argument('--steady-s', type=float, default=60.0, help='seconds of each steady phase')
     p.add_argument('--switch-window-s', type=float, default=5.0, help='seconds measured after a model switch')
-    p.add_argument('--settle-timeout', type=float, default=20.0)
+    p.add_argument('--settle-timeout', type=float, default=20.0,
+                   help='seconds to wait after the start for the queued lines to be worked off')
+    p.add_argument('--drain-timeout', type=float, default=60.0,
+                   help="seconds to wait after the first switch for its backlog to be worked off "
+                        "before steady_b (not settled: the run says so)")
     p.add_argument('--max-p99-ms', type=float, default=250.0)
     p.add_argument('--camera-release-s', type=float, default=3.0, help='pause between closing and reopening the camera')
     p.add_argument('--run-timeout', type=float, default=1200.0, help='a run still going after this is killed')

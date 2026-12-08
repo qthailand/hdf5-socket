@@ -37,6 +37,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import threading
 
 import joblib
 import numpy as np
@@ -1728,7 +1729,17 @@ class HsiXgbClassifier(_HsiPackageBase):
     _CPU_ENGINES = ('numba', 'numpy')
 
     def _make_gpu(self, cupy):
-        return _XgbCupy(self, cupy)
+        """The CUDA engine, fused (one kernel launch per line) when the fused kernel compiles and
+        passes the self-test against the CPU; else the CuPy calls (the reason logged)."""
+        gpu = _XgbCupy(self, cupy)
+        try:
+            gpu.fuse()
+            self._gpu_self_test(gpu)
+        except Exception as exc:
+            gpu.unfuse()
+            logger.warning("XGBoost %s: fused CUDA kernel not used (%s: %s); CuPy calls",
+                           os.path.basename(str(getattr(self, 'path', ''))), type(exc).__name__, exc)
+        return gpu
 
     def _reference_scores(self, binned: np.ndarray, columns) -> tuple[np.ndarray, np.ndarray]:
         return self._margins(binned, columns)
@@ -2029,10 +2040,128 @@ class _MlpCupy(_CupyLine):
         return scores.argmax(axis=1)
 
 
+#: The whole XGBoost chain of one line in one launch (:meth:`_XgbCupy.fuse`): a block per pixel.
+#: The block gathers the pixel's training bands (float64), applies SNV (population SD) if the
+#: package does, the features ``z @ affine + shift`` (float64; a pixel without valid ones takes
+#: ``shift``, as on the CPU), then its threads walk the trees (features compared as float32, a
+#: leaf points to itself with threshold +inf) and sum the leaf values per class (float64); thread
+#: 0 writes the margins, the first largest (the class index), whether the pixel had features and
+#: its class id (``invalid`` for one without, when the model has such a class). The sums run in
+#: another order than the CPU's: margins may differ in the last bits (the self-test allows it).
+_XGB_LINE = r"""
+typedef @LINE_T@ line_t;
+
+__device__ double xgb_block_sum(double* red, double v) {
+    const int tid = threadIdx.x;
+    red[tid] = v;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) red[tid] += red[tid + s];
+        __syncthreads();
+    }
+    const double total = red[0];
+    __syncthreads();
+    return total;
+}
+
+extern "C" __global__ void xgb_line(
+    const line_t* line, const long long row_stride, const long long* columns, const int n_bands,
+    const int snv, const double* affine, const double* shift, const int n_features,
+    const int* feature, const float* threshold, const int* left, const double* value,
+    const int* roots, const int* tree_class, const int n_trees, const int depth,
+    const double* base, const int n_classes, const unsigned char* class_ids, const int invalid,
+    double* margins, int* winner, unsigned char* valid_out, unsigned char* ids)
+{
+    extern __shared__ double shared[];
+    double* red = shared;                       /* blockDim.x */
+    double* z = red + blockDim.x;               /* n_bands */
+    double* g = z + n_bands;                    /* n_features */
+    const int tid = threadIdx.x, nt = blockDim.x;
+    const long long p = blockIdx.x;
+    const line_t* row = line + p * row_stride;
+
+    double sum = 0.0, bad = 0.0;
+    for (int b = tid; b < n_bands; b += nt) {
+        const double v = (double)row[columns[b]];
+        z[b] = v;
+        sum += v;
+        if (!isfinite(v)) bad += 1.0;
+    }
+    bool valid;
+    if (snv) {
+        const double mean = xgb_block_sum(red, sum) / n_bands;
+        double squares = 0.0;
+        for (int b = tid; b < n_bands; b += nt) {
+            const double d = z[b] - mean;
+            z[b] = d;
+            squares += d * d;
+        }
+        const double deviation = sqrt(xgb_block_sum(red, squares) / n_bands);
+        valid = deviation > 0.0 && isfinite(deviation);
+        for (int b = tid; b < n_bands; b += nt) z[b] = valid ? z[b] / deviation : 0.0;
+    } else {
+        valid = xgb_block_sum(red, bad) == 0.0;
+        if (!valid) for (int b = tid; b < n_bands; b += nt) z[b] = 0.0;
+    }
+    __syncthreads();
+
+    double not_finite = 0.0;
+    for (int j = tid; j < n_features; j += nt) {
+        double acc = 0.0;
+        for (int b = 0; b < n_bands; ++b) acc += z[b] * affine[(long long)b * n_features + j];
+        acc += shift[j];
+        g[j] = acc;
+        if (!isfinite(acc)) not_finite += 1.0;
+    }
+    valid = valid && xgb_block_sum(red, not_finite) == 0.0;
+    if (!valid) for (int j = tid; j < n_features; j += nt) g[j] = shift[j];
+    __syncthreads();
+
+    double acc[@MAX_CLASSES@];
+    for (int c = 0; c < n_classes; ++c) acc[c] = 0.0;
+    for (int t = tid; t < n_trees; t += nt) {
+        int node = roots[t];
+        for (int d = 0; d < depth; ++d)
+            node = left[node] + (((float)g[feature[node]] >= threshold[node]) ? 1 : 0);
+        acc[tree_class[t]] += value[node];
+    }
+    for (int c = 0; c < n_classes; ++c) {
+        const double total = xgb_block_sum(red, acc[c]);
+        if (tid == 0) margins[p * n_classes + c] = base[c] + total;
+    }
+    if (tid == 0) {
+        int best = 0;
+        double top = margins[p * n_classes];
+        for (int c = 1; c < n_classes; ++c) {
+            const double m = margins[p * n_classes + c];
+            if (m > top) { top = m; best = c; }
+        }
+        winner[p] = best;
+        valid_out[p] = valid ? 1 : 0;
+        ids[p] = (!valid && invalid >= 0) ? (unsigned char)invalid : class_ids[best];
+    }
+}
+"""
+
+#: C type of a line's dtype the fused kernel reads as it is (others: converted to float64 first)
+_LINE_CTYPES = {np.dtype(np.float32): 'float', np.dtype(np.float64): 'double',
+                np.dtype(np.uint16): 'unsigned short', np.dtype(np.int16): 'short',
+                np.dtype(np.uint8): 'unsigned char', np.dtype(np.int32): 'int',
+                np.dtype(np.uint32): 'unsigned int'}
+_XGB_THREADS = 128            # threads per pixel (a power of two: the block sums halve it)
+_XGB_MAX_CLASSES = 32         # per-thread class sums (registers / local memory)
+_XGB_MAX_SHARED = 48 * 1024   # the default dynamic shared memory of a block
+
+
 class _XgbCupy(_CupyLine):
     """Gradient-boosted trees (``XgbModel.leaves``): features float64, compared as float32; all
     pixels and trees step one level at a time (a leaf points to itself), leaf values summed per
-    class in float64 (a product with the trees' one-hot classes)."""
+    class in float64 (a product with the trees' one-hot classes).
+
+    After :meth:`fuse` (the default of :class:`HsiXgbClassifier`) a line is **one kernel launch**
+    (:data:`_XGB_LINE`) instead of tens of CuPy calls: on a Jetson every call is a launch, and
+    every launch takes the GIL (the CatBoost capture of 2026-12: 70 % of the model's time waiting
+    for it; the bench of 2026-12-08: a ~95 lines/s ceiling for XGBoost whatever the workers)."""
     chunk = 1024
 
     def __init__(self, clf, cupy=None) -> None:
@@ -2050,6 +2179,94 @@ class _XgbCupy(_CupyLine):
         self._onehot = self.up(onehot, np.float64)
         self._base = self.up(xgb.base_score, np.float64)
         self._depth = int(xgb.depth)
+        self._n_trees, self._n_features = int(xgb.roots.size), int(clf._affine.shape[1])
+        self._xgb = xgb
+        self._kernels = None                        # {line C type: RawKernel} once fused
+        self._lock = threading.Lock()
+
+    @property
+    def fused(self) -> bool:
+        return self._kernels is not None
+
+    def fuse(self) -> None:
+        """One kernel launch per line from now on (:data:`_XGB_LINE`, compiled here for float32
+        lines, other line types on their first line). Raises when the package cannot run so (L2
+        normalization, more than ``_XGB_MAX_CLASSES`` classes, too many bands for the block's
+        shared memory) or the kernel does not compile; the caller then keeps the CuPy calls."""
+        if self._l2 is not None:
+            raise RuntimeError('L2-normalized package (its norm is not in the fused kernel)')
+        if self._base.size > _XGB_MAX_CLASSES:
+            raise RuntimeError(f'{self._base.size} classes (the fused kernel takes {_XGB_MAX_CLASSES})')
+        n_bands = int(self._affine.shape[0])
+        if self._shared_bytes(n_bands) > _XGB_MAX_SHARED:
+            raise RuntimeError(f'{n_bands} bands and {self._n_features} features do not fit in shared memory')
+        xgb = self._xgb
+        self._nodes = (self.up(xgb.feature, np.int32), self.up(xgb.threshold, np.float32),
+                       self.up(xgb.left, np.int32), self.up(xgb.value, np.float64),
+                       self.up(xgb.roots, np.int32), self.up(xgb.tree_class, np.int32))
+        self._kernels = {}
+        self._kernel(np.dtype(np.float32))
+
+    def unfuse(self) -> None:
+        self._kernels = None
+
+    def _shared_bytes(self, n_bands: int) -> int:
+        return 8 * (_XGB_THREADS + n_bands + self._n_features)
+
+    def _kernel(self, dtype: np.dtype):
+        ctype = _LINE_CTYPES[np.dtype(dtype)]
+        kernel = self._kernels.get(ctype)
+        if kernel is None:
+            with self._lock:                         # workers share the engine: compile once
+                kernel = self._kernels.get(ctype)
+                if kernel is None:
+                    source = _XGB_LINE.replace('@LINE_T@', ctype).replace('@MAX_CLASSES@', str(_XGB_MAX_CLASSES))
+                    kernel = self._cp.RawKernel(source, 'xgb_line')
+                    self._kernels[ctype] = kernel
+        return kernel
+
+    def _launch(self, x, columns):
+        """``(margins (n, K) float64, class index (n,) int32, valid (n,) uint8, class id (n,) uint8)``
+        on the device: one launch for the line."""
+        cp = self._cp
+        line = self.up(x)
+        if np.dtype(line.dtype) not in _LINE_CTYPES:
+            line = line.astype(cp.float64)
+        line = cp.ascontiguousarray(line)
+        n = int(line.shape[0])
+        cols = self.cached(columns)
+        k = int(self._base.size)
+        margins = cp.empty((n, k), cp.float64)
+        winner, valid, ids = cp.empty(n, cp.int32), cp.empty(n, cp.uint8), cp.empty(n, cp.uint8)
+        if n:
+            n_bands = int(cols.size)
+            self._kernel(line.dtype)(
+                (n,), (_XGB_THREADS,),
+                (line, np.int64(line.shape[1]), cols, np.int32(n_bands), np.int32(self._snv),
+                 self._affine, self._shift, np.int32(self._n_features), *self._nodes,
+                 np.int32(self._n_trees), np.int32(self._depth), self._base, np.int32(k),
+                 self._class_ids, np.int32(self._invalid), margins, winner, valid, ids),
+                shared_mem=self._shared_bytes(n_bands))
+        return margins, winner, valid, ids
+
+    def _run(self, x, columns):
+        if not self.fused:
+            return super()._run(x, columns)
+        margins, _, valid, _ = self._launch(x, columns)
+        return margins, valid.astype(self._cp.bool_)
+
+    def predict(self, x, columns) -> tuple[np.ndarray, np.ndarray]:
+        if not self.fused:
+            return super().predict(x, columns)
+        _, winner, valid, _ = self._launch(x, columns)
+        out = self._cp.concatenate([winner, valid.astype(self._cp.int32)]).get()        # one download
+        n = int(winner.shape[0])
+        return out[:n].astype(np.intp), out[n:] > 0
+
+    def predict_ids(self, x, columns):
+        if not self.fused:
+            return super().predict_ids(x, columns)
+        return self._launch(x, columns)[3]
 
     def scores(self, z, valid):
         cp = self._cp

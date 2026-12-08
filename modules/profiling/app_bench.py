@@ -15,6 +15,9 @@ Phases (each reported by a ``BENCH {"event": "phase_end", ...}`` line on stdout)
 * ``steady_a``  ``steady_s`` with the first model (the measured window)
 * ``switch_cold``  to the second model (its kernels never ran in this process): until every
                 worker has warmed it up, plus ``switch_window_s``
+* ``drain_b``  until the lines queued during the switch are worked off (buffers in use back to
+                a few per worker for a whole second, at most ``drain_timeout_s``): ``steady_b`` then
+                measures the second model, not the first one's backlog
 * ``steady_b``  ``steady_s`` with the second model
 * ``switch_back``  to the first model again, ``switch_warm`` to the second again (both warm)
 * ``shutdown``  window closed: pipeline stopped, camera closed, its process ended
@@ -312,6 +315,26 @@ class AppBench:
                 return entry
         return None
 
+    def _settle(self, timeout: float, out: dict):
+        """Wait until the queued lines are worked off: the most buffers in use during a whole
+        second at most ``max(2 per worker + 4, 5 % of the pool)``; ``out['settled']`` says whether
+        that happened before ``timeout`` (a model slower than the camera never gets there)."""
+        p = self.pipeline
+        drained = max(2 * len(getattr(p, '_ready', ()) or (1,)) + 4, int(0.05 * p._n_buffers))
+        t0 = t_window = time.perf_counter()
+        peak = 0
+        out.update(settled=False, drained_buffers=drained)
+        while time.perf_counter() - t0 < timeout:
+            s = getattr(self.window, '_last_snapshot', None)
+            peak = max(peak, s.buffers_in_use if s is not None else p._n_buffers)
+            if time.perf_counter() - t_window >= 1.0:
+                if peak <= drained:
+                    out['settled'] = True
+                    break
+                peak, t_window = 0, time.perf_counter()
+            yield
+        out['settle_s'] = round(time.perf_counter() - t0, 2)
+
     def _switch(self, name: str, path: str):
         entry = self._entry(path)
         if entry is None or not entry.usable:
@@ -351,19 +374,9 @@ class AppBench:
         while (not all(self._entry(m) for m in models)) and time.perf_counter() - t0 < timeout:
             yield                                      # the window's own model scan
         scanned_s = time.perf_counter() - t0
-        previous, peak, t_window = None, 0, time.perf_counter()
-        settled = False
-        settle_end = time.perf_counter() + float(plan.get('settle_timeout_s', 20.0))
-        while time.perf_counter() < settle_end:
-            s = getattr(self.window, '_last_snapshot', None)
-            peak = max(peak, s.buffers_in_use if s is not None else 0)
-            if time.perf_counter() - t_window >= 1.0:
-                if previous is not None and peak <= previous + 1 and peak < 0.5 * self.pipeline._n_buffers:
-                    settled = True
-                    break
-                previous, peak, t_window = peak, 0, time.perf_counter()
-            yield
-        self._end(running_s=round(running_s, 2), models_listed_s=round(scanned_s, 2), settled=settled,
+        settle = {}
+        yield from self._settle(float(plan.get('settle_timeout_s', 20.0)), settle)
+        self._end(running_s=round(running_s, 2), models_listed_s=round(scanned_s, 2), **settle,
                   workers_ready=all(e.is_set() for e in self.pipeline._ready))
 
         steady = float(plan.get('steady_s', 30.0))
@@ -372,6 +385,10 @@ class AppBench:
         self._end(**self._execution())
         if len(models) > 1:
             yield from self._switch('switch_cold', models[1])
+            self._start('drain_b')                     # the switch's backlog is not steady_b's
+            drain = {}
+            yield from self._settle(float(plan.get('drain_timeout_s', 60.0)), drain)
+            self._end(**drain)
             self._start('steady_b')
             yield from self._wait(steady)
             self._end(**self._execution())
