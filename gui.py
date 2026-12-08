@@ -2947,6 +2947,29 @@ def _to_gray8(frame: np.ndarray, size=None) -> np.ndarray:
     return np.clip(scaled, 0, 255).astype(np.uint8)
 
 
+#: every run also logs to logs/gui_<date>_<time>.log beside gui.py; the newest ones are kept
+LOG_DIR = Path(__file__).resolve().parent / 'logs'
+LOG_KEEP = 30
+
+
+def _log_to_file() -> Path | None:
+    """Add a file handler (the console log as well, e.g. the ``[profile]`` lines every 5 s), so that a
+    run started without a terminal can still be read afterwards; removes the oldest beyond ``LOG_KEEP``."""
+    try:
+        LOG_DIR.mkdir(exist_ok=True)
+        for old in sorted(LOG_DIR.glob('gui_*.log'))[:-(LOG_KEEP - 1)]:
+            old.unlink(missing_ok=True)
+        path = LOG_DIR / time.strftime('gui_%Y%m%d_%H%M%S.log')
+        handler = logging.FileHandler(path, encoding='utf-8')
+    except OSError as exc:
+        logger.warning("No log file (%s): console only", exc)
+        return None
+    handler.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] (%(threadName)-10s) %(message)s'))
+    logging.getLogger().addHandler(handler)
+    logger.info("Log file: %s", path)
+    return path
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -2967,8 +2990,9 @@ def main() -> None:
                         help='benchmark run (tools/bench_app.py): the agent of modules/profiling/app_bench.py '
                              'watches this run and closes the window at the end; the settings are a private copy')
     args = parser.parse_args()
+    _log_to_file()
 
-    overrides = {'camera': {'fps': args.fps}, 'processing': {'workers': args.workers},
+    overrides ={'camera': {'fps': args.fps}, 'processing': {'workers': args.workers},
                  'display': {'theme': args.theme}, 'source': {'kind': 'camera' if args.live else None}}
     try:
         explicit = parse_set_overrides(args.set)

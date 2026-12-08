@@ -25,6 +25,8 @@ _TIME = re.compile(r'^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),(\d{3})')
 _PROFILE = re.compile(r'\[profile\] backend=(?P<backend>.+?) cam=(?P<cam>[\d.]+)/s proc=(?P<proc>[\d.]+)/s '
                       r'lost=(?P<lost>\d+) buffers=(?P<used>\d+)/(?P<buffers>\d+) latency p50=(?P<p50>[\d.]+) '
                       r'p99=(?P<p99>[\d.]+) ms.*?backlog=(?P<backlog>\d+)')
+_PATH = re.compile(r'lines gpu=(?P<gpu>\d+) cpu=(?P<cpu>\d+)(?: \((?P<why>[^)]*)\))?')
+_STAGE = re.compile(r'(\w+)=([\d.]+)ms')
 _SWITCH = re.compile(r'Model -> (?P<path>.+?) \(generation (?P<gen>\d+)\)')
 _WARMED = re.compile(r'worker-(?P<k>\d+) warmed up (?P<path>.+?) in (?P<ms>\d+) ms')
 _EARLY = re.compile(r'Model (?P<path>.+?) runs before every worker warmed it up')
@@ -52,6 +54,10 @@ def summarize(lines, skip_s: float = 30.0, switch_margin_s: float = 15.0) -> dic
         if (m := _PROFILE.search(line)):
             row = {k: float(v) for k, v in m.groupdict().items() if k != 'backend'}
             row.update(t=rel, backend=m.group('backend'))
+            if (path := _PATH.search(line)):           # lines on the GPU device line / host path
+                row.update(gpu=int(path.group('gpu')), cpu=int(path.group('cpu')), why=path.group('why') or '')
+            if '|' in line:                            # mean ms per stage of the interval
+                row['stages'] = {k: float(v) for k, v in _STAGE.findall(line.rsplit('|', 1)[1])}
             profiles.append(row)
         elif (m := _SWITCH.search(line)):
             switches.append({'t': rel, 'model': m.group('path'), 'generation': int(m.group('gen'))})
@@ -86,6 +92,15 @@ def summarize(lines, skip_s: float = 30.0, switch_margin_s: float = 15.0) -> dic
             'backlog_max': int(max(r['backlog'] for r in rows)),
             'latency_p50_median': stat('p50', statistics.median), 'latency_p99_median': stat('p99', statistics.median),
             'latency_p99_max': stat('p99', max)}
+        paths = [r for r in rows if 'gpu' in r]
+        if paths:
+            gpu, cpu = sum(r['gpu'] for r in paths), sum(r['cpu'] for r in paths)
+            out['steady']['gpu_line_share'] = round(gpu / max(1, gpu + cpu), 3)
+            out['steady']['not_gpu_because'] = sorted({r['why'] for r in paths if r['why']})
+        names = dict.fromkeys(n for r in rows for n in r.get('stages', {}))
+        out['steady']['stage_ms_median'] = {n: round(statistics.median(r['stages'][n] for r in rows
+                                                                       if n in r.get('stages', {})), 3)
+                                            for n in names}
     if profiles:
         out['lost_total'] = int(profiles[-1]['lost'])
     out['switches'] = []

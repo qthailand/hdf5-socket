@@ -1647,6 +1647,10 @@ class Pipeline:
                 done = None
                 if runtime is not None and self._cal_ring is None:
                     done = self._device_job(k, runtime, plan, on, lines, job, prof)
+                elif runtime is None:
+                    self._declined = f"preprocessing backend {self.backend_name}, not CuPy"
+                else:
+                    self._declined = 'calibration capture open'
                 self._device_line[k] = done is not None
                 if done is not None:
                     self._lines_device[k] += len(lines)
@@ -1746,13 +1750,18 @@ class Pipeline:
         caller then runs :meth:`_host_job`, which gives the same result."""
         cp = getattr(runtime, 'array_module', None)
         if cp is None or plan.stage != 'raw':
+            self._declined = f"input stage {plan.stage}" if cp is not None else 'preprocessing runtime not CuPy'
             return None
         _, classifier, columns, background = job.model
         cols = columns[job.source]
         regression = getattr(classifier, 'task', 'classification') == 'regression'
         accepts = getattr(classifier, 'accepts_device', None)
         if accepts is None or not (accepts(cols, self._reg_runtimes[k]) if regression else accepts(cols)):
-            self._declined = f"model {os.path.basename(str(getattr(classifier, 'path', '')))} not on CUDA here"
+            from inference_engine import Resampled
+            engine = (f"regression engine {getattr(self._reg_runtimes[k], 'name', '?')}" if regression
+                      else f"engine {getattr(classifier, 'engine', '?')}")
+            self._declined = (f"model {os.path.basename(str(getattr(classifier, 'path', '')))} not on CUDA here "
+                              f"({engine}{', resampled bands' if isinstance(cols, Resampled) else ''})")
             return None
         if background is not None and not background.accepts_device(job.source):
             from inference_engine import Resampled
@@ -2036,6 +2045,7 @@ class Pipeline:
         stage_t = log_t = time.perf_counter()
         stage_acc: dict[str, list] = {}
         log_acc: dict[str, list] = {}
+        log_path = (sum(self._lines_device), sum(self._lines_host))     # (gpu, cpu) lines at the last log
         try:
             while self._workers_done < self._n_workers:
                 if self._state == 'starting':
@@ -2091,12 +2101,17 @@ class Pipeline:
                     snap = self.snapshot()
                     parts = snap.latency_parts_ms or {}
                     split = ' '.join(f"{k}={v['p50']:.1f}/{v['p99']:.1f}" for k, v in parts.items())
+                    # lines of this interval on the GPU device line / the host path, and why not GPU
+                    gpu, cpu = snap.device_lines - log_path[0], snap.host_lines - log_path[1]
+                    log_path = (snap.device_lines, snap.host_lines)
+                    why = f" ({snap.device_declined})" if cpu and snap.device_declined else ''
                     logger.info("[profile] backend=%s cam=%.0f/s proc=%.0f/s lost=%d buffers=%d/%d "
-                                "latency p50=%.2f p99=%.2f ms (clock %s; p50/p99 %s) backlog=%d | %s",
+                                "latency p50=%.2f p99=%.2f ms (clock %s; p50/p99 %s) backlog=%d "
+                                "lines gpu=%d cpu=%d%s | %s",
                                 snap.backend, snap.camera_fps,
                                 snap.processed_fps, snap.lines_lost, snap.buffers_in_use, snap.buffer_frames,
                                 snap.latency_ms['p50'], snap.latency_ms['p99'], snap.line_clock, split,
-                                snap.backlog,
+                                snap.backlog, gpu, cpu, why,
                                 '  '.join(f"{n}={t / c:.3f}ms" for n, (t, c) in log_acc.items() if c))
                     log_acc.clear()
                     log_t = now

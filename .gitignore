@@ -43,3 +43,5 @@ tests/
 .claude/
 calibration/
 reflectance/
+# App logs (gui.py writes logs/gui_<date>_<time>.log)
+logs/
