@@ -160,6 +160,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         self.performance_panel.reset_requested.connect(lambda: self._pipeline.reset_perf())
         self.regression_panel.reset_requested.connect(
             lambda: self._pipeline.reset_counts(getattr(self, '_count_delay', 0)))
+        self.regression_panel.reset_requested.connect(self._forget_previous_counts)
         self.regression_panel.display_range_changed.connect(self._on_display_range_changed)
         self.regression_panel.colormap_changed.connect(self._on_colormap_changed)
         self.color_bar.clicked.connect(self._next_colormap)
