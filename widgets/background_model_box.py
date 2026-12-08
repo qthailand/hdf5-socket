@@ -65,25 +65,56 @@ class BackgroundModelBox(QWidget):
         self.note.setWordWrap(True)
         self.note.setVisible(False)
         layout.addWidget(self.note)
+        self._wanted = None                           # a restored model key not (yet) in the list
 
     def set_models(self, items) -> None:
         """The models the background can come from: ``[(key, label)]``; the chosen one stays chosen
         while it is in the list (else the first). No signal."""
-        chosen = self.combo.currentData()
+        chosen = self._wanted if self._wanted is not None else self.combo.currentData()
         self.combo.blockSignals(True)
         self.combo.clear()
         for key, label in items:
             self.combo.addItem(label, key)
         index = self.combo.findData(chosen) if chosen is not None else -1
         self.combo.setCurrentIndex(index if index >= 0 else (0 if items else -1))
+        if index >= 0:
+            self._wanted = None
         self.combo.setEnabled(self.check.isChecked() and bool(items))
         self.check.setEnabled(bool(items) or self.check.isChecked())
         self.combo.blockSignals(False)
         self.check.setToolTip(self._tooltip if items else
                               'No classification model with a background class in the model list')
 
+    def choice(self) -> tuple:
+        """``(on, key)`` as the operator chose it (``key``: the chosen model, also when off)."""
+        key = self._wanted if self._wanted is not None else self.combo.currentData()
+        return self.check.isChecked(), key
+
+    def waiting(self) -> bool:
+        """A remembered model is chosen that the list does not hold (yet: the models are scanned)."""
+        return self._wanted is not None
+
+    def set_choice(self, on: bool, key) -> None:
+        """Show a remembered choice (``key`` is chosen once :meth:`set_models` lists it). No signal."""
+        self._wanted = None
+        if key is not None:
+            index = self.combo.findData(key)
+            if index >= 0:
+                self.combo.blockSignals(True)
+                self.combo.setCurrentIndex(index)
+                self.combo.blockSignals(False)
+            else:
+                self._wanted = key
+        self.check.blockSignals(True)
+        self.check.setChecked(bool(on))
+        self.check.blockSignals(False)
+        self.check.setEnabled(self.combo.count() > 0 or self.check.isChecked())
+        self.combo.setEnabled(bool(on) and self.combo.count() > 0)
+
     def model(self):
         """Key of the chosen model, or ``None`` (off)."""
+        if self._wanted is not None:                 # the remembered model is not in the list (yet)
+            return None
         return self.combo.currentData() if self.check.isChecked() else None
 
     def set_state(self, on: bool, note: str = '') -> None:
@@ -99,13 +130,20 @@ class BackgroundModelBox(QWidget):
         """The mean-input threshold, or ``None`` (off)."""
         return float(self.mask_spin.value()) if self.mask_check.isChecked() else None
 
-    def set_mask(self, min_mean) -> None:
-        """Show ``min_mean`` (``None``: off; the value stays in the box). No signal."""
+    def mask_value(self) -> float:
+        """The threshold in the box, also when the mask is off."""
+        return float(self.mask_spin.value())
+
+    def set_mask(self, min_mean, value=None) -> None:
+        """Show ``min_mean`` (``None``: off; the value stays in the box, or ``value`` when given).
+        No signal."""
         for widget in (self.mask_check, self.mask_spin):
             widget.blockSignals(True)
         self.mask_check.setChecked(min_mean is not None)
         if min_mean is not None:
             self.mask_spin.setValue(float(min_mean))
+        elif value is not None:
+            self.mask_spin.setValue(float(value))
         self.mask_spin.setEnabled(min_mean is not None)
         for widget in (self.mask_check, self.mask_spin):
             widget.blockSignals(False)
@@ -115,5 +153,7 @@ class BackgroundModelBox(QWidget):
         self.mask_changed.emit(self.mask())
 
     def _edited(self, _=None) -> None:
+        if self.sender() is self.combo:
+            self._wanted = None
         self.combo.setEnabled(self.check.isChecked() and self.combo.count() > 0)
         self.changed.emit(self.model())

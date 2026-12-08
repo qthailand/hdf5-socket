@@ -1197,6 +1197,49 @@ def test_gui_cuts_the_belt_of_a_classification_model(window):
     assert w.regression_panel.mask_box is not box.mask_check
 
 
+def test_gui_background_removal_is_one_choice_for_every_model_and_kept_between_runs(window):
+    """The mask and the background model stay on whatever model runs, and after a restart."""
+    import gui
+    app, w, moisture, classes = window
+    box, reg_box = w.class_background, w.regression_panel.background_box
+    assert refresh_until(app, w, lambda: box.combo.count() > 0)
+    entries = {str(e.path): e for e in w._scanned_entries}
+    w._on_model_chosen(entries[str(classes)])
+    box.mask_spin.setValue(0.25)
+    box.mask_check.setChecked(True)
+    box.combo.setCurrentIndex(box.combo.findData(str(classes)))
+    box.check.setChecked(True)
+    assert w._pipeline.object_min_mean == pytest.approx(0.25) and w._pipeline.background_model is not None
+    assert reg_box.mask() == pytest.approx(0.25) and reg_box.model() == str(classes)      # shown there too
+    w._on_model_chosen(entries[str(moisture)])                    # a regression model: the same choice
+    assert refresh_until(app, w, lambda: w._regression is w._pipeline.classifier)
+    assert w._regression.object_min_mean == pytest.approx(0.25) and reg_box.mask() == pytest.approx(0.25)
+    assert w._pipeline.background_model is not None and w._pipeline.background_model.path == str(classes)
+    reg_box.mask_spin.setValue(0.3)                               # edited here: the Materials tab follows
+    assert w._regression.object_min_mean == pytest.approx(0.3) and box.mask() == pytest.approx(0.3)
+    w._pipeline.stop()
+    # the program closed and opened again: ready, with the same choice
+    again = gui.PushbroomScannerMainWindow(w.config)
+    try:
+        again.show()
+        app.processEvents()
+        again._gui_timer.stop()
+        assert refresh_until(app, again, lambda: again._pipeline.background_model is not None)
+        for b in (again.class_background, again.regression_panel.background_box):
+            assert b.mask() == pytest.approx(0.3) and b.model() == str(classes)
+        assert again._regression is not None and again._regression.object_min_mean == pytest.approx(0.3)
+        reg = again.regression_panel.background_box
+        reg.mask_check.setChecked(False)                          # off is remembered too, the value kept
+        reg.check.setChecked(False)
+        assert again._pipeline.background_model is None
+        assert again._saved_background() == {'mask_on': False, 'mask': pytest.approx(0.3),
+                                             'model_on': False, 'model': str(classes)}
+    finally:
+        again._pipeline.stop()
+        again.hide()
+        app.processEvents()
+
+
 # ------------------------------------------------------------------------- colour maps ---
 
 def test_colour_maps_names_reverse_and_lut():

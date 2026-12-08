@@ -141,6 +141,10 @@ class PushbroomScannerMainWindow(QMainWindow):
     def _start(self, config) -> None:
         """Bind the controls to the pipeline that was just built and start it."""
         self._model_scan = 0
+        saved = self._saved_background()              # the background removal of the last run
+        if saved is not None:
+            for box in (self.class_background, self.regression_panel.background_box):
+                self._show_background_choice(box, saved)
         self._models_scanned.connect(self._show_models)
         self.model_selector.chosen.connect(self._on_model_chosen)
         self.model_selector.rescan_requested.connect(self._scan_models)
@@ -159,6 +163,11 @@ class PushbroomScannerMainWindow(QMainWindow):
         self.regression_panel.display_range_changed.connect(self._on_display_range_changed)
         self.regression_panel.colormap_changed.connect(self._on_colormap_changed)
         self.color_bar.clicked.connect(self._next_colormap)
+        # remembered first (one choice for every model, kept between runs), then applied
+        reg_box = self.regression_panel.background_box
+        for box in (reg_box, self.class_background):
+            box.changed.connect(lambda _key, box=box: self._remember_background(box))
+            box.mask_changed.connect(lambda _v, box=box: self._remember_background(box))
         self.regression_panel.object_mask_changed.connect(self._on_object_mask_changed)
         self.regression_panel.background_model_changed.connect(lambda _key: self._apply_background_model())
         self.class_background.changed.connect(lambda _key: self._apply_background_model())
@@ -1845,6 +1854,9 @@ class PushbroomScannerMainWindow(QMainWindow):
         self._prev_counts = np.zeros(256, np.int64)
         self._prev_counted_lines = 0
         self._apply_background_model(classifier)     # also after a pipeline restart (sensor settings)
+        saved = self._saved_background()
+        if saved is not None:                          # the remembered mask, whatever the model
+            self._show_background_choice(self.class_background, saved)
         if self._pipeline.object_min_mean != self.class_background.mask():
             self._on_class_object_mask_changed(self.class_background.mask())
 
@@ -1895,6 +1907,10 @@ class PushbroomScannerMainWindow(QMainWindow):
         self.color_bar.set_scale(model.target.label, display, model.value_range)
         self.color_bar.setVisible(True)
         self.regression_panel.setup(model.target, model.value_range, display, model.object_min_mean)
+        saved = self._saved_background()
+        if saved is not None:                          # the remembered mask, not the package's
+            self._show_background_choice(self.regression_panel.background_box, saved)
+            model.set_object_mask(self.regression_panel.object_mask())
         saved = self._saved_thresholds().get(str(model.path))
         if saved is not None:                         # this model's sorting threshold of an earlier run
             self.regression_panel.set_threshold(*saved)
@@ -1958,6 +1974,35 @@ class PushbroomScannerMainWindow(QMainWindow):
             hi = lo + (model.value_range[1] - model.value_range[0]) / 100.0
         self.regression_panel.set_display_range(lo, hi, emit=True)
 
+    _BACKGROUND_KEY = "background_remove_v1"      # JSON: {mask_on, mask, model_on, model}: for every model
+
+    def _saved_background(self):
+        """The background removal the operator chose last (kept between runs), or ``None``."""
+        try:
+            saved = json.loads(str(self._settings().value(self._BACKGROUND_KEY, '') or 'null'))
+        except ValueError:
+            return None
+        return saved if isinstance(saved, dict) else None
+
+    def _remember_background(self, box) -> None:
+        """A background box was edited: remember its choice and show it in the other box too."""
+        on, key = box.choice()
+        state = {'mask_on': box.mask() is not None, 'mask': box.mask_value(),
+                 'model_on': bool(on), 'model': key}
+        self._settings().setValue(self._BACKGROUND_KEY, json.dumps(state))
+        for other in (self.class_background, self.regression_panel.background_box):
+            if other is not box:
+                self._show_background_choice(other, state)
+
+    @staticmethod
+    def _show_background_choice(box, state: dict, mask: bool = True) -> None:
+        """Show a remembered choice in ``box`` (no signal; the caller applies it)."""
+        if mask:
+            value = state.get('mask')
+            value = float(value) if isinstance(value, (int, float)) and np.isfinite(value) else None
+            box.set_mask(value if state.get('mask_on') and value is not None else None, value)
+        box.set_choice(bool(state.get('model_on')), state.get('model'))
+
     def _apply_background_model(self, model=None) -> None:
         """Give the running model the background mask its panel chose (or none): the Moisture panel's
         for a regression model, the Materials tab's for a classification model. ``model``: the model
@@ -1968,13 +2013,18 @@ class PushbroomScannerMainWindow(QMainWindow):
             return
         regression = getattr(running, 'task', 'classification') == 'regression'
         box = self.regression_panel.background_box if regression else self.class_background
+        saved = self._saved_background()
+        if saved is not None and model is not None:    # a new model: a refusal by the last one does not stick
+            self._show_background_choice(box, saved, mask=False)
         key = box.model()
         entry = self._background_entries.get(key, (None, ''))[0] if key is not None else None
         current = pipeline.background_model
         if entry is None:
             if current is not None:
                 pipeline.set_background_model(None)
-            box.set_state(False)
+            waiting = box.check.isChecked() and box.waiting()      # the remembered model is not scanned yet
+            box.set_state(waiting, f"Not in the model list (yet): {Path(str(box.choice()[1])).name}"
+                          if waiting else '')
             return
         if current is not None and current.classifier is entry.classifier:
             return                                     # already in use
