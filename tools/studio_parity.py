@@ -20,6 +20,13 @@ whether it is a near tie of the Studio probabilities, and the confidence / value
     python tools/studio_parity.py runtime --out PARITY_DIR
     python tools/studio_parity.py compare --out PARITY_DIR
 
+The runtime runs on the engine ``load_classifier`` chooses (``auto``: CUDA whenever usable); a
+classifier's engine can be forced: ``runtime --engine cpu|cupy_cuda --tag gpu`` (results in
+``runtime_gpu.*``, then ``compare --tag gpu``). ``--engine emulated`` runs the CUDA engine's code
+on the NumPy CuPy stand-in of the tests (``tests/cuda_emulation.py``): the Python side and the
+arithmetic the kernels are written to, not the CUDA code itself - that needs a GPU (a Jetson:
+copy PARITY_DIR there, the Studio results come with it).
+
 ``inputs`` copies each package into ``PARITY_DIR/<n>/package.hsipkg`` with its ``X.npy`` (float32,
 finite), so both sides read the very same bytes.
 """
@@ -152,6 +159,40 @@ def cmd_studio(args) -> None:
 
 
 # ---------------------------------------------------------------- runtime (this project's Python)
+def _emulated_cupy():
+    """The tests' NumPy stand-in of CuPy with the array calls the classifier engines use."""
+    sys.path.insert(0, str(ROOT / 'tests'))
+    from cuda_emulation import DeviceArray, fake_cupy
+    cp = fake_cupy()
+
+    def device(fn):
+        return lambda *a, **k: np.asarray(fn(*a, **k)).view(DeviceArray)
+    for name in ('exp', 'tanh', 'clip', 'take_along_axis', 'concatenate', 'where', 'maximum', 'sqrt',
+                 'isfinite'):
+        setattr(cp, name, device(getattr(np, name)))
+    cp.int64 = np.int64
+    return cp
+
+
+def _set_engine(clf, engine: str) -> dict:
+    """Force a classifier's engine (``auto`` leaves the one it chose); what runs is returned."""
+    if engine != 'auto' and hasattr(clf, 'set_engine') and not clf.package.is_regression:
+        if engine == 'cpu':
+            clf.set_engine(clf._CPU_ENGINES[0])
+        else:
+            got = clf.set_engine('cupy_cuda', cupy=_emulated_cupy() if engine == 'emulated' else None)
+            if got != 'cupy_cuda':
+                raise RuntimeError(f"CUDA engine not usable: {clf.engine_note}")
+    gpu = getattr(clf, '_gpu', None)
+    return {'engine_used': getattr(clf, 'engine', None), 'engine_note': getattr(clf, 'engine_note', ''),
+            'fused': getattr(gpu, 'fused', None), 'emulated': engine == 'emulated'}
+
+
+def _tagged(name: str, tag: str) -> str:
+    stem, dot, ext = name.partition('.')
+    return f"{stem}_{tag}{dot}{ext}" if tag else name
+
+
 def cmd_runtime(args) -> None:
     sys.path.insert(0, str(ROOT))
     from inference_engine import load_classifier
@@ -161,6 +202,7 @@ def cmd_runtime(args) -> None:
         result = {}
         try:
             clf = load_classifier(folder / 'package.hsipkg')
+            result.update(_set_engine(clf, args.engine))
             X = np.load(folder / 'X.npy')
             # X holds every band of the manifest; the runtime takes the package's own axis (a
             # Studio spectral range keeps only some of them): those columns, found by wavelength
@@ -184,27 +226,30 @@ def cmd_runtime(args) -> None:
                     arrays.update(confidence_ids=ids, confidence=confidence)
                 except ValueError as exc:               # e.g. a hinge SGD has no probabilities
                     result['confidence_error'] = str(exc).split(': ', 1)[-1]
-            np.savez(folder / 'runtime.npz', **arrays)
+            np.savez(folder / _tagged('runtime.npz', args.tag), **arrays)
             result.update(status='ok', engine=type(clf).__name__, chain=clf.package.chain)
         except Exception as exc:
             result.update(status='error', error=f"{type(exc).__name__}: {exc}")
-        (folder / 'runtime.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
-        print(f"{entry['folder']} {entry['package']}: runtime {result['status']}"
+        (folder / _tagged('runtime.json', args.tag)).write_text(json.dumps(result, indent=2), encoding='utf-8')
+        print(f"{entry['folder']} {entry['package']}: runtime {result['status']} on {result.get('engine_used')}"
+              + (' (fused)' if result.get('fused') else '') + (' [emulated]' if result.get('emulated') else '')
               + (f" - {result.get('error')}" if result['status'] != 'ok' else ''))
 
 
 # ---------------------------------------------------------------- compare
-def _compare_one(entry: dict, folder: Path) -> dict:
+def _compare_one(entry: dict, folder: Path, tag: str = '') -> dict:
     studio = json.loads((folder / 'studio.json').read_text(encoding='utf-8'))
-    runtime = json.loads((folder / 'runtime.json').read_text(encoding='utf-8'))
+    runtime = json.loads((folder / _tagged('runtime.json', tag)).read_text(encoding='utf-8'))
     row = {'package': entry['package'], 'algorithm': entry['algorithm'], 'task': entry['task_type'],
            'studio': studio['status'], 'runtime': runtime['status'],
+           'engine_used': runtime.get('engine_used'), 'fused': runtime.get('fused'),
+           'emulated': runtime.get('emulated'),
            'studio_verified': studio.get('verified'), 'studio_integrity_error': studio.get('integrity_error')}
     if studio['status'] != 'ok' or runtime['status'] != 'ok':
         row['verdict'] = 'NOT RUN'
         row['detail'] = studio.get('error') or runtime.get('error')
         return row
-    s, r = np.load(folder / 'studio.npz'), np.load(folder / 'runtime.npz')
+    s, r = np.load(folder / 'studio.npz'), np.load(folder / _tagged('runtime.npz', tag))
     per_scale = entry['rows_per_scale']
     if entry['task_type'] == 'regression':
         sv, rv = s['predict'].astype(np.float64).ravel(), r['values'].astype(np.float64)
@@ -254,8 +299,8 @@ def _compare_one(entry: dict, folder: Path) -> dict:
 def cmd_compare(args) -> None:
     out = Path(args.out)
     index = json.loads((out / 'index.json').read_text(encoding='utf-8'))
-    rows = [_compare_one(entry, out / entry['folder']) for entry in index['packages']]
-    (out / 'parity_report.json').write_text(json.dumps({'cubes': index['cubes'], 'results': rows}, indent=2),
+    rows = [_compare_one(entry, out / entry['folder'], args.tag) for entry in index['packages']]
+    (out / _tagged('parity_report.json', args.tag)).write_text(json.dumps({'cubes': index['cubes'], 'results': rows}, indent=2),
                                             encoding='utf-8')
     for row in rows:
         if row.get('studio_verified') is False:
@@ -268,7 +313,9 @@ def cmd_compare(args) -> None:
         else:
             extra = (f", disagreements near a tie (Studio margin < 1e-3): {row.get('disagree_near_tie', 0)}"
                      f", Studio margin max {row.get('disagree_studio_margin_max', 0):.3g}" if row['disagree'] else '')
-            print(f"{row['verdict']:16s} {row['package']}: {row['rows']} px, agree {row['agree'] * 100:.4f}% "
+            print(f"{row['verdict']:16s} {row['package']} [{row.get('engine_used')}"
+                  f"{' fused' if row.get('fused') else ''}{' emulated' if row.get('emulated') else ''}]: "
+                  f"{row['rows']} px, agree {row['agree'] * 100:.4f}% "
                   f"({row['disagree']} differ{extra}); by scale {row['agree_by_scale']}; "
                   f"confidence max |diff| {row.get('conf_max_abs')}")
 
@@ -285,8 +332,15 @@ def main() -> None:
     p = sub.add_parser('studio')
     p.add_argument('--studio-root', required=True)
     p.add_argument('--out', required=True)
-    for name in ('runtime', 'compare'):
-        sub.add_parser(name).add_argument('--out', required=True)
+    p = sub.add_parser('runtime')
+    p.add_argument('--out', required=True)
+    p.add_argument('--engine', default='auto', choices=('auto', 'cpu', 'cupy_cuda', 'emulated'),
+                   help="a classifier's engine (auto: the one it chooses; emulated: the CUDA code on "
+                        "the tests' NumPy stand-in)")
+    p.add_argument('--tag', default='', help='results in runtime_<tag>.* (several engines side by side)')
+    p = sub.add_parser('compare')
+    p.add_argument('--out', required=True)
+    p.add_argument('--tag', default='')
     args = parser.parse_args()
     {'inputs': cmd_inputs, 'studio': cmd_studio, 'runtime': cmd_runtime, 'compare': cmd_compare}[args.cmd](args)
 
