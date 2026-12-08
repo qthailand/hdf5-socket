@@ -2962,6 +2962,9 @@ def main() -> None:
                         help='live camera instead of files (source.kind = camera; see the live section)')
     parser.add_argument('--set', action='append', default=[], metavar='SECTION.KEY=VALUE',
                         help='override any simulation.json value, e.g. --set acquisition.exposure_ms=2 (JSON values)')
+    parser.add_argument('--bench', default=None, metavar='PLAN.json',
+                        help='benchmark run (tools/bench_app.py): the agent of modules/profiling/app_bench.py '
+                             'watches this run and closes the window at the end; the settings are a private copy')
     args = parser.parse_args()
 
     overrides = {'camera': {'fps': args.fps}, 'processing': {'workers': args.workers},
@@ -2976,12 +2979,18 @@ def main() -> None:
                                                 pattern=args.pattern))
     app = QApplication(sys.argv[:1])
     tokens = apply_theme(app, config.display.theme)
+    bench = None
+    if args.bench:
+        from modules.profiling.app_bench import AppBench
+        bench = AppBench.prepare(args.bench, PushbroomScannerMainWindow)
     try:
         window = PushbroomScannerMainWindow(config, Path(args.config).resolve() if args.config else None)
     except Exception:
         sys.exit(1)
     use_dark_title_bar(window, bool(tokens.get('dark')))
     window.show()
+    if bench is not None:
+        bench.attach(window)
     sys.exit(app.exec_())
 
 

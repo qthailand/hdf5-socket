@@ -214,9 +214,14 @@ class ModelConfig:
     # kernel per line (a dot product per pixel: microseconds, less than one upload to a GPU);
     # 'cupy_cuda' / 'opencv_cuda' run it on the GPU (falling back in hsi's order, then CPU).
     regression_engine: str = 'auto'
+    # classification models: engine of the per-line predict. 'auto' = CUDA whenever this process
+    # can use it (self-tested against the CPU), else the CPU kernel; 'cupy_cuda' the same; 'cpu'
+    # = the CPU kernel (numba) even with a GPU, e.g. to compare GPU / hybrid / CPU set-ups.
+    classifier_engine: str = 'auto'
 
 
 REGRESSION_ENGINES = ('auto', 'cpu', 'cupy_cuda', 'opencv_cuda')
+CLASSIFIER_ENGINES = ('auto', 'cpu', 'cupy_cuda')
 
 
 @dataclass(frozen=True)
@@ -291,6 +296,9 @@ class SimulationConfig:
         if self.model.regression_engine not in REGRESSION_ENGINES:
             raise ValueError(f"model.regression_engine must be one of {REGRESSION_ENGINES}, "
                              f"got {self.model.regression_engine!r}")
+        if self.model.classifier_engine not in CLASSIFIER_ENGINES:
+            raise ValueError(f"model.classifier_engine must be one of {CLASSIFIER_ENGINES}, "
+                             f"got {self.model.classifier_engine!r}")
         if self.acquisition.resolution_nm <= 0 or self.acquisition.m_nm_per_px_bin1 <= 0:
             raise ValueError("acquisition.m_nm_per_px_bin1 and resolution_nm must be > 0")
         if self.corrections.backend not in ('auto', 'cpu_fused', 'cpu', 'cupy_cuda', 'opencv_cuda'):

@@ -346,6 +346,7 @@ def _bind_pipeline(config, sources, camera) -> 'Pipeline':
     src_cfg = config.source
     plans = [build_plan(config, src) for src in sources]
     classifier, model_note = _start_model(config, plans)
+    apply_classifier_engine(config, classifier)
     for src, plan in zip(sources, plans):
         plan.columns, binding = classifier.bind(plan.wavelengths, plan.n_columns, config.model.band_tolerance_nm,
                                                 config.model.resample)
@@ -365,6 +366,14 @@ def _bind_pipeline(config, sources, camera) -> 'Pipeline':
     if model_note:
         pipeline.model_note, pipeline.model_substitute = model_note, classifier
     return pipeline
+
+
+def apply_classifier_engine(config, classifier) -> None:
+    """``model.classifier_engine`` on a classification model ('auto': as the model chose on load)."""
+    engine = getattr(config.model, 'classifier_engine', 'auto')
+    if engine == 'auto' or getattr(classifier, 'task', 'classification') == 'regression'             or not hasattr(classifier, 'set_engine'):
+        return
+    classifier.set_engine(getattr(classifier, '_CPU_ENGINES', ('numba',))[0] if engine == 'cpu' else engine)
 
 
 def _start_model(config, plans) -> tuple:
@@ -754,6 +763,7 @@ class Pipeline:
         """
         if tolerance_nm is None:
             tolerance_nm = self.config.model.band_tolerance_nm
+        apply_classifier_engine(self.config, classifier)
         bound = [classifier.bind(plan.wavelengths, plan.n_columns, tolerance_nm, self.config.model.resample)
                  for plan in self.plans]
         with self._lock:
