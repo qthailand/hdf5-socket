@@ -193,7 +193,8 @@ _SGD_LOSSES = ('hinge', 'log_loss', 'log', 'modified_huber', 'squared_hinge', 'p
 _SCALER_TOLERANCE = 1e-8              # scaler mean / variance vs the ones the reference gives (relative)
 _GAMMA_TOLERANCE = 1e-8               # SVM gamma 'scale' vs the one the reference gives (relative)
 # preprocessing step lists of pipeline_audit this reader implements (in this order, nothing else)
-SUPPORTED_STEPS = ('snv', 'first_derivative', 'savitzky_golay', 'l2_normalization', 'per_band_minmax')
+SUPPORTED_STEPS = ('snv', 'first_derivative', 'savitzky_golay', 'l2_normalization', 'per_band_minmax',
+                   'norris_williams_first_derivative', 'kubelka_munk')
 # savitzky_golay then first_derivative (HSI MLOps use_sg + use_d1): Savitzky-Golay smoothing, then the
 # Savitzky-Golay first derivative of the smoothed spectrum (both linear: one matrix)
 # l2_normalization last (HSI MLOps use_l2): every spectrum divided by its Euclidean norm over all bands
@@ -205,7 +206,17 @@ _BASE_CHAINS = ((), ('snv',), ('first_derivative',), ('savitzky_golay', 'first_d
                 ('snv', 'first_derivative'), ('snv', 'savitzky_golay', 'first_derivative'),
                 ('l2_normalization',), ('first_derivative', 'l2_normalization'),
                 ('savitzky_golay', 'first_derivative', 'l2_normalization'))
-_SUPPORTED_CHAINS = _BASE_CHAINS + tuple(chain + ('per_band_minmax',) for chain in _BASE_CHAINS)
+# savitzky_golay alone (HSI Studio use_sg): the smoothed spectrum; norris_williams_first_derivative
+# (derivative_method 'norris_williams'): a moving mean over ``segment`` bands, then the difference of
+# the bands ``gap`` either side over 2 gap delta - both linear (one matrix, checked on the raw means)
+_LINEAR_CHAINS = (('savitzky_golay',), ('norris_williams_first_derivative',))
+# kubelka_munk first (input_transform 'kubelka_munk'): (1 - R)^2 / 2R of every band, then the steps
+_KM_CHAINS = (('kubelka_munk',), ('kubelka_munk', 'norris_williams_first_derivative'))
+_SUPPORTED_CHAINS = (_BASE_CHAINS + _LINEAR_CHAINS
+                     + tuple(chain + ('per_band_minmax',) for chain in _BASE_CHAINS + _LINEAR_CHAINS) + _KM_CHAINS)
+_NW_IMPLEMENTATION = 'hsi_lab_core.preprocessing.norris_williams_derivative'
+_KM_IMPLEMENTATION = 'hsi_lab_core.preprocessing.kubelka_munk'
+_KM_TOLERANCE = 0.5                   # KM class means vs the 2nd-order estimate from the raw means (relative)
 _MINMAX_IMPLEMENTATION = 'hsi_lab_core.preprocessing.PerBandMinMaxTransformer'
 _MINMAX_HOLDER = ('hsi_lab_core.preprocessing.scaling', 'PerBandMinMaxTransformer')
 _MINMAX_TOLERANCE = 1e-12             # scale_ / min_ vs 1 / data_range_ and -data_min_ * scale_ (relative)
@@ -569,9 +580,14 @@ class HsiPackage:
     # ('input' = what the model is given, 'preprocessed' = after the preprocessing); a list is empty
     # when the package lacks it
     training: dict = field(default_factory=dict)
-    # Savitzky-Golay first derivative: z = derivative @ x per pixel, (B, B) float64; None = not used
+    # the linear preprocessing (Savitzky-Golay first derivative / smoothing, Norris-Williams derivative):
+    # z = derivative @ x per pixel, (B, B) float64; None = not used
     derivative: np.ndarray | None = None
-    derivative_parameters: dict = field(default_factory=dict)    # window, polyorder, delta (nm)
+    # window, polyorder, delta (nm) [, smooth]; {smooth} alone; {norris_williams: segment, gap, delta}
+    derivative_parameters: dict = field(default_factory=dict)
+    # an input transform before every other step: '' (none) or 'kubelka_munk' ((1 - R)^2 / 2R of R = x * scale)
+    input_transform: str = ''
+    input_scale: float = 1.0
     svm: SvmModel | None = None      # the model of an SVM package (None for an MLC)
     scaler_var: np.ndarray | None = None      # (F,) variance the scaler was fitted with, if stored
     scaler_samples: float | None = None       # rows the scaler was fitted on, if stored
@@ -647,13 +663,12 @@ class HsiPackage:
     @property
     def chain(self) -> str:
         steps = [f"{self.input_units} {self.wavelengths.size} bands"]
+        if self.input_transform == 'kubelka_munk':
+            steps.append('Kubelka-Munk')
         if self.snv:
             steps.append('SNV')
         if self.derivative is not None:
-            p = self.derivative_parameters
-            if p.get('smooth'):
-                steps.append(f"SG smoothing {p['smooth']['window']}/{p['smooth']['polyorder']}")
-            steps.append(f"1st derivative (Savitzky-Golay {p['window']}/{p['polyorder']})")
+            steps.append(linear_step_text(self.derivative_parameters))
         if self.l2:
             steps.append('L2 norm')
         if self.minmax_scale is not None:
@@ -715,7 +730,7 @@ def load_package(path) -> HsiPackage:
     if algorithm not in SUPPORTED_ALGORITHMS or manifest.get('task_type') != 'classification':
         raise ValueError(f"{path.name}: algorithm {algorithm!r} ({manifest.get('task_type')}) is not supported; "
                          f"this reader runs {', '.join(SUPPORTED_ALGORITHMS)} classification packages")
-    wavelengths, snv, derivative_parameters, selected, l2, minmax = _feature_chain(path, manifest)
+    wavelengths, snv, derivative_parameters, selected, l2, minmax, transform = _feature_chain(path, manifest)
     derivative = derivative_matrix(derivative_parameters, wavelengths.size)
     minmax_scale = minmax_min = None
     if minmax:
@@ -770,7 +785,8 @@ def load_package(path) -> HsiPackage:
         derivative=derivative, derivative_parameters=derivative_parameters, svm=svm, scaler_var=scaler_var,
         scaler_samples=scaler_samples, linear=linear, mlp=mlp, xgb=xgb, catboost=catboost, pca_mean=pca_mean,
         pca_components=pca_components, pca_variance=pca_variance, pca_samples=pca_samples, l2=l2,
-        minmax_scale=minmax_scale, minmax_min=minmax_min, scaler_kind=scaler_kind)
+        minmax_scale=minmax_scale, minmax_min=minmax_min, scaler_kind=scaler_kind,
+        input_transform=transform.get('kind', ''), input_scale=float(transform.get('scale', 1.0)))
     checks.append(_check_reference(path, package, files.get('training_spectral_reference.json')))
     package.training = _training_spectra(package, files.get('training_spectral_reference.json'))
     logger.info("Model package loaded\n%s", package.describe())
@@ -796,7 +812,11 @@ def _load_regression(path: Path, manifest: dict, files: dict, checks: list) -> H
     if algorithm is None:
         raise ValueError(f"{path.name}: regression algorithm {raw_algorithm!r} is not supported; this reader runs "
                          f"{', '.join(SUPPORTED_REGRESSIONS)} regression packages")
-    wavelengths, snv, derivative_parameters, selected, l2, minmax = _feature_chain(path, manifest, indices_ok=True)
+    wavelengths, snv, derivative_parameters, selected, l2, minmax, transform = _feature_chain(path, manifest,
+                                                                                             indices_ok=True)
+    if transform:
+        raise ValueError(f"{path.name}: {transform['kind']} in a regression package is not implemented (it is for "
+                         "classification packages)")
     indices = []
     if (manifest.get('pipeline_audit') or {}).get('spectral_indices') is not None:
         indices, index_text = _spectral_indices(path, manifest, files, wavelengths)
@@ -1488,11 +1508,48 @@ def savgol_derivative_matrix(n_bands: int, window: int, polyorder: int, delta: f
     return savgol_matrix(n_bands, window, polyorder, 1, delta)
 
 
+def norris_williams_matrix(n_bands: int, segment: int, gap: int, delta: float) -> np.ndarray:
+    """``N`` (n_bands, n_bands) with ``N @ x`` = the Norris-Williams (gap-segment) first derivative of
+    ``x`` as HSI Studio computes it: the mean over ``segment`` bands centred on each band, then
+    ``(s[i + gap] - s[i - gap]) / (2 gap delta)``; past either end both steps repeat the end band.
+    (Fitted to the training means of the packages: 2.7e-14 relative at every band, ends included.)"""
+    half = segment // 2
+    smooth = np.zeros((n_bands, n_bands))
+    for band in range(n_bands):
+        for k in range(band - half, band + half + 1):
+            smooth[band, min(max(k, 0), n_bands - 1)] += 1.0 / segment
+    diff = np.zeros((n_bands, n_bands))
+    for band in range(n_bands):
+        diff[band, min(band + gap, n_bands - 1)] += 1.0
+        diff[band, max(band - gap, 0)] -= 1.0
+    return diff @ smooth / (2.0 * gap * delta)
+
+
+def linear_step_text(parameters: dict) -> str:
+    """The linear preprocessing of ``derivative_parameters`` in words."""
+    nw = parameters.get('norris_williams')
+    if nw:
+        return f"1st derivative (Norris-Williams segment {nw['segment']}, gap {nw['gap']})"
+    smooth = parameters.get('smooth')
+    text = f"SG smoothing {smooth['window']}/{smooth['polyorder']}" if smooth else ''
+    if 'window' in parameters:
+        derivative = f"1st derivative (Savitzky-Golay {parameters['window']}/{parameters['polyorder']})"
+        text = f"{text} -> {derivative}" if text else derivative
+    return text
+
+
 def derivative_matrix(parameters: dict, n_bands: int) -> np.ndarray | None:
-    """The package's linear preprocessing as one matrix: the first derivative, after the
-    Savitzky-Golay smoothing when the chain has one (``parameters['smooth']``); ``None`` without."""
+    """The package's linear preprocessing as one matrix: the Savitzky-Golay first derivative, after the
+    Savitzky-Golay smoothing when the chain has one (``parameters['smooth']``), the smoothing alone,
+    or the Norris-Williams derivative; ``None`` without."""
     if not parameters:
         return None
+    nw = parameters.get('norris_williams')
+    if nw:
+        return norris_williams_matrix(n_bands, nw['segment'], nw['gap'], nw['delta'])
+    if 'window' not in parameters:                           # Savitzky-Golay smoothing alone
+        smooth = parameters['smooth']
+        return savgol_matrix(n_bands, smooth['window'], smooth['polyorder'])
     matrix = savgol_derivative_matrix(n_bands, parameters['window'], parameters['polyorder'], parameters['delta'])
     smooth = parameters.get('smooth')
     if smooth:
@@ -1568,9 +1625,44 @@ def _derivative_parameters(path: Path, step: dict, n_bands: int, default_delta=N
     return {'window': window, 'polyorder': polyorder, 'delta': float(delta)}
 
 
+def _norris_williams_parameters(path: Path, step: dict, n_bands: int, default_delta) -> dict:
+    """``{segment, gap, delta}`` of a ``norris_williams_first_derivative`` step, checked."""
+    implementation = step.get('implementation')
+    if implementation not in (None, _NW_IMPLEMENTATION):
+        raise ValueError(f"{path.name}: norris_williams_first_derivative by {implementation!r} is not supported "
+                         f"({_NW_IMPLEMENTATION} is)")
+    parameters = step.get('parameters') or {}
+    if not isinstance(parameters, dict):
+        raise ValueError(f"{path.name}: the parameters of norris_williams_first_derivative are not a mapping")
+    segment, gap = _whole(parameters.get('segment')), _whole(parameters.get('gap'))
+    delta = parameters.get('delta')
+    if delta is None:
+        delta = default_delta()
+    if parameters.get('units', 'per_nm') != 'per_nm':
+        raise ValueError(f"{path.name}: norris_williams_first_derivative in units {parameters.get('units')!r} "
+                         "is not supported (per_nm is)")
+    if segment is None or gap is None or segment % 2 == 0 or not 1 <= segment <= n_bands             or not 1 <= gap < n_bands or isinstance(delta, bool) or not isinstance(delta, (int, float))             or not np.isfinite(delta) or delta <= 0:
+        raise ValueError(f"{path.name}: norris_williams_first_derivative needs an odd segment of at most "
+                         f"{n_bands} bands, a gap of 1..{n_bands - 1} and a delta > 0, got {parameters}")
+    return {'segment': segment, 'gap': gap, 'delta': float(delta)}
+
+
+def _kubelka_munk_parameters(path: Path, step: dict) -> dict:
+    """``{kind: 'kubelka_munk', scale}`` of a ``kubelka_munk`` step, checked."""
+    implementation = step.get('implementation')
+    if implementation not in (None, _KM_IMPLEMENTATION):
+        raise ValueError(f"{path.name}: kubelka_munk by {implementation!r} is not supported ({_KM_IMPLEMENTATION} is)")
+    parameters = step.get('parameters') or {}
+    scale = parameters.get('scale', 1.0) if isinstance(parameters, dict) else None
+    if isinstance(scale, bool) or not isinstance(scale, (int, float)) or float(scale) != 1.0:
+        raise ValueError(f"{path.name}: kubelka_munk with scale {scale!r} is not supported (reflectance as a "
+                         "fraction, scale 1, is)")
+    return {'kind': 'kubelka_munk', 'scale': 1.0}
+
+
 def _feature_chain(path: Path, manifest: dict, indices_ok: bool = False) -> tuple:
-    """``(wavelengths of every input band, SNV on?, first-derivative parameters ({} = none),
-    selected band indices, L2 normalization on?, per-band min-max on?)`` from the manifest.
+    """``(wavelengths of every input band, SNV on?, linear-step parameters ({} = none), selected band
+    indices, L2 normalization on?, per-band min-max on?, input transform ({} = none))`` from the manifest.
     ``indices_ok``: a ``spectral_indices`` step (on the reflectance itself) may follow; the caller reads it."""
     audit = manifest.get('pipeline_audit')
     if not isinstance(audit, dict):
@@ -1622,13 +1714,23 @@ def _feature_chain(path: Path, manifest: dict, indices_ok: bool = False) -> tupl
                                                   atol=1e-6):
             raise ValueError(f"{path.name}: the selected band indices and selected_wavelengths_nm disagree")
     derivative = {}
+    grid = audit.get('spectral_axis') if isinstance(audit.get('spectral_axis'), dict) else axis
     if 'first_derivative' in steps:
-        grid = audit.get('spectral_axis') if isinstance(audit.get('spectral_axis'), dict) else axis
         derivative = _derivative_parameters(path, step_list[steps.index('first_derivative')], wavelengths.size,
                                             lambda: _grid_delta(path, grid, wavelengths))
         if 'savitzky_golay' in steps:
             derivative['smooth'] = _smoothing_parameters(path, step_list[steps.index('savitzky_golay')],
                                                          wavelengths.size)
+    elif 'savitzky_golay' in steps:
+        derivative = {'smooth': _smoothing_parameters(path, step_list[steps.index('savitzky_golay')],
+                                                      wavelengths.size)}
+    elif 'norris_williams_first_derivative' in steps:
+        derivative = {'norris_williams': _norris_williams_parameters(
+            path, step_list[steps.index('norris_williams_first_derivative')], wavelengths.size,
+            lambda: _grid_delta(path, grid, wavelengths))}
+    transform = {}
+    if 'kubelka_munk' in steps:
+        transform = _kubelka_munk_parameters(path, step_list[steps.index('kubelka_munk')])
     l2 = 'l2_normalization' in steps
     if l2:
         step = step_list[steps.index('l2_normalization')]
@@ -1653,7 +1755,7 @@ def _feature_chain(path: Path, manifest: dict, indices_ok: bool = False) -> tupl
             plain = False
         if not plain:
             raise ValueError(f"{path.name}: per_band_minmax to the range {span!r} is not supported ([0, 1] is)")
-    return wavelengths, 'snv' in steps, derivative, selected, l2, minmax
+    return wavelengths, 'snv' in steps, derivative, selected, l2, minmax, transform
 
 
 def _index_formula(formula: str, names: set, what: str):
@@ -2827,7 +2929,9 @@ def _check_reference(path: Path, package: HsiPackage, blob: bytes | None) -> str
         before = {cid: ((mean - package.minmax_min) / package.minmax_scale, sd / package.minmax_scale)
                   for cid, (mean, sd) in rows.items() if mean.shape == (n_bands,) and sd.shape == (n_bands,)}
     snv_output = package.snv and package.derivative is None      # the reference rows are SNV spectra
-    if package.l2:
+    if package.input_transform == 'kubelka_munk':
+        derived += _check_kubelka_munk(path, package, blob, rows)
+    elif package.l2:
         derived += _check_unit_norm(path, package, before)
     elif package.snv and package.derivative is not None:
         derived += (", first derivative after SNV NOT verified against the raw means (SNV is not linear); "
@@ -3121,14 +3225,63 @@ def _check_derivative(path: Path, package: HsiPackage, blob: bytes, preprocessed
                                  f"preprocessed ones by {error:.3g}: the package's min-max is not the one "
                                  "implemented here")
             p = package.derivative_parameters
+            if 'window' in p:                              # the Savitzky-Golay derivative (its wording kept)
+                raise ValueError(
+                    f"{path.name}: the Savitzky-Golay first derivative (window {p['window']}, order {p['polyorder']}, "
+                    f"delta {p['delta']:g} nm) of the raw training means differs from the preprocessed ones by "
+                    f"{error:.3g} (largest value {size:.3g}): the package's derivative is not the one implemented here")
             raise ValueError(
-                f"{path.name}: the Savitzky-Golay first derivative (window {p['window']}, order {p['polyorder']}, "
-                f"delta {p['delta']:g} nm) of the raw training means differs from the preprocessed ones by "
-                f"{error:.3g} (largest value {size:.3g}): the package's derivative is not the one implemented here")
+                f"{path.name}: the {linear_step_text(p)} of the raw training means differs from the preprocessed "
+                f"ones by {error:.3g} (largest value {size:.3g}): the package's preprocessing is not the one "
+                "implemented here")
         worst = max(worst, error / max(size, 1e-300))
-    steps = ' + '.join(name for name, on in (('1st derivative', package.derivative is not None),
+    p = package.derivative_parameters or {}
+    step = '1st derivative' if 'window' in p else linear_step_text(p)   # Savitzky-Golay: the earlier wording
+    steps = ' + '.join(name for name, on in ((step, package.derivative is not None),
                                              ('min-max', package.minmax_scale is not None)) if on)
     return f", {steps} of the raw means reproduced to {worst:.1e} (relative)"
+
+
+def kubelka_munk(x: np.ndarray, scale: float = 1.0) -> np.ndarray:
+    """``(1 - R)^2 / 2R`` of ``R = x * scale`` (float64); NaN where R <= 0 (no finite value)."""
+    r = np.asarray(x, dtype=np.float64) * scale
+    with np.errstate(divide='ignore', invalid='ignore'):
+        return np.where(r > 0.0, (1.0 - r) ** 2 / (2.0 * r), np.nan)
+
+
+def _check_kubelka_munk(path: Path, package: HsiPackage, blob: bytes, preprocessed: dict) -> str:
+    """Kubelka-Munk (and the linear step after it) against the raw and preprocessed class means.
+
+    KM is not linear, so the mean of KM(R) is not KM(mean R); to second order it is
+    ``KM(mu) + KM''(mu) sd^2 / 2`` with ``KM''(R) = 1 / R^3``. A wrong transform misses by about the
+    whole value; the estimate itself is off by the classes' higher moments (a few 1e-4 for a tight
+    class, more for a broad one): refused only beyond ``_KM_TOLERANCE``."""
+    try:
+        domain = json.loads(blob.decode('utf-8'))['domains'][_RAW_DOMAIN]
+        raw = {int(c['class_id']): (np.asarray(c['mean'], dtype=np.float64), np.asarray(c['sd'], dtype=np.float64))
+               for c in domain['classes']}
+    except (KeyError, TypeError, ValueError, UnicodeDecodeError):
+        return f", Kubelka-Munk NOT verified (no {_RAW_DOMAIN} spectra)"
+    n_bands = package.wavelengths.size
+    errors = []
+    for cid in package.classes:
+        if int(cid) not in raw or int(cid) not in preprocessed or raw[int(cid)][0].shape != (n_bands,):
+            raise ValueError(f"{path.name}: the training reference has no raw / preprocessed {n_bands}-band "
+                             f"spectrum of class {cid}")
+        mu, sd = raw[int(cid)]
+        r = mu * package.input_scale
+        estimate = kubelka_munk(mu, package.input_scale) + 0.5 * (sd * package.input_scale) ** 2 / r ** 3
+        if package.derivative is not None:
+            estimate = package.derivative @ estimate
+        target = preprocessed[int(cid)][0]
+        errors.append(float(np.abs(estimate - target).max() / max(np.abs(target).max(), 1e-300)))
+    best, worst = min(errors), max(errors)
+    if not worst <= _KM_TOLERANCE:
+        raise ValueError(f"{path.name}: Kubelka-Munk (1 - R)^2 / 2R of the raw training means misses the "
+                         f"preprocessed ones by {worst:.3g} (relative): the package's transform is not the one "
+                         "implemented here")
+    return (f", Kubelka-Munk of the raw means agrees to 2nd order within {best:.1e}..{worst:.1e} (relative; "
+            "not verifiable exactly: KM is not linear)")
 
 
 _TRAINING_DOMAINS = {'input': 'raw_wavelength_analysis', 'preprocessed': _REFERENCE_DOMAIN}

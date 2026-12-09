@@ -1050,6 +1050,9 @@ class _HsiPackageBase(PushbroomLineClassifier):
         self.model_bands = package.selected.astype(np.intp)     # the bands the classifier itself uses
         self.W_fused = self.b_fused = None                     # not a linear model
         self._snv = package.snv
+        # Kubelka-Munk of the training bands before every other step (scale of R), None: not used
+        self._km = (float(package.input_scale) if getattr(package, 'input_transform', '') == 'kubelka_munk'
+                    else None)
         self._l2 = bool(getattr(package, 'l2', False))
         if self._l2:                     # the norm is taken over the step before it, at every band
             self._l2_taps = _row_taps(np.eye(self.n_bands) if package.derivative is None else package.derivative)
@@ -1090,6 +1093,11 @@ class _HsiPackageBase(PushbroomLineClassifier):
         self._check_columns(binned, columns)
         if isinstance(columns, Resampled):
             binned, columns = columns.apply(binned), self.selected_bands
+        if getattr(self, '_km', None) is not None:     # (1 - R)^2 / 2R, float64, kept in the line's float32
+            from hsi_package import kubelka_munk
+            x = np.take(_host(binned), np.asarray(columns, dtype=np.intp), axis=1)
+            out_dtype = x.dtype if x.dtype in (np.float32, np.float64) else np.float32
+            binned, columns = kubelka_munk(x, self._km).astype(out_dtype), self.selected_bands
         if not self._l2:
             return binned, columns
         x = np.ascontiguousarray(binned)
@@ -1813,6 +1821,7 @@ class _CupyLine:
         self._class_ids = self.up(clf._class_ids, np.uint8)
         self._invalid = int(clf._gpu_invalid)
         self._snv = bool(getattr(clf, '_snv', False))
+        self._km = getattr(clf, '_km', None)               # Kubelka-Munk scale (None: not used)
         self._l2 = None
         if getattr(clf, '_l2', False):                     # the norm of the step before it, at every band
             package = clf.package
@@ -1841,6 +1850,11 @@ class _CupyLine:
         ``_spectra`` give them on the CPU: an invalid pixel is all zero."""
         cp = self._cp
         z = line[:, self.cached(columns)].astype(cp.float64)
+        if self._km is not None:                           # (1 - R)^2 / 2R; NaN where R <= 0 (as the CPU)
+            r = z * self._km
+            z = cp.where(r > 0.0, (1.0 - r) ** 2 / (2.0 * cp.where(r > 0.0, r, 1.0)), np.nan)
+            if line.dtype == np.float32:                   # the CPU keeps the line's float32
+                z = z.astype(cp.float32).astype(cp.float64)
         if self._l2 is not None:                           # _l2_rows: no direction to normalize -> NaN
             g = z @ self._l2
             norm = cp.sqrt((g * g).sum(axis=1))
@@ -2195,6 +2209,8 @@ class _XgbCupy(_CupyLine):
         shared memory) or the kernel does not compile; the caller then keeps the CuPy calls."""
         if self._l2 is not None:
             raise RuntimeError('L2-normalized package (its norm is not in the fused kernel)')
+        if self._km is not None:
+            raise RuntimeError('Kubelka-Munk package (the transform is not in the fused kernel)')
         if self._base.size > _XGB_MAX_CLASSES:
             raise RuntimeError(f'{self._base.size} classes (the fused kernel takes {_XGB_MAX_CLASSES})')
         n_bands = int(self._affine.shape[0])
