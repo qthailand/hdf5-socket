@@ -550,3 +550,40 @@ def test_camera_temperature_card_in_file_playback_shows_the_recorded_value(windo
     card.clicked.emit()
     assert 'file playback' in w._temperature_peek.plot.message
     w._temperature_peek.close_peek()
+
+
+def test_partner_logo_sits_in_the_top_bar_on_every_page(window):
+    """NARIT / PSU logo: right end of the top bar's first row (after the clock), on its white chip,
+    seen on every page; sharp at the screen's pixel ratio."""
+    from widgets.top_bar import LOGO_HEIGHT
+    app, w, _ = window
+    logo = w.top_bar.logo
+    assert logo is not None and logo.isVisible() and not logo.pixmap().isNull()
+    pixmap = logo.pixmap()
+    assert round(pixmap.height() / pixmap.devicePixelRatio()) == LOGO_HEIGHT
+    assert logo.geometry().left() > w.top_bar.clock.geometry().right()       # after the clock
+    assert logo.mapTo(w, logo.rect().topRight()).x() > w.width() - 40         # at the right end
+    for page in range(w._workspace.count()):
+        w._workspace.setCurrentIndex(page)
+        app.processEvents()
+        assert logo.isVisible()
+
+
+def test_top_bar_without_the_logo_file_still_builds(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    from widgets import top_bar
+    assert top_bar._logo_label(tmp_path / 'missing.png') is None
+    assert top_bar._logo_label() is not None
+
+
+def test_app_icon_is_the_square_logo_at_every_size(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    before = app.windowIcon()
+    try:
+        assert gui.apply_app_icon(app)
+        sizes = {(s.width(), s.height()) for s in app.windowIcon().availableSizes()}
+        assert {(16, 16), (32, 32), (48, 48), (256, 256)} <= sizes
+        assert not gui.apply_app_icon(app, tmp_path / 'missing.ico')       # no file: nothing changes
+        gui.set_taskbar_identity()                                         # harmless when called again
+    finally:
+        app.setWindowIcon(before)

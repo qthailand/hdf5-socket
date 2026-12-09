@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """Two-row header of the main window (HMI style).
 
-Row 1: application name, the workspace pages (Operation / Setup & Calibration / Diagnostics) and
-the clock. Row 2: the Start and Stop buttons (solid, large: the only things here that act), then
+Row 1: application name, the workspace pages (Operation / Setup & Calibration / Diagnostics), the
+clock and the partner logo (NARIT / PSU, on a white chip: its navy lettering needs a light ground). Row 2: the Start and Stop buttons (solid, large: the only things here that act), then
 the system status as flat tiles (Camera, Inference, Model input) and, when something needs
 the operator, an alert banner on the right (a click opens Setup & Calibration).
 
@@ -16,6 +16,7 @@ click elsewhere closes it.
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 from PyQt5.QtCore import QEvent, QPoint, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (QApplication, QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
@@ -28,6 +29,8 @@ PAGES = (('Operation', 'fa5s.desktop'),
          ('Setup & Calibration', 'fa5s.sliders-h'),
          ('Diagnostics', 'fa5s.heartbeat'))
 CLOCK = 'fa5.clock'
+LOGO = Path(__file__).resolve().parents[1] / 'assets' / 'logo_narit_psu.png'
+LOGO_HEIGHT = 26                       # logical px inside the chip (the row's 34 px badge height with padding)
 START = 'fa5s.play'
 STOP = 'fa5s.stop'
 DOT = 'fa5s.circle'
@@ -65,6 +68,24 @@ def _icon(name: str, colour: str, disabled: str | None = None):
     if disabled:
         options['color_disabled'] = disabled
     return qta.icon(name, **options)
+
+
+def _logo_label(path: Path = LOGO, height: int = LOGO_HEIGHT) -> QLabel | None:
+    """The partner logo scaled to ``height`` (sharp at the screen's pixel ratio); None without the file."""
+    from PyQt5.QtGui import QPixmap
+    pixmap = QPixmap(str(path))
+    if pixmap.isNull():
+        return None
+    app = QApplication.instance()
+    ratio = max(1.0, app.devicePixelRatio()) if app is not None else 1.0
+    pixmap = pixmap.scaledToHeight(round(height * ratio), Qt.SmoothTransformation)
+    pixmap.setDevicePixelRatio(ratio)
+    label = QLabel()
+    label.setObjectName('partnerLogo')
+    label.setPixmap(pixmap)
+    label.setAlignment(Qt.AlignCenter)
+    label.setAccessibleName('NARIT and Prince of Songkla University')
+    return label
 
 
 def _breakable(text: str) -> str:
@@ -451,6 +472,15 @@ class TopBar(QFrame):
         self.clock = QLabel('')
         self.clock.setObjectName('clockLabel')
         row.addWidget(self.clock)
+        self.logo = _logo_label()
+        if self.logo is not None:
+            divider = QFrame()
+            divider.setObjectName('barDivider')
+            divider.setFixedSize(1, 26)
+            row.addSpacing(6)
+            row.addWidget(divider)
+            row.addSpacing(6)
+            row.addWidget(self.logo)
         outer.addWidget(first)
 
         line = QFrame()

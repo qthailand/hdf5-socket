@@ -418,6 +418,7 @@ QLabel#appBadge { background-color: @accent; border-radius: 8px; }
 QLabel#appTitle { background: transparent; color: @text; font-size: 17px; font-weight: 700; }
 QLabel#clockIcon, QLabel#clockLabel { background: transparent; color: @text_muted; }
 QLabel#clockLabel { font-size: 13px; }
+QLabel#partnerLogo { background-color: #FFFFFF; border-radius: 8px; padding: 4px 10px; }   /* both themes: the logo is drawn for white */
 
 QPushButton#navButton {
     background: transparent; color: @text_muted; border: 1px solid transparent; border-radius: 8px;

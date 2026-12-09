@@ -2979,6 +2979,34 @@ def _log_to_file() -> Path | None:
     return path
 
 
+APP_ICON = Path(__file__).resolve().parent / 'assets' / 'logo_narit_psu_square.ico'
+APP_USER_MODEL_ID = 'NARIT.PSU.HSIConveyorSorting'
+
+
+def set_taskbar_identity() -> None:
+    """Windows: an AppUserModelID of its own, so the taskbar groups and shows this app with its
+    icon instead of python.exe's. Before the first window; nothing elsewhere."""
+    if sys.platform != 'win32':
+        return
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+    except Exception:                                   # an older shell: the python.exe icon stays
+        pass
+
+
+def apply_app_icon(app, path: Path = APP_ICON) -> bool:
+    """The NARIT / PSU icon for every window and dialog (title bar, taskbar, Alt+Tab)."""
+    from PyQt5.QtGui import QIcon
+    if not Path(path).is_file():                       # a QIcon of a missing file is not null
+        return False
+    icon = QIcon(str(path))
+    if not icon.availableSizes():
+        return False
+    app.setWindowIcon(icon)
+    return True
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -3011,7 +3039,9 @@ def main() -> None:
     if args.source:
         config = replace(config, source=replace(config.source, path=str(Path(args.source).resolve()),
                                                 pattern=args.pattern))
+    set_taskbar_identity()
     app = QApplication(sys.argv[:1])
+    apply_app_icon(app)
     tokens = apply_theme(app, config.display.theme)
     bench = None
     if args.bench:
