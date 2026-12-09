@@ -197,6 +197,26 @@ def test_live_camera_starts_with_the_steps_used_last_time(window):
     assert not pipeline.effective_steps()['flatfield']
 
 
+def test_live_camera_starts_with_the_2x2_bin_used_last_time(window):
+    """2x2 bin switched on (what keeps up with the camera) is still on at the next start; off too."""
+    from dataclasses import replace
+    app, w, settings = window
+    pipeline = w._pipeline
+    w._live = True
+    w._setup_step_switches()
+    w._bin_box.setChecked(True)                                    # operator: 2x2 bin on
+    assert pipeline.spatial_bin == 2 and settings.value(w._steps_key())
+    pipeline.set_spatial_bin(1)                                    # a new start: the config's 1
+    w.config = replace(w.config, processing=replace(w.config.processing, spatial_bin=1))
+    w._restore_steps()
+    w._setup_step_switches()
+    assert pipeline.spatial_bin == 2 and w.config.processing.spatial_bin == 2 and w._bin_box.isChecked()
+    w._bin_box.setChecked(False)                                   # switched off: off next time too
+    pipeline.set_spatial_bin(2)
+    w._restore_steps()
+    assert pipeline.spatial_bin == 1
+
+
 def test_pipeline_view_shows_every_step_from_sensor_to_model(window):
     from pipeline_overview import describe
     app, w, _ = window

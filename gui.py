@@ -1353,10 +1353,12 @@ class PushbroomScannerMainWindow(QMainWindow):
         self._refresh_pipeline_view()
 
     def _on_spatial_bin_toggled(self, checked: bool) -> None:
-        """2×2 bin of the model input on/off; kept for a pipeline restart (sensor settings)."""
+        """2×2 bin of the model input on/off; kept for a pipeline restart (sensor settings) and,
+        on a live camera, for the next start (:meth:`_save_steps`)."""
         n = 2 if checked else 1
         self._pipeline.set_spatial_bin(n)
         self.config = replace(self.config, processing=replace(self.config.processing, spatial_bin=n))
+        self._save_steps()                                # the next start too (live camera)
         self.spectrum_panel.clear()
         self.spectrum_panel.set_note('Model input changed · click a newly acquired line to inspect the current input')
         self.performance_panel.reset_requested.emit()     # stage averages restart for the new chain
@@ -1497,7 +1499,8 @@ class PushbroomScannerMainWindow(QMainWindow):
         self._pipeline.set_steps(**{name: checked})
 
     # Steps the operator switched on a live camera are kept for the next start: otherwise the
-    # program opens with the config's defaults (Flat-field off) and classifies differently.
+    # program opens with the config's defaults (Flat-field off) and classifies differently. The
+    # 2x2 bin of the model input too (half the model's work: what keeps up with the camera).
     _STEPS_KEY = "processing_steps_v1"
     _KEPT_STEPS = ('dark', 'flip', 'smile', 'keystone', 'flatfield', 'reflectance')
 
@@ -1511,6 +1514,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         on = self._pipeline.effective_steps()
         kept = {k: bool(on.get(k)) for k in self._KEPT_STEPS}
         kept['flatfield_in_reflectance'] = self._pipeline.flatfield_in_reflectance
+        kept['spatial_bin'] = int(self._pipeline.spatial_bin)
         self._settings().setValue(self._steps_key(), json.dumps(kept))
 
     def _restore_steps(self) -> None:
@@ -1542,8 +1546,13 @@ class PushbroomScannerMainWindow(QMainWindow):
                 self._pipeline.set_flatfield_in_reflectance(False)
             except ValueError as exc:
                 logger.warning("Flat-field stays inside the reflectance factors: %s", exc)
-        logger.info("Processing steps restored from the last session: %s",
-                    ', '.join(f"{k}={'on' if v else 'off'}" for k, v in self._pipeline.effective_steps().items()))
+        if saved.get('spatial_bin') in (1, 2):
+            n = int(saved['spatial_bin'])
+            self._pipeline.set_spatial_bin(n)
+            self.config = replace(self.config, processing=replace(self.config.processing, spatial_bin=n))
+        logger.info("Processing steps restored from the last session: %s, 2x2 bin %s",
+                    ', '.join(f"{k}={'on' if v else 'off'}" for k, v in self._pipeline.effective_steps().items()),
+                    'on' if self._pipeline.spatial_bin == 2 else 'off')
 
     def _on_step_toggled(self, name: str, checked: bool) -> None:
         self._switch_step(name, checked)
