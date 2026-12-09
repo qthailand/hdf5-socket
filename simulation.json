@@ -66,7 +66,8 @@
       "models"
     ],
     "band_tolerance_nm": 0.5,
-    "mlc_reg_covar": 0.0
+    "mlc_reg_covar": 0.0,
+    "regression_clip_negative": true
   },
   "optics": {
     "slit_width_um": 50.0,

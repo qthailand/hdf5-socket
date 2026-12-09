@@ -1280,6 +1280,8 @@ def test_gui_colour_map_swatches_recolour_the_map_and_are_remembered(window):
     names = list(regression.COLORMAPS)
     assert w._cmap == names[(names.index('viridis') + 1) % len(names)] + '_r'
     assert panel.cmap_picker.colormap() == w._cmap
+
+
 def test_verdict_colours_are_the_colour_bar_middle_of_each_part():
     cmap = 'viridis'
     colours = regression.verdict_colours((0.0, 100.0), 20.0, 60.0, cmap)
@@ -1295,3 +1297,34 @@ def test_verdict_colours_are_the_colour_bar_middle_of_each_part():
     lut = regression.threshold_lut((0.0, 100.0), 20.0, 60.0, colours=colours)
     values = regression.code_values((0.0, 100.0))
     assert tuple(lut[int(np.argmin(np.abs(values - 40.0)))]) == colours['in']
+
+
+def test_clipped_zero_is_code_zero_in_range_and_never_minus_zero():
+    """Live 2026-12-08 (MLE moisture, valid -7.31824 .. 80.5006, most pixels predicted < 0): with
+    the values clipped to 0 the screen showed median -0.0, P10 -0.2 and 55.7 % 'below 0.0'. The
+    range starts at 0 then, 0 is code 0, and a limit at the range's end splits no bin."""
+    value_range = (0.0, 80.5006)
+    values = np.concatenate([np.zeros(600), np.full(300, 5.0), np.full(100, 20.0)]).astype(np.float32)
+    codes = regression.encode(values, np.ones(values.size, bool), value_range)
+    assert (codes[:600] == 0).all() and regression.code_values(value_range)[0] == 0.0
+    counts = np.bincount(codes, minlength=256)
+    median, p10, p90 = regression.histogram_quantiles(counts[:regression.LEVELS], value_range, (0.5, 0.1, 0.9))
+    assert median == 0.0 and p10 == 0.0 and p90 > 0                      # never -0.0
+    below, inside, above = regression.range_shares(counts, value_range, 0.0, 10.0)
+    assert below == 0.0 and inside == pytest.approx(0.9, abs=0.005) and above == pytest.approx(0.1, abs=0.005)
+    # the old range (-7.31824 ..): the zeros sit in a bin around -0.03, half of it counted below 0
+    old = (-7.31824, 80.5006)
+    old_counts = np.bincount(regression.encode(values, np.ones(values.size, bool), old), minlength=256)
+    assert regression.range_shares(old_counts, old, 0.0, 10.0)[0] > 0.2
+
+
+def test_regressor_value_range_starts_at_zero_when_clipping(tmp_path, monkeypatch):
+    from inference_engine import HsiRegressor, set_regression_clip_negative
+    monkeypatch.setattr(HsiRegressor, 'clip_negative', HsiRegressor.clip_negative)
+    model = load_classifier(make_package(tmp_path)[0])
+    lo, hi = model._valid_range
+    model._valid_range = (-7.31824, hi)
+    set_regression_clip_negative(True)
+    assert model.value_range == (0.0, hi)
+    set_regression_clip_negative(False)
+    assert model.value_range == (-7.31824, hi)

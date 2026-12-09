@@ -32,7 +32,7 @@ from PyQt5.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, Q
                              QSizePolicy, QSplitter, QVBoxLayout, QWidget)
 
 from focus import edge_contrast
-from inference_engine import Resampled, background_class_ids
+from inference_engine import Resampled, background_class_ids, set_regression_clip_negative
 from modules.compute_runtime import get_compute_capabilities, initialize_compute
 from modules.sharpness import sharpness_score
 from model_catalog import scan_models, session_entry
@@ -88,6 +88,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         super().__init__()
         initialize_compute()
         self.config = config
+        set_regression_clip_negative(getattr(config.model, 'regression_clip_negative', True))
         self._config_path = config_path
         self._reflectance_dialog = None             # calibration window (the belt remains live)
         self._step_connected: set[str] = set()

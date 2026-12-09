@@ -214,6 +214,9 @@ class ModelConfig:
     # usable (cupy_cuda, then opencv_cuda, then the CPU kernel: the CPU stays for the other stages);
     # 'cupy_cuda' / 'opencv_cuda' start with that one (same fallbacks); 'cpu' = the CPU kernel only.
     regression_engine: str = 'auto'
+    # regression packages: a negative prediction (e.g. moisture below 0 %, which cannot be) is shown
+    # and counted as 0; false = the model's raw value (as HSI Studio gives it)
+    regression_clip_negative: bool = True
     # classification models: engine of the per-line predict. 'auto' = CUDA whenever this process
     # can use it (self-tested against the CPU), else the CPU kernel; 'cupy_cuda' the same; 'cpu'
     # = the CPU kernel (numba) even with a GPU, e.g. to compare GPU / hybrid / CPU set-ups.

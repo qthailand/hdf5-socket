@@ -195,7 +195,8 @@ def _tagged(name: str, tag: str) -> str:
 
 def cmd_runtime(args) -> None:
     sys.path.insert(0, str(ROOT))
-    from inference_engine import load_classifier
+    from inference_engine import load_classifier, set_regression_clip_negative
+    set_regression_clip_negative(False)            # Studio gives the raw value: compare like with like
     out = Path(args.out)
     for entry in json.loads((out / 'index.json').read_text(encoding='utf-8'))['packages']:
         folder = out / entry['folder']

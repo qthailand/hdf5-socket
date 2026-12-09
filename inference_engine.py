@@ -2542,6 +2542,11 @@ class HsiCatBoostClassifier(_HsiPackageBase):
         return ids, confidence
 
 
+def set_regression_clip_negative(on: bool) -> None:
+    """``model.regression_clip_negative`` for every regression model of this process."""
+    HsiRegressor.clip_negative = bool(on)
+
+
 class HsiRegressor(_HsiPackageBase):
     """A regression package (``task_type`` "regression", e.g. moisture): one value per slit pixel.
 
@@ -2598,7 +2603,7 @@ class HsiRegressor(_HsiPackageBase):
             self._bias = float(model.intercept + ((shift - package.scaler_mean) / package.scaler_scale) @ model.coef)
         self.target = package.target
         self.input_units_declared = package.input_units_declared
-        self.value_range = tuple(package.target.valid_range)
+        self._valid_range = tuple(float(v) for v in package.target.valid_range)
         self.object_min_mean = package.object_mask.get('min_mean')
         self.category_names = {}
         self.class_colors = {}
@@ -2612,9 +2617,26 @@ class HsiRegressor(_HsiPackageBase):
             return self.package.chain
         return f"{self.package.chain} (model.mlc_reg_covar {self.mlc_reg_covar:g} ignored: not an MLC)"
 
+    #: ``model.regression_clip_negative``: a negative value is 0 (NaN stays NaN); see
+    #: :func:`set_regression_clip_negative`
+    clip_negative = True
+
     def set_object_mask(self, min_mean: float | None) -> None:
         """Background below this mean of the input bands (``None``: every valid pixel is an object)."""
         self.object_min_mean = None if min_mean is None else float(min_mean)
+
+    @property
+    def value_range(self) -> tuple:
+        """The package's valid range of the value; with :attr:`clip_negative` it starts at 0 (no
+        value is below), so that 0 is exactly the first code and no statistic shows ``-0.0``."""
+        lo, hi = self._valid_range
+        if self.clip_negative and lo < 0.0 < hi:
+            return 0.0, hi
+        return lo, hi
+
+    def _clipped(self, values, xp=np):
+        """``values`` with negatives at 0 when :attr:`clip_negative` (``maximum`` keeps NaN)."""
+        return xp.maximum(values, np.float32(0.0)) if self.clip_negative else values
 
     def accepts_device(self, columns, runtime=None) -> bool:
         """True when :meth:`predict_values` with ``runtime`` takes a line that is on the GPU: a CuPy
@@ -2637,12 +2659,12 @@ class HsiRegressor(_HsiPackageBase):
         if out is None:
             return None
         values, means, valid = out
+        cp = runtime.engine._cp
         threshold = self.object_min_mean
         if threshold is not None:
-            cp = runtime.engine._cp
             valid = valid & (means >= threshold)
             values = cp.where(valid, values, np.float32(np.nan))
-        return values, valid
+        return self._clipped(values, cp), valid
 
     def predict_values(self, binned, columns, runtime=None) -> tuple[np.ndarray, np.ndarray]:
         """``(values (n,) float32, object (n,) bool)`` of one ``(slit, n_bins)`` frame; NaN off objects.
@@ -2662,6 +2684,8 @@ class HsiRegressor(_HsiPackageBase):
             valid &= means >= threshold
         if not valid.all():
             values[~valid] = np.nan
+        if self.clip_negative:
+            np.maximum(values, np.float32(0.0), out=values)
         return values, valid
 
     def _predict_indices(self, x: np.ndarray, columns) -> tuple:
@@ -2710,6 +2734,8 @@ class HsiRegressor(_HsiPackageBase):
         if self.object_min_mean is not None:
             valid &= means >= self.object_min_mean
         values[~valid] = np.nan
+        if self.clip_negative:
+            np.maximum(values, np.float32(0.0), out=values)
         return values, valid
 
 

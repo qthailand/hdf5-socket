@@ -85,7 +85,9 @@ def histogram_quantiles(hist: np.ndarray, value_range: tuple, quantiles) -> np.n
     hist = np.asarray(hist, np.float64)
     lo, hi = float(value_range[0]), float(value_range[1])
     step = (hi - lo) / (LEVELS - 1)
-    edges = lo + (np.arange(LEVELS + 1) - 0.5) * step               # bin edges around the code values
+    centres = lo + np.arange(LEVELS) * step                         # bins around the code values, inside
+    left = np.clip(centres - 0.5 * step, lo, hi)                     # the range (see range_shares)
+    width = np.clip(centres + 0.5 * step, lo, hi) - left
     cumulative = np.concatenate([[0.0], np.cumsum(hist)])
     total = cumulative[-1]
     out = []
@@ -94,7 +96,10 @@ def histogram_quantiles(hist: np.ndarray, value_range: tuple, quantiles) -> np.n
         k = int(np.clip(np.searchsorted(cumulative, target, side='left') - 1, 0, LEVELS - 1))
         inside = hist[k]
         frac = 0.5 if inside <= 0 else (target - cumulative[k]) / inside
-        out.append(float(np.clip(edges[k] + frac * step, lo, hi)))
+        if k in (0, LEVELS - 1):                 # an end code: the range's end (e.g. values clipped to 0)
+            out.append(float(centres[k]))
+            continue
+        out.append(float(np.clip(left[k] + frac * width[k], lo, hi)))
     return np.asarray(out)
 
 
@@ -259,10 +264,14 @@ def range_shares(counts, value_range: tuple, lower: float, upper: float) -> tupl
         return (np.nan, np.nan, np.nan)
     lo, hi = float(value_range[0]), float(value_range[1])
     step = (hi - lo) / (LEVELS - 1)
-    left = lo + (np.arange(LEVELS) - 0.5) * step                     # bin edges around the code values
+    centres = lo + np.arange(LEVELS) * step
+    # bin edges around the code values, inside the range: no value is below lo or above hi (the
+    # end codes hold the range's ends, e.g. a value clipped to 0), so a limit at an end splits nothing
+    left = np.clip(centres - 0.5 * step, lo, hi)
+    width = np.maximum(np.clip(centres + 0.5 * step, lo, hi) - left, 1e-300)
 
     def below(x: float) -> float:
-        return float((hist * np.clip((x - left) / step, 0.0, 1.0)).sum())
+        return float((hist * np.clip((x - left) / width, 0.0, 1.0)).sum())
 
     under, over = below(float(lower)), total - below(float(upper))
     under, over = min(under, total), max(over, 0.0)
