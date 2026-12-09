@@ -214,7 +214,7 @@ def test_lines_follow_the_model_they_were_stamped_with(tmp_path):
 
 # ------------------------------------------------------------------------------ catalog ---
 
-def test_catalog_lists_usable_models_and_says_why_others_are_not(tmp_path):
+def test_catalog_lists_usable_models_and_says_why_others_are_not(tmp_path, monkeypatch):
     import joblib
     config, package, linear, cube = setup(tmp_path)
     models = tmp_path / 'models'
@@ -246,6 +246,27 @@ def test_catalog_lists_usable_models_and_says_why_others_are_not(tmp_path):
     # only model.folders is searched: a configured model from elsewhere is not listed
     lone = replace(config, model=replace(config.model, folders=('nowhere',)))
     assert model_folders(lone) == [] and scan_models(lone, pipeline.plans, pipeline.classifier) == []
+    # in a process of its own (the GUI's scan): the same entries, no model handed over but the
+    # running one, the background flag instead; nothing is loaded in this process
+    import inference_engine
+    from model_catalog import entry_classifier, has_background, scan_models_isolated
+
+    def no_load_here(*_a, **_k):
+        raise AssertionError('the scan loaded a model in the GUI process')
+    monkeypatch.setattr(inference_engine, 'load_classifier', no_load_here)
+    isolated = {e.path.name: e for e in scan_models_isolated(config, pipeline.plans, pipeline.classifier)}
+    assert sorted(isolated) == sorted(entries)
+    for name, entry in entries.items():
+        assert (isolated[name].usable, isolated[name].label, isolated[name].task) == (entry.usable, entry.label,
+                                                                                       entry.task)
+    assert isolated['package.hsipkg'].classifier is pipeline.classifier
+    assert isolated['wrapped.zip'].classifier is None
+    for name, entry in entries.items():                                 # the flag the GUI needs of each
+        assert isolated[name].background == bool(entry.usable and has_background(entry.classifier))
+    monkeypatch.undo()
+    model = entry_classifier(isolated['wrapped.zip'])                   # loaded when chosen, then kept
+    assert model is not None and entry_classifier(isolated['wrapped.zip']) is model
+    assert entry_classifier(isolated['refused.hsipkg']) is None         # not usable: nothing to load
 
 
 # ---------------------------------------------------------------------------------- GUI ---

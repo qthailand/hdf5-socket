@@ -196,7 +196,12 @@ class ModelSelector(QWidget):
             return
         found = False
         for tile in self.tiles:
-            current = tile.entry.classifier is not None and tile.entry.classifier is classifier
+            entry = tile.entry
+            if entry.classifier is not None:
+                current = entry.classifier is classifier
+            else:                                          # not loaded (scanned in its own process): by file
+                current = (not entry.session and classifier is not None
+                           and entry.same_file(getattr(classifier, 'path', None)))
             tile.setChecked(current)
             found = found or current
         if found:

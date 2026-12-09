@@ -32,10 +32,10 @@ from PyQt5.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, Q
                              QSizePolicy, QSplitter, QVBoxLayout, QWidget)
 
 from focus import edge_contrast
-from inference_engine import Resampled, background_class_ids, set_regression_clip_negative
+from inference_engine import Resampled, set_regression_clip_negative
 from modules.compute_runtime import get_compute_capabilities, initialize_compute
 from modules.sharpness import sharpness_score
-from model_catalog import scan_models, session_entry
+from model_catalog import entry_classifier, has_background, scan_models_isolated, session_entry
 from pipeline import CUT_CLASS, LOST_CLASS, build_pipeline
 from pipeline_overview import (calibration_files, describe, flatfield_state, input_text, next_steps, slit_profiles,
                                status_items)
@@ -1734,18 +1734,22 @@ class PushbroomScannerMainWindow(QMainWindow):
     # --------------------------------------------------------------------------- models ---
 
     def _scan_models(self) -> None:
-        """List the models this input can use (loaded and bound in a thread; the pipeline keeps running)."""
+        """List the models this input can use: loaded and bound in a process of its own (it does not
+        take the GIL from the pipeline's workers), waited for in a thread; the pipeline keeps running."""
         self._model_scan += 1
         number, config, pipeline = self._model_scan, self.config, self._pipeline
         self.model_selector.set_scanning()
 
         def work():
             try:
-                entries = scan_models(config, pipeline.plans, pipeline.classifier)
+                entries = scan_models_isolated(config, pipeline.plans, pipeline.classifier)
             except Exception:
                 logger.exception("Looking for models failed")
                 entries = []
-            self._models_scanned.emit(entries, number)
+            try:
+                self._models_scanned.emit(entries, number)
+            except RuntimeError:                       # the window closed while the scan process ran
+                pass
 
         threading.Thread(target=work, name='model-scan', daemon=True).start()
 
@@ -1762,11 +1766,9 @@ class PushbroomScannerMainWindow(QMainWindow):
         self._select_current_model()
         self._background_entries = {}
         for entry in self._scanned_entries + session:
-            if not entry.usable or entry.classifier is None:
+            if not entry.usable:
                 continue
-            try:
-                background_class_ids(entry.classifier)
-            except ValueError:
+            if not (entry.background if entry.classifier is None else has_background(entry.classifier)):
                 continue                               # a regression, or no background class
             self._background_entries[str(entry.path)] = (entry, display_name(entry.path))
         items = [(key, label) for key, (_, label) in self._background_entries.items()]
@@ -1808,6 +1810,21 @@ class PushbroomScannerMainWindow(QMainWindow):
         self._session_models = [c for c in self._session_models if c.path != name]
         self._show_model_tiles()
 
+    def _load_entry(self, entry) -> bool:
+        """Load the model of a scanned entry now (the scan process hands over none); False on failure."""
+        if entry.classifier is not None:
+            return True
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            entry_classifier(entry, getattr(self.config.model, 'mlc_reg_covar', 0.0))
+        except Exception as exc:
+            logger.warning("Model %s could not be loaded: %s", entry.path, exc)
+            QMessageBox.warning(self, "Model", f"{Path(entry.path).name} could not be loaded:\n{exc}")
+            return False
+        finally:
+            QApplication.restoreOverrideCursor()
+        return entry.classifier is not None
+
     def _select_current_model(self) -> None:
         """Highlight the pipeline's model in the selector."""
         self.model_selector.set_current(self._pipeline.classifier)
@@ -1815,6 +1832,9 @@ class PushbroomScannerMainWindow(QMainWindow):
     def _on_model_chosen(self, entry) -> None:
         """Switch to the model of the tile the operator clicked (``entry``: a ``ModelEntry``)."""
         if entry is None or not entry.usable or entry.classifier is self._pipeline.classifier:
+            self._select_current_model()
+            return
+        if not self._load_entry(entry):
             self._select_current_model()
             return
         try:
@@ -2039,8 +2059,11 @@ class PushbroomScannerMainWindow(QMainWindow):
             box.set_state(waiting, f"Not in the model list (yet): {Path(str(box.choice()[1])).name}"
                           if waiting else '')
             return
-        if current is not None and current.classifier is entry.classifier:
+        if current is not None and entry.classifier is not None and current.classifier is entry.classifier:
             return                                     # already in use
+        if not self._load_entry(entry):
+            box.set_state(False, f"Not used: {Path(str(entry.path)).name} could not be loaded")
+            return
         try:
             mask = pipeline.set_background_model(entry.classifier)
         except ValueError as exc:

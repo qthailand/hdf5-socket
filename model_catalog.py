@@ -9,13 +9,20 @@ then be handed to ``Pipeline.set_classifier`` without stopping the camera. One t
 fit (other bands, another wavelength calibration, a package this program cannot run
 faithfully) is listed too, with the reason, so that a delivered model never silently goes
 missing from the list.
+
+The GUI runs the scan in a process of its own (:func:`scan_models_isolated`): loading every
+package (zip, checks, numba, a self-test) is Python work that would otherwise hold the GIL the
+pipeline's workers need while the camera runs. Only the entries come back (no models); the GUI
+loads a model when it is chosen (:func:`entry_classifier`).
 """
 from __future__ import annotations
 
 import logging
+import os
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +41,7 @@ class ModelEntry:
     resampled_nm: float | None = None   # usable through interpolation: largest distance model band - input band
     session: bool = False           # trained in this session (quick model): in memory only, no file
     task: str = ''                  # 'classification' / 'regression' of a loaded model ('' = could not load)
+    background: bool = False        # a classification model with a background class (a background model)
 
     def same_file(self, other) -> bool:
         return other is not None and _key(self.path) == _key(other)
@@ -198,3 +206,58 @@ def scan_models(config, plans, current=None) -> list[ModelEntry]:
     logger.info("Models: %d usable of %d found in %s", sum(e.usable for e in entries), len(entries),
                 ', '.join(str(f) for f in model_folders(config)) or '(no folder)')
     return entries
+
+
+def has_background(classifier) -> bool:
+    """True for a classification model with a background class (``inference_engine.background_class_ids``)."""
+    from inference_engine import background_class_ids
+    try:
+        background_class_ids(classifier)
+    except ValueError:
+        return False
+    return True
+
+
+def _plan_bands(plans) -> list:
+    """What :func:`probe_model` reads of the plans (their bands), small enough to send to a process."""
+    import numpy as np
+    return [SimpleNamespace(wavelengths=np.asarray(p.wavelengths, np.float64), n_columns=int(p.n_columns))
+            for p in plans]
+
+
+def _scan_in_child(config, plans) -> list[ModelEntry]:
+    """The scan process: every entry without its model (the GUI loads the chosen one)."""
+    os.environ['CUDA_VISIBLE_DEVICES'] = '-1'      # before anything opens CUDA: no GPU context of its own
+    entries = scan_models(config, plans)
+    for entry in entries:
+        entry.background = bool(entry.usable and entry.classifier is not None and has_background(entry.classifier))
+        entry.classifier = None
+    return entries
+
+
+#: a scan that takes longer than this (a hung file share) is given up; the list stays as it was
+SCAN_TIMEOUT_S = 600.0
+
+
+def scan_models_isolated(config, plans, current=None, timeout: float = SCAN_TIMEOUT_S) -> list[ModelEntry]:
+    """:func:`scan_models` in a process of its own (spawned, CUDA hidden), so that loading every
+    model does not take the GIL from the pipeline. The entries carry no model, except the entry
+    of ``current`` (the running model), which gets it; see :func:`entry_classifier`."""
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+    with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context('spawn')) as pool:
+        entries = pool.submit(_scan_in_child, config, _plan_bands(plans)).result(timeout=timeout)
+    current_path = getattr(current, 'path', None)
+    for entry in entries:
+        if current_path and entry.usable and entry.same_file(current_path):
+            entry.classifier = current
+    return entries
+
+
+def entry_classifier(entry: ModelEntry, mlc_reg_covar: float = 0.0):
+    """The model of ``entry``, loaded now when the scan did not hand it over (kept on the entry)."""
+    if entry.classifier is None and entry.usable and not entry.session:
+        from inference_engine import load_classifier
+        logger.info("Loading %s (chosen)", Path(entry.path).name)
+        entry.classifier = load_classifier(entry.path, mlc_reg_covar)
+    return entry.classifier
