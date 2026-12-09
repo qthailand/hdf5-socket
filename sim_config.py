@@ -155,6 +155,9 @@ class ProcessingConfig:
     spatial_bin: int = 1                 # 2 = model input averaged over 2x2 pixels (2 slit rows x 2
                                          # consecutive lines) after reflectance, as HSI-SCAN's offline
                                          # reflectance export ('spatial_bin 2'); 1 = every pixel
+    background_warmup_limit: int = 1     # models chosen and left while warming up (not the active or
+                                         # pending one, not one warmed up already) that go on warming
+                                         # in the background for a quick way back; 0 = none
 
 
 @dataclass(frozen=True)
@@ -310,6 +313,9 @@ class SimulationConfig:
             raise ValueError("processing.workers must be 1..32")
         if self.processing.spatial_bin not in (1, 2):
             raise ValueError("processing.spatial_bin must be 1 (every pixel) or 2 (2x2 mean)")
+        limit = self.processing.background_warmup_limit
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+            raise ValueError(f"processing.background_warmup_limit must be a whole number >= 0, got {limit!r}")
         if self.display.canvas_line_stride < 1 or self.display.canvas_width < 16:
             raise ValueError("display.canvas_line_stride >= 1 and canvas_width >= 16")
         if not self.display.line_aspect > 0:
@@ -363,13 +369,44 @@ def parse_set_overrides(items) -> dict:
     return overrides
 
 
-def load_config(path=None, explicit: dict | None = None, **overrides) -> SimulationConfig:
+#: keys added since the first configurations: the program's own file (``load_config(...,
+#: add_missing_keys=True)``) gets one it lacks, with this default, so the operator sees and can edit it
+_ADDED_KEYS = {('processing', 'background_warmup_limit'): ProcessingConfig.background_warmup_limit}
+
+
+def _add_missing_keys(path: Path, data: dict) -> None:
+    """Write the :data:`_ADDED_KEYS` ``data`` (the file's content) lacks into ``path``, each at the
+    end of its section, in the file's layout (2-space JSON, its line ends). A file that cannot be
+    written keeps working with the defaults."""
+    added = []
+    for (section, key), default in _ADDED_KEYS.items():
+        values = data.setdefault(section, {})
+        if isinstance(values, dict) and key not in values:
+            values[key] = default
+            added.append(f"{section}.{key}={default!r}")
+    if not added:
+        return
+    raw = path.read_bytes()
+    newline = '\r\n' if b'\r\n' in raw else '\n'
+    try:
+        with open(path, 'w', encoding='utf-8', newline=newline) as f:
+            f.write(json.dumps(data, indent=2, ensure_ascii=False) + '\n')
+        logger.info("%s: added %s (the default)", path.name, ', '.join(added))
+    except OSError as exc:
+        logger.warning("%s: could not add %s (%s); the default is used", path.name, ', '.join(added), exc)
+
+
+def load_config(path=None, explicit: dict | None = None, *, add_missing_keys: bool = False,
+                **overrides) -> SimulationConfig:
     """Read ``simulation.json``; unknown sections/keys are errors (typos must not pass silently).
 
     Args:
         path: JSON file (default ``simulation.json`` beside this module).
         explicit: ``{section: {key: value}}`` applied last and as given, ``None`` included
             (``--set``, see :func:`parse_set_overrides`).
+        add_missing_keys: write the :data:`_ADDED_KEYS` the file lacks into it (the program's
+            start); otherwise the file is only read - a recorded configuration (E2E reference,
+            benchmark run) keeps its bytes, and a missing key takes its default all the same.
         overrides: ``section={key: value}`` dicts applied on top of the file (command-line
             flags); a ``None`` value means "flag not given" and keeps the file's value.
     """
@@ -377,6 +414,8 @@ def load_config(path=None, explicit: dict | None = None, **overrides) -> Simulat
     data = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
     if not path.is_file():
         logger.warning("No %s; using built-in defaults", path)
+    elif add_missing_keys and isinstance(data, dict) and not set(data) - set(_SECTION_CLASSES):
+        _add_missing_keys(path, data)              # an older file: the keys added since, as defaults
     for name, values in overrides.items():
         data.setdefault(name, {}).update({k: v for k, v in values.items() if v is not None})
     for name, values in (explicit or {}).items():
@@ -1308,8 +1347,8 @@ def _dark_reference(config, plan, exposure, gain, temperature, o_e, o_g, choice=
             if not folder.is_dir():
                 continue
             library = DarkFrameLibrary(str(folder))
-            # hsi: the next folder only when this one has no file for the setting; a file here
-            # that cannot be read means no dark (DarkFrameLibrary with its fallback_folder)
+            # the next folder only when this one has no file for the setting; a file here that
+            # cannot be read means no dark (as the hsi DarkFrameLibrary had with its fallback_folder)
             if library.find(plan.camera_bin, exposure, gain, temperature) is None:
                 continue
             result = library.load(bin=plan.camera_bin, exposure=exposure, gain=gain, temperature=temperature)

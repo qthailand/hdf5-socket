@@ -27,14 +27,12 @@ Example:
 Storage layout (one .npz per (bin, exposure, gain, temperature) combination; the
 temperature in the name is the capture's mean rounded to whole degrees). Dark current and hot
 pixels belong to one sensor, so the application keeps the darks in the camera's profile
-(``modules.contracts.CameraProfile``); files of the older per-backend folder are read as
-``fallback_folder``:
+(``modules.contracts.CameraProfile``) and reads no other folder:
     camera_profiles/<backend>/<model>_<serial>/dark/
         dark_b1_e100.0_g5.0_t+25.npz
         dark_b1_e100.0_g5.0_t+31.npz
-    dark_frames/<backend>/
-        dark_b2_e50.0_g1.0.npz          (older file: camera unknown, and no temperature)
-        ...
+        dark_b2_e50.0_g1.0.npz          (older file without a temperature)
+        history/                        replaced and superseded darks
 
 Each .npz contains:
     mean          — pre-computed mean dark frame (original dtype, ready to subtract)
@@ -52,6 +50,8 @@ Each .npz contains:
 A new capture never overwrites silently: the file it replaces is moved to
 ``<folder>/history/<stem>.<YYYYMMDD-HHMMSS>.npz`` (the old capture's time), so a cube's
 ``dark reference`` (file name plus ``dark reference captured``) still identifies its frame.
+A file without a temperature is moved there too once a capture of the same (bin, exposure,
+gain) has one, since :meth:`DarkFrameLibrary.find` would never pick it again.
 A capture whose mean shows spectral lines (:func:`light_leak`: light reached the sensor) is
 not stored at all (``reject_light_leak``); :attr:`DarkFrameLibrary.last_capture` says why.
 
@@ -59,8 +59,7 @@ Selection:
     ``load``/``find`` pick, among the files of a (bin, exposure, gain), the one whose
     temperature is nearest the given temperature (:data:`UNKNOWN_TEMPERATURE_C` when the
     camera reports none). A file without a temperature is used only when no file of that
-    combination has one. ``fallback_folder`` is searched only when ``folder`` has no file
-    of that combination; new captures always go to ``folder``.
+    combination has one.
 """
 
 import datetime
@@ -171,7 +170,7 @@ class DarkFrameLibrary:
             hot_map   = result['hot_pixel_map']
     """
 
-    def __init__(self, folder: str, n_frames: int = 50, fallback_folder: Optional[str] = None,
+    def __init__(self, folder: str, n_frames: int = 50,
                  camera_model: Optional[str] = None, camera_serial: Optional[str] = None):
         """Open (and create if needed) the library folder.
 
@@ -179,17 +178,11 @@ class DarkFrameLibrary:
             folder: Directory holding the ``.npz`` files; created if missing. Captures are
                 saved here.
             n_frames: Number of frames averaged per capture.
-            fallback_folder: Read-only folder searched when ``folder`` has no file for the
-                requested ``(bin, exposure, gain)`` (darks stored before per-camera folders);
-                ``None`` or the same folder disables it.
             camera_model: Camera model written into captured files, or ``None`` if unknown.
             camera_serial: Camera serial number written into captured files, or ``None``.
         """
         self.folder = folder
         self.n_frames = n_frames
-        same = fallback_folder is not None and (
-            os.path.normcase(os.path.abspath(fallback_folder)) == os.path.normcase(os.path.abspath(folder)))
-        self.fallback_folder = None if same else fallback_folder
         self.camera_model = camera_model or None
         self.camera_serial = camera_serial or None
         #: Refuse to store a capture in which :func:`light_leak` finds spectral lines.
@@ -297,8 +290,7 @@ class DarkFrameLibrary:
              temperature: Optional[float] = None) -> Optional[str]:
         """Path of the stored dark that :meth:`load` would return, without reading it.
 
-        Only lists the folder (and ``fallback_folder`` when ``folder`` has nothing for this
-        combination), so it is cheap enough to call whenever the temperature changes.
+        Only lists the folder, so it is cheap enough to call whenever the temperature changes.
 
         Args:
             bin: Hardware bin factor.
@@ -313,8 +305,6 @@ class DarkFrameLibrary:
             nothing is stored.
         """
         legacy, by_temperature = self._candidates(bin, exposure, gain)
-        if legacy is None and not by_temperature and self.fallback_folder is not None:
-            legacy, by_temperature = self._candidates(bin, exposure, gain, self.fallback_folder)
         if by_temperature:
             target = valid_temperature(temperature)
             if target is None:
@@ -349,7 +339,7 @@ class DarkFrameLibrary:
                 'camera_serial':   str | None,
                 'captured_at':     str | None,   # local ISO time of the capture (older files: None)
                 'filename':        str,
-                'path':            str,          # in ``folder`` or ``fallback_folder``
+                'path':            str,          # in ``folder``
             }
         Returns None if no matching dark frame exists or it cannot be read.
         """
@@ -388,8 +378,6 @@ class DarkFrameLibrary:
     def delete(self, bin: int, exposure: float, gain: float,
                temperature: Optional[float] = None) -> None:
         """Delete stored dark frames in ``folder`` (no error if none exist).
-
-        ``fallback_folder`` is never touched.
 
         Args:
             bin: Hardware bin factor.
@@ -523,6 +511,12 @@ class DarkFrameLibrary:
 
         path = self._filepath(self._bin, self._exposure, self._gain, mean_temperature)
         replaced = self._keep_in_history(path)
+        if mean_temperature is not None:        # a file without a temperature is never picked again
+            untagged = self._filepath(self._bin, self._exposure, self._gain)
+            superseded = self._keep_in_history(untagged)
+            if superseded:
+                logger.info("DarkFrameLibrary: %s superseded by a capture with a temperature; moved to %s",
+                            os.path.basename(untagged), superseded)
         captured_at = datetime.datetime.now().astimezone().isoformat(timespec='seconds')
         np.savez_compressed(
             path,

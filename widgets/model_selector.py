@@ -17,6 +17,8 @@ from PyQt5.QtCore import QSize, Qt, pyqtSignal
 from PyQt5.QtWidgets import (QButtonGroup, QGridLayout, QHBoxLayout, QLabel, QMenu, QPushButton, QSizePolicy,
                              QVBoxLayout, QWidget)
 
+from widgets.icons import SpinnerMark
+
 #: Tiles per row (the side panel is at least 260 px wide: two tiles keep the names readable).
 COLUMNS = 2
 TILE_HEIGHT = 66          # smallest tile; a long name makes its row taller
@@ -26,6 +28,9 @@ GROUPS = (('classification', 'CLASSIFICATION'), ('regression', 'REGRESSION'), ('
 
 SWITCH_NOTE = ("Click to switch to this model at the next camera line: nothing stops, the class "
                "statistics and the belt map's classes start again.")
+
+WARMING_NOTE = ("Warming up in every worker: the lines keep the highlighted model until this one is "
+                "ready, then it is highlighted.")
 
 
 def entry_task(entry) -> str:
@@ -68,6 +73,10 @@ class ModelTile(QPushButton):
         self.name_label.setObjectName("modelTileName")
         self.name_label.setProperty('task', self.task)           # the group's name colour (app.qss)
         self.name_label.setWordWrap(True)
+        self.spinner = SpinnerMark(13)                 # chosen, still warming up (set_pending)
+        self.spinner.setObjectName("modelTileSpinner")
+        self.spinner.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._tooltip = self.toolTip()
         self.kind_label = QLabel(getattr(entry, 'kind', '') or '')
         self.kind_label.setObjectName("modelTileKind")
         # usable, but through interpolation onto the model's bands: the tile says so in the warning colour
@@ -75,9 +84,24 @@ class ModelTile(QPushButton):
         self.kind_label.setWordWrap(True)
         for label in (self.name_label, self.kind_label):
             label.setAttribute(Qt.WA_TransparentForMouseEvents)      # the click belongs to the tile
-            layout.addWidget(label)
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(4)
+        top.addWidget(self.name_label, stretch=1)
+        top.addWidget(self.spinner, alignment=Qt.AlignTop)
+        layout.addLayout(top)
+        layout.addWidget(self.kind_label)
         layout.addStretch()
         self.setAccessibleName(f"Model {self.name_label.text()}")
+
+    def set_pending(self, pending: bool) -> None:
+        """Chosen but not active yet: the spinner turns and the tooltip says why."""
+        if pending == self.spinner.spinning:
+            return
+        self.spinner.spin(pending)
+        self.setToolTip(f"{WARMING_NOTE}\n\n{self._tooltip}" if pending else self._tooltip)
+        name = self.name_label.text()
+        self.setAccessibleName(f"Model {name}" + (" (warming up)" if pending else ''))
 
     def set_name(self, name: str) -> None:
         self.name_label.setText(name)
@@ -190,18 +214,32 @@ class ModelSelector(QWidget):
         self._note.setToolTip('')
         self.rescan_button.setEnabled(True)
 
+    @staticmethod
+    def _shows(tile: ModelTile, classifier, by_file: bool = False) -> bool:
+        """Whether ``tile`` is the model ``classifier`` (a file model also by its file when the
+        entry was not loaded here, or when ``by_file``: a model loaded again for the choice)."""
+        entry = tile.entry
+        if classifier is None:
+            return False
+        if entry.classifier is classifier:
+            return True
+        if entry.session or (entry.classifier is not None and not by_file):
+            return False
+        return entry.same_file(getattr(classifier, 'path', None))
+
+    def set_pending(self, classifier) -> None:
+        """Turn the spinner of the tile of ``classifier`` (chosen, warming up), stop the others
+        (``None``: no model is warming up)."""
+        for tile in self.tiles:
+            tile.set_pending(self._shows(tile, classifier, by_file=True))
+
     def set_current(self, classifier) -> None:
         """Highlight the tile of the pipeline's model; name it when it is not one of the tiles."""
         if not self.rescan_button.isEnabled():             # still scanning: the note says so
             return
         found = False
         for tile in self.tiles:
-            entry = tile.entry
-            if entry.classifier is not None:
-                current = entry.classifier is classifier
-            else:                                          # not loaded (scanned in its own process): by file
-                current = (not entry.session and classifier is not None
-                           and entry.same_file(getattr(classifier, 'path', None)))
+            current = self._shows(tile, classifier)
             tile.setChecked(current)
             found = found or current
         if found:

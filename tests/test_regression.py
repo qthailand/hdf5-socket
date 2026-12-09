@@ -848,7 +848,9 @@ def test_gui_starts_with_the_model_chosen_last(tmp_path, monkeypatch):
     w = opened()
     assert Path(w._pipeline.classifier.path).name == 'moisture.hsipkg'      # nothing chosen yet: model.path
     w._on_model_chosen(probe_model(classes, w._pipeline.plans, w.config.model.band_tolerance_nm))
-    assert Path(str(settings.value('last_model_path'))) == classes.resolve()
+    # remembered once it is active and the GUI has shown it (a refresh after the promotion)
+    assert refresh_until(app, w, lambda: Path(str(settings.value('last_model_path'))) == classes.resolve())
+    assert Path(w._pipeline.classifier.path).name == 'classes.hsipkg'
     closed(w)
     w = opened()
     assert Path(w._pipeline.classifier.path).name == 'classes.hsipkg'
@@ -1103,7 +1105,9 @@ def test_gui_chooses_a_classification_model_for_the_background(window):
                  str(w._pipeline.classifier.path))
     other = load_classifier(entry.path)
     w._on_model_chosen(replace(entry, classifier=other))
-    assert w._pipeline.classifier is other and w._pipeline.background_model.path == str(classes)
+    assert w._pipeline.selected_classifier is other and w._pipeline.background_model.path == str(classes)
+    assert refresh_until(app, w, lambda: w._pipeline.classifier is other)          # active once warmed up
+    assert w._pipeline.background_model.path == str(classes)
     panel.bg_box.setChecked(False)
     assert w._pipeline.background_model is None
 
@@ -1180,7 +1184,8 @@ def test_gui_cuts_the_belt_of_a_classification_model(window):
     assert refresh_until(app, w, lambda: box.combo.count() > 0)
     entry = next(e for e in w._scanned_entries if str(e.path) == str(classes))
     w._on_model_chosen(entry)
-    assert w._pipeline.classifier is entry.classifier and w._pipeline.background_model is None
+    assert refresh_until(app, w, lambda: w._pipeline.classifier is entry.classifier)   # active once warmed up
+    assert w._pipeline.background_model is None
     assert w.regression_panel.background_box is not box
     box.combo.setCurrentIndex(box.combo.findData(str(classes)))
     box.check.setChecked(True)
@@ -1328,3 +1333,48 @@ def test_regressor_value_range_starts_at_zero_when_clipping(tmp_path, monkeypatc
     assert model.value_range == (0.0, hi)
     set_regression_clip_negative(False)
     assert model.value_range == (-7.31824, hi)
+
+
+@pytest.mark.parametrize('clip', [True, False])
+def test_negative_zero_and_positive_values_on_the_cpu_and_the_device(monkeypatch, clip):
+    """Exact model outputs below, at and above 0 (and an invalid pixel): with
+    ``model.regression_clip_negative`` a negative value (also -1e-7 and -0.0) is 0, a zero or
+    positive value is unchanged and NaN stays NaN - on the CPU, on the fused device line and on its
+    CuPy fallback - and 0 is code 0 of the range (0, hi). Off: every value as the model gave it."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from cuda_emulation import fake_cupy
+    from inference_engine import HsiRegressor
+    from regression_engines import CpuEngine, CupyEngine
+    monkeypatch.setattr(HsiRegressor, 'clip_negative', clip)
+    raw = np.array([-2.5, -1e-7, -0.0, 0.0, 1e-7, 3.25, 49.0, np.nan], np.float32)
+    x = np.stack([raw, np.full(raw.size, 0.5, np.float32)], axis=1)       # the value is band 0 (w = 1, b = 0)
+    columns, weights = np.array([0], np.intp), np.array([1.0])
+    valid = np.isfinite(raw)
+    want = np.where(valid, np.where(raw < 0, np.float32(0.0), raw) if clip else raw, np.float32(np.nan))
+    model = HsiRegressor.__new__(HsiRegressor)
+    model._valid_range = (-5.0, 50.0)
+
+    values, _, ok = CpuEngine().predict(x, columns, weights, 0.0, False)
+    np.testing.assert_array_equal(ok, valid)
+    host = model._clipped(np.where(ok, values, np.float32(np.nan)))
+    cp = fake_cupy()
+    engine = CupyEngine(cp)
+    assert engine.fused, engine.fused_note
+    fused = engine.predict_device(cp.asarray(x), columns, weights, 0.0, False, clip_negative=clip)
+    engine._kernels = None                                            # the CuPy calls
+    calls = engine.predict_device(cp.asarray(x), columns, weights, 0.0, False, clip_negative=clip)
+    for got, got_valid in ((host, ok), (fused[0].get(), fused[2].get()), (calls[0].get(), calls[2].get())):
+        np.testing.assert_array_equal(got_valid, valid)
+        np.testing.assert_array_equal(got, want)                      # NaN at the same place
+        assert (got[valid][:2] < 0).all() != clip                     # -2.5, -1e-7: 0 only with the rule
+        assert (got[valid][2:4] == 0).all() and got[valid][4] > 0     # -0.0 / 0.0 are zero, 1e-7 stays
+    lo, hi = model.value_range
+    assert (lo, hi) == ((0.0, 50.0) if clip else (-5.0, 50.0))
+    codes = regression.encode(want, valid, (lo, hi))
+    if clip:
+        assert (codes[:5] == 0).all() and codes[5] == round(3.25 * 253 / 50) and codes[6] == round(49 * 253 / 50)
+        stats = regression.line_stats(want, valid, (lo, hi))
+        assert stats[0] == 7 and stats[3] == 0                        # nothing out of range: 0 is in it
+    else:
+        assert codes[0] < codes[3] and codes[3] == round(5 * 253 / 55)
+    assert codes[7] == regression.BACKGROUND_CODE

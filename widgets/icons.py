@@ -27,6 +27,7 @@ OPEN_DOWN = 'fa5s.chevron-down'
 CLOSE = 'fa5s.times'
 PIN = 'fa5s.thumbtack'
 EXPORT_IMAGE = 'fa5s.file-image'
+SPINNER = 'fa5s.spinner'         # a chosen model still warming up (not active yet)
 
 
 def icon(name: str, colour: QColor | str) -> QIcon:
@@ -63,4 +64,38 @@ class IconMark(QLabel):
         rect = QRect(0, 0, self.icon_width, self.icon_size)
         rect.moveCenter(self.rect().center())
         icon(self.name, colour).paint(p, rect)
+        p.end()
+
+
+class SpinnerMark(QLabel):
+    """A turning FontAwesome spinner (``qtawesome.Spin``) ``size`` px high in the label's text
+    colour; it turns only while shown (:meth:`spin`)."""
+
+    def __init__(self, size: int = 14, parent=None) -> None:
+        super().__init__(parent)
+        self.icon_size = size
+        self.setFixedSize(size + 4, size + 4)
+        self._spin = qta.Spin(self, interval=40, step=8) if qta is not None else None
+        self.hide()
+
+    @property
+    def spinning(self) -> bool:
+        return not self.isHidden()
+
+    def spin(self, on: bool) -> None:
+        """Show and turn (True), or stop and hide (False)."""
+        if on == self.spinning:
+            return
+        self.setVisible(on)
+        if self._spin is not None:
+            (self._spin.start if on else self._spin.stop)()
+
+    def paintEvent(self, event) -> None:
+        if qta is None:
+            return
+        p = QPainter(self)
+        colour = self.palette().color(QPalette.WindowText)
+        rect = QRect(0, 0, self.icon_size, self.icon_size)
+        rect.moveCenter(self.rect().center())
+        qta.icon(SPINNER, color=colour, animation=self._spin).paint(p, rect)
         p.end()

@@ -117,6 +117,7 @@ def run_reference(folder, workers: int | None = None, overrun: str = 'block', fp
     spectra, slot_line = {}, {}
     buffers = pipeline._buffers
     start, frame_bytes = buffers.__array_interface__['data'][0], buffers[0].nbytes
+    end = start + buffers.nbytes
     dispatch, model_input = pipeline._dispatch, pipeline._model_input
 
     def record_dispatch(job):
@@ -125,8 +126,10 @@ def run_reference(folder, workers: int | None = None, overrun: str = 'block', fp
 
     def record_model_input(runtime, plan, on, frame, prof):
         out = model_input(runtime, plan, on, frame, prof)
-        slot = (frame.__array_interface__['data'][0] - start) // frame_bytes
-        spectra[slot_line[slot]] = np.array(out[0], np.float32, copy=True)
+        address = frame.__array_interface__['data'][0]
+        if start <= address < end:              # a sensor line; the warm-up's still frames are not in the ring
+            slot = (address - start) // frame_bytes
+            spectra[slot_line[slot]] = np.array(out[0], np.float32, copy=True)
         return out
 
     pipeline._dispatch, pipeline._model_input = record_dispatch, record_model_input

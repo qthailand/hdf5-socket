@@ -11,7 +11,9 @@ Engines, in hsi's fallback order:
 
 * ``cpu``: one numba kernel (two passes per pixel, float64 sums, no GIL, no BLAS threads).
 * ``cupy_cuda``: the line is uploaded, gathered, centred and reduced on the device; one download
-  of ``(3, n)`` values.
+  of ``(3, n)`` values. A linear model runs as one kernel launch per line (``fused_cuda``
+  ``regress_line``, float64 as the CPU kernel, with the object mask and the clip of negative values),
+  after its own self-test; otherwise as CuPy calls.
 * ``opencv_cuda``: ``cv2.cuda.gemm`` products for the row means, the centred line and the weighted
   sums, the per-pixel finish on the host (float64). Needs OpenCV built with cuBLAS.
 
@@ -277,15 +279,57 @@ def _host(x):
 
 
 class CupyEngine:
-    """CuPy: upload, gather, centre and reduce on the device; one download per line."""
+    """CuPy: upload, gather, centre and reduce on the device; one download per line.
+
+    A linear model is one launch per line (``fused_cuda`` ``regress_line``) when that kernel
+    compiles and passes :func:`self_test` here; otherwise (``fused_note`` says why) the CuPy calls."""
     name = 'cupy_cuda'
 
     def __init__(self, cupy=None) -> None:
         self._cp = cupy if cupy is not None else importlib.import_module('cupy')
         self._weights_host = self._columns_host = None
         self._weights = self._columns = None
+        self._weights64_host = self._weights64 = None
         self._net_host = self._net = None
         self._net_columns_host = self._net_columns = None
+        self._kernels = None
+        self.fused_note = ''
+        try:
+            import fused_cuda
+            kernels = fused_cuda.Kernels(self._cp, 'regress_line')
+            kernels(np.float32)
+            self._kernels = kernels
+            self_test(self)
+        except Exception as exc:
+            self._kernels = None
+            self.fused_note = f"fused kernel not used ({type(exc).__name__}: {exc})"
+            logger.warning("Regression cupy_cuda: %s; CuPy calls", self.fused_note)
+
+    @property
+    def fused(self) -> bool:
+        return self._kernels is not None
+
+    def _fused_line(self, x, columns, weights, bias: float, snv: bool, min_mean=None, clip_negative=False):
+        """``(values float32 (NaN where not valid; clipped), means float32, valid bool)`` on the
+        device, one launch (``fused_cuda`` ``regress_line``)."""
+        import fused_cuda
+        cp = self._cp
+        line = fused_cuda.device_line(cp, x)
+        columns_d, _ = self._device_constants(columns, weights)
+        if weights is not self._weights64_host:
+            self._weights64 = cp.asarray(np.ascontiguousarray(weights, np.float64))
+            self._weights64_host = weights
+        n = int(line.shape[0])
+        values, means, valid = cp.empty(n, cp.float32), cp.empty(n, cp.float32), cp.empty(n, cp.uint8)
+        if n:
+            self._kernels(line.dtype)(
+                (n,), (fused_cuda.THREADS,),
+                (line, np.int64(line.shape[1]), columns_d, np.int32(columns_d.size), self._weights64,
+                 np.float64(bias), np.int32(bool(snv)), np.float64(SNV_MIN_RELATIVE_SD),
+                 np.int32(min_mean is not None), np.float32(0.0 if min_mean is None else min_mean),
+                 np.int32(bool(clip_negative)), values, means, valid),
+                shared_mem=fused_cuda.shared_bytes(0))
+        return values, means, valid.astype(cp.bool_)
 
     def predict_net(self, x, columns, net: MlpNet):
         """:meth:`CpuEngine.predict_net` on the device, float64 (the network's products by cuBLAS)."""
@@ -343,20 +387,34 @@ class CupyEngine:
 
     def predict(self, x, columns, weights, bias: float, snv: bool):
         cp = self._cp
+        if self.fused:
+            values, means, valid = self._fused_line(x, columns, weights, bias, snv)
+            out = cp.stack([values, means, valid.astype(cp.float32)]).get()       # one download
+            return out[0].astype(np.float32), out[1].astype(np.float32), out[2] > 0.5
         columns_d, weights_d = self._device_constants(columns, weights)
         line = _on_device(cp, x, np.float32)
         with np.errstate(invalid='ignore', divide='ignore', over='ignore'):    # NumPy stand-ins (tests)
             return self._predict(cp, line, columns_d, weights_d, bias, snv)
 
-    def predict_device(self, x, columns, weights, bias: float, snv: bool):
+    def predict_device(self, x, columns, weights, bias: float, snv: bool, min_mean=None,
+                       clip_negative: bool = False):
         """:meth:`predict` left on the device: ``(values float32 (NaN where not valid), means
-        float32, valid bool)`` CuPy arrays, for the caller to download with the rest of its line."""
+        float32, valid bool)`` CuPy arrays, for the caller to download with the rest of its line.
+        ``min_mean``: a pixel whose band mean is below it is no object (not valid, NaN);
+        ``clip_negative``: a negative value is 0 (``HsiRegressor``)."""
         cp = self._cp
+        if self.fused:
+            return self._fused_line(x, columns, weights, bias, snv, min_mean, clip_negative)
         columns_d, weights_d = self._device_constants(columns, weights)
         line = _on_device(cp, x, np.float32)
         with np.errstate(invalid='ignore', divide='ignore', over='ignore'):
             values, means, valid = self._on_line(cp, line, columns_d, weights_d, bias, snv)
-            return cp.where(valid, values, np.float32(np.nan)), means, valid
+            if min_mean is not None:
+                valid = valid & (means >= np.float32(min_mean))
+            values = cp.where(valid, values, np.float32(np.nan))
+            if clip_negative:
+                values = cp.maximum(values, np.float32(0.0))
+            return values, means, valid
 
     @staticmethod
     def _predict(cp, line, columns_d, weights_d, bias, snv):
@@ -582,15 +640,16 @@ class RegressionRuntime:
             return self._cpu.predict(_host(x), columns, weights, bias, snv)
 
 
-    def predict_device(self, x, columns, weights, bias: float, snv: bool):
+    def predict_device(self, x, columns, weights, bias: float, snv: bool, **options):
         """:meth:`predict` with the results left on the device (CuPy arrays, see
-        :meth:`CupyEngine.predict_device`); ``None`` when this engine has no such path (CPU, OpenCV)
-        or just failed (the CPU from now on): the caller then takes :meth:`predict`."""
+        :meth:`CupyEngine.predict_device`, which also takes its ``options``); ``None`` when this
+        engine has no such path (CPU, OpenCV) or just failed (the CPU from now on): the caller then
+        takes :meth:`predict`."""
         run = getattr(self.engine, 'predict_device', None)
         if run is None:
             return None
         try:
-            return run(x, columns, weights, bias, snv)
+            return run(x, columns, weights, bias, snv, **options)
         except Exception as exc:                            # a GPU failure: CPU from here on
             self.fallback_reason = f"{self.engine.name} failed while running ({type(exc).__name__}: {exc}); CPU"
             logger.exception("Regression engine %s failed: CPU from now on", self.engine.name)

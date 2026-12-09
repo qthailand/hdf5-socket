@@ -263,6 +263,167 @@ def _xgb_line(line, row_stride, columns, n_bands, snv, affine, shift, n_features
 _KERNELS = {'remap16': _remap16, 'bin16': _bin16, 'dark16': _dark16, 'hot16': _hot16, 'xgb_line': _xgb_line}
 
 
+# ------------------------------------------------- fused_cuda / gpu_line kernels (stand-ins) ---
+# Each follows its CUDA C: the same steps in the same precision (float64 / float32 as the kernel),
+# the block sums as NumPy sums (another order: the last bits may differ, as on a GPU).
+
+def _h(a):
+    return a.view(np.ndarray) if isinstance(a, np.ndarray) else a
+
+
+def _line_spectrum(line, row_stride, columns, n_bands, snv):
+    """``fused_cuda`` ``line_spectrum``: ``(z (n, B) float64, valid (n,))``, z = 0 without features."""
+    x = _h(line).reshape(-1, int(row_stride))
+    z = x[:, _h(columns)].astype(np.float64)
+    with np.errstate(invalid='ignore', over='ignore', divide='ignore'):
+        if snv:
+            z = z - z.sum(axis=1, keepdims=True) / int(n_bands)
+            deviation = np.sqrt((z * z).sum(axis=1) / int(n_bands))
+            valid = (deviation > 0.0) & np.isfinite(deviation)
+            z = np.where(valid[:, None], z / np.where(valid, deviation, 1.0)[:, None], 0.0)
+        else:
+            valid = np.isfinite(z).all(axis=1)
+            z = np.where(valid[:, None], z, 0.0)
+    return z, valid
+
+
+def _line_winner(scores, valid, class_ids, invalid, winner, valid_out, ids):
+    best = np.zeros(scores.shape[0], np.int64)                 # the first largest (``>``), as the kernel
+    top = scores[:, 0].copy()
+    for c in range(1, scores.shape[1]):
+        better = scores[:, c] > top
+        best[better], top[better] = c, scores[better, c]
+    _h(winner)[:] = best
+    _h(valid_out)[:] = valid
+    out = _h(class_ids)[best]
+    if invalid >= 0:
+        out = np.where(valid, out, np.uint8(invalid))
+    _h(ids)[:] = out
+
+
+def _mlc_line(line, row_stride, columns, n_bands, snv, feature_map, n_features, centers, whiten, constants,
+              n_classes, class_ids, invalid, scores, winner, valid_out, ids):
+    z, valid = _line_spectrum(line, row_stride, columns, n_bands, snv)
+    nf, k = int(n_features), int(n_classes)
+    f = (z @ _h(feature_map).reshape(int(n_bands), nf)).astype(np.float32)
+    w = _h(whiten).reshape(k, nf, nf)
+    delta = (f[None, :, :] - _h(centers).reshape(k, nf)[:, None, :]).astype(np.float32)      # (K, n, F)
+    distance = np.zeros((k, f.shape[0]))
+    for j in range(nf):                                       # y_j = sum_{i <= j} w[j, i] delta_i, float32
+        y = np.zeros((k, f.shape[0]), np.float32)
+        for i in range(j + 1):
+            y = (y + w[:, j, i][:, None] * delta[:, :, i]).astype(np.float32)
+        distance += y.astype(np.float64) ** 2
+    s = (_h(constants)[:, None] - 0.5 * distance).T
+    _h(scores).reshape(-1, k)[:] = s
+    _line_winner(s, valid, class_ids, int(invalid), winner, valid_out, ids)
+
+
+def _catboost_line(line, row_stride, columns, n_bands, snv, scaled, bands, mean, scale, affine, shift, n_features,
+                   split_feature, split_border, n_trees, depth, leaves, model_scale, bias, n_classes, class_ids,
+                   invalid, raw, winner, valid_out, ids):
+    z, valid = _line_spectrum(line, row_stride, columns, n_bands, snv)
+    nf, t, d, k = int(n_features), int(n_trees), int(depth), int(n_classes)
+    with np.errstate(invalid='ignore', over='ignore', divide='ignore'):
+        if scaled:
+            f = ((z[:, _h(bands)] - _h(mean)) / _h(scale)).astype(np.float32)
+        else:
+            g = z @ _h(affine).reshape(int(n_bands), nf) + _h(shift)
+            valid = valid & np.isfinite(g).all(axis=1)
+            f = np.where(valid[:, None], g, _h(shift)[None, :]).astype(np.float32)
+    sf, sb = _h(split_feature).reshape(t, d), _h(split_border).reshape(t, d)
+    leaf = np.zeros((f.shape[0], t), np.int64)
+    for level in range(d):
+        leaf |= (f[:, sf[:, level]] > sb[:, level]).astype(np.int64) << level
+    values = _h(leaves).reshape(t * (1 << d), k)[np.arange(t) * (1 << d) + leaf]      # (n, T, K)
+    r = values.sum(axis=1) * float(model_scale) + _h(bias)
+    _h(raw).reshape(-1, k)[:] = r
+    _line_winner(r, valid, class_ids, int(invalid), winner, valid_out, ids)
+
+
+def _regress_line(line, row_stride, columns, n_bands, weights, bias, snv, min_relative_sd, use_min_mean, min_mean,
+                  clip_negative, values, means, valid_out):
+    x = _h(line).reshape(-1, int(row_stride))[:, _h(columns)].astype(np.float64)
+    w = _h(weights)
+    with np.errstate(invalid='ignore', over='ignore', divide='ignore'):
+        ok = np.isfinite(x).all(axis=1)
+        mean = x.sum(axis=1) / int(n_bands)
+        if snv:
+            d = x - mean[:, None]
+            deviation = np.sqrt((d * d).sum(axis=1) / int(n_bands))
+            ok &= (deviation > 0.0) & (deviation > float(min_relative_sd) * np.abs(mean)) & np.isfinite(deviation)
+            y = np.where(ok, (d @ w) / np.where(ok, deviation, 1.0) + float(bias), 0.0)
+        else:
+            y = x @ w + float(bias)
+        m = mean.astype(np.float32)
+        valid = ok & np.isfinite(y)
+        if use_min_mean:
+            valid &= m >= np.float32(min_mean)
+        v = np.where(valid, y, np.nan).astype(np.float32)
+        if clip_negative:
+            v = np.where(v < 0, np.float32(0.0), v)
+    _h(values)[:], _h(means)[:], _h(valid_out)[:] = v, m, valid
+
+
+def _model_input(binned, n, cols, use_flat, flat_rows, flat, use_factors, factor_rows, factors, out):
+    b = _h(binned).reshape(-1, int(cols))
+    v = b.astype(np.float32)
+    if use_flat:
+        v = np.divide(v, _h(flat).reshape(-1 if flat_rows else 1, int(cols)).astype(np.float32), dtype=np.float32)
+    if use_factors:
+        f = _h(factors).reshape(-1 if factor_rows else 1, int(cols))
+        v = (v.astype(f.dtype) * f).astype(np.float32)
+    _h(out).reshape(b.shape)[:] = v
+
+
+def _bin2x2(a, b, two, rows, cols, out):
+    x = _h(a).reshape(int(rows), int(cols)).astype(np.float32)
+    if two:
+        x = ((x + _h(b).reshape(int(rows), int(cols)).astype(np.float32)) * np.float32(0.5)).astype(np.float32)
+    even = int(rows) // 2 * 2
+    o = _h(out).reshape(-1, int(cols))
+    o[:even // 2] = ((x[0:even:2] + x[1:even:2]) * np.float32(0.5)).astype(np.float32)
+    if int(rows) % 2:
+        o[-1] = x[-1]
+
+
+def _row_mean(x, columns=None):
+    part = x if columns is None else x[:, columns]
+    return (part.astype(np.float64).sum(axis=1) / part.shape[1]).astype(np.float32)
+
+
+def _is_background(bg_ids, background, n_background, n):
+    if not int(n_background):
+        return np.zeros(n, bool)
+    return np.isin(_h(bg_ids), _h(background)[:int(n_background)])
+
+
+def _pack_classes(x, stride, n, n_columns, ids, mean_columns, n_mean, use_min_mean, min_mean, bg_ids, background,
+                  n_background, cut, out):
+    rows = _h(x).reshape(-1, int(stride))[:int(n), :int(n_columns)]
+    belt = _is_background(bg_ids, background, n_background, int(n))
+    if use_min_mean:
+        with np.errstate(invalid='ignore'):
+            belt |= _row_mean(rows, _h(mean_columns)[:int(n_mean)] if int(n_mean) else None) < np.float32(min_mean)
+    o = _h(out)
+    o[:int(n)] = np.where(belt, np.uint8(cut), _h(ids)).astype(np.float32)
+    o[int(n):] = _row_mean(rows)
+
+
+def _pack_values(x, stride, n, n_columns, values, valid, bg_ids, background, n_background, out):
+    rows = _h(x).reshape(-1, int(stride))[:int(n), :int(n_columns)]
+    obj = ~_is_background(bg_ids, background, n_background, int(n))
+    o, n = _h(out), int(n)
+    o[:n] = np.where(obj, _h(values), np.float32(np.nan))
+    o[n:2 * n] = (obj & (_h(valid) > 0)).astype(np.float32)
+    o[2 * n:] = _row_mean(rows)
+
+
+_KERNELS.update({'mlc_line': _mlc_line, 'catboost_line': _catboost_line, 'regress_line': _regress_line,
+                 'model_input': _model_input, 'bin2x2': _bin2x2, 'pack_classes': _pack_classes,
+                 'pack_values': _pack_values})
+
+
 class _RawKernel:
     launches = 0
 

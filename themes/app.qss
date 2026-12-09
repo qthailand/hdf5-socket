@@ -266,6 +266,7 @@ QPushButton#modelTile:disabled { background-color: @surface; border-color: @bord
 QPushButton#modelTile[session="true"] { border-style: dashed; }
 QPushButton#modelTile[session="true"]:checked { border: 2px dashed @accent; }
 QLabel#modelTileName { background: transparent; font-size: 13px; font-weight: 700; color: @text; }
+QLabel#modelTileSpinner { background: transparent; color: @accent; }
 /* the two model groups: classification and regression names (and their captions) in their own colour */
 QLabel#modelTileName[task="classification"], QLabel#modelGroupCaption[task="classification"] { color: @model_classification; }
 QLabel#modelTileName[task="regression"], QLabel#modelGroupCaption[task="regression"] { color: @model_regression; }
@@ -414,7 +415,6 @@ QFrame#topBar { background-color: @surface; border: 1px solid @border; border-ra
 QWidget#topBarRow { background: transparent; }
 QFrame#barLine { background-color: @border; border: none; }
 QFrame#barDivider { background-color: @border_strong; border: none; }
-QLabel#appBadge { background-color: @accent; border-radius: 8px; }
 QLabel#appTitle { background: transparent; color: @text; font-size: 17px; font-weight: 700; }
 QLabel#clockIcon, QLabel#clockLabel { background: transparent; color: @text_muted; }
 QLabel#clockLabel { font-size: 13px; }

@@ -11,9 +11,10 @@ Data conventions:
     binner, because the grid is never refitted for the range.
 
 Threading:
-    Pure computation, no Qt.  ``transform`` calls Numba's process-wide
-    ``set_num_threads`` when ``threads`` is set, so concurrent binners with
-    different thread counts influence each other.
+    Pure computation, no Qt.  The kernel releases the GIL (``nogil``), so binners
+    of several threads run at once; that needs a thread-safe Numba threading
+    layer (``omp``/``tbb``, see ``numba_layer``). ``transform`` calls Numba's
+    ``set_num_threads`` when ``threads`` is set (a setting of the calling thread).
 
 Example:
     >>> import numpy as np
@@ -35,7 +36,7 @@ from numba import njit, prange, set_num_threads
 RANGE_EPS_NM = 1e-6
 
 
-@njit(parallel=True, fastmath=True, cache=True)
+@njit(parallel=True, fastmath=True, cache=True, nogil=True)
 def _bin_average_uint16_numba(X, iL, iR, w):
     b, h, v = X.shape
     n_bins = iL.shape[0]

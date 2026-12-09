@@ -956,9 +956,8 @@ class PushbroomScannerMainWindow(QMainWindow):
         slit = self._pipeline.slit_rows
         rows = np.unique(np.linspace(0, slit - 1, min(slit, self._MODEL_PAGE_ROWS)).astype(int))
         for line in [int(x) for x in np.asarray(lines)[::-1][:8] if x >= 0]:
-            spectra = [self._pipeline.spectrum_at(line, int(r)) for r in rows]
-            spectra = [v for v in spectra if v is not None]
-            if spectra:
+            spectra = self._pipeline.spectra_at(line, rows)        # one read (one download on the GPU path)
+            if spectra is not None and len(spectra):
                 with np.errstate(all='ignore'):
                     return np.nanmean(np.asarray(spectra, np.float64), axis=0)
         return None
@@ -1826,12 +1825,57 @@ class PushbroomScannerMainWindow(QMainWindow):
         return entry.classifier is not None
 
     def _select_current_model(self) -> None:
-        """Highlight the pipeline's model in the selector."""
+        """Highlight the pipeline's active model in the selector (not one still warming up)."""
         self.model_selector.set_current(self._pipeline.classifier)
 
+    def _remember_model(self, entry) -> None:
+        """A later pipeline restart (sensor settings) keeps an active model; a session model is
+        not a file, so the restart goes back to the last model file."""
+        if not entry.session:
+            self.config = replace(self.config, model=replace(self.config.model, path=str(entry.path)))
+            self._settings().setValue(self._LAST_MODEL_KEY, str(Path(entry.path).resolve()))
+
+    def _show_pending_model(self) -> None:
+        """The spinner on the tile of the chosen model still warming up (none when it is active)."""
+        pending = self._pipeline.pending_classifier
+        self.model_selector.set_pending(None if pending is self._pipeline.classifier else pending)
+
+    def _follow_active_model(self, s) -> None:
+        """Show the model the pipeline runs: a chosen model once it is active (warmed up in every
+        worker; its tile turns a spinner until then), and say so when one is rejected (its warm-up
+        failed or timed out)."""
+        self._show_pending_model()
+        active = self._pipeline.classifier
+        chosen = getattr(self, '_chosen_entries', {})
+        if active is not getattr(self, '_active_shown', None):
+            self._active_shown = active
+            for generation, entry in list(chosen.items()):
+                if entry.classifier is active:
+                    self._remember_model(entry)
+                    del chosen[generation]
+            self._select_current_model()
+            self._update_units_warning()
+            self._info_label.setText(self._plan_text())
+        seen = getattr(self, '_seen_rejections', 0)
+        if s.model_rejections != seen:
+            self._seen_rejections = s.model_rejections
+            if s.model_rejections > seen and s.model_rejected:          # (a new pipeline counts from 0)
+                waiting = self._pipeline.pending_classifier
+                for generation, entry in list(chosen.items()):
+                    if entry.classifier is not waiting:
+                        del chosen[generation]
+                self._select_current_model()
+                box = QMessageBox(QMessageBox.Warning, "Model",
+                                  f"The chosen model is not used: {s.model_rejected}\n\n"
+                                  f"{Path(str(getattr(active, 'path', 'model'))).name} stays active.", parent=self)
+                box.setModal(False)                    # the map goes on; the operator reads it when free
+                box.show()
+                self._rejection_box = box
+
     def _on_model_chosen(self, entry) -> None:
-        """Switch to the model of the tile the operator clicked (``entry``: a ``ModelEntry``)."""
-        if entry is None or not entry.usable or entry.classifier is self._pipeline.classifier:
+        """Switch to the model of the tile the operator clicked (``entry``: a ``ModelEntry``). While
+        running it is active (shown, remembered) only once every worker has warmed it up."""
+        if entry is None or not entry.usable or entry.classifier is self._pipeline.selected_classifier:
             self._select_current_model()
             return
         if not self._load_entry(entry):
@@ -1846,12 +1890,16 @@ class PushbroomScannerMainWindow(QMainWindow):
             self._select_current_model()
             return
         self._generation_models[generation] = entry.classifier
-        # a later pipeline restart (sensor settings) keeps the chosen model; a session model is
-        # not a file, so the restart goes back to the last model file
-        if not entry.session:
-            self.config = replace(self.config, model=replace(self.config.model, path=str(entry.path)))
-            self._settings().setValue(self._LAST_MODEL_KEY, str(Path(entry.path).resolve()))
+        if generation == self._shown_generation and getattr(entry.classifier, 'task', '') == 'regression':
+            # back to the model shown while another warmed up: its lines go on (same generation), so
+            # it is not shown again - the background choice made meanwhile goes on it here
+            self._apply_saved_regression_mask(entry.classifier)
+        if self._pipeline.classifier is entry.classifier:          # stopped, back, or warm: active at once
+            self._remember_model(entry)
+        else:                                                      # pending: see _follow_active_model
+            self._chosen_entries = {**getattr(self, '_chosen_entries', {}), generation: entry}
         self._select_current_model()
+        self._show_pending_model()
         self._update_units_warning()
         self._info_label.setText(self._plan_text())
 
@@ -1931,6 +1979,13 @@ class PushbroomScannerMainWindow(QMainWindow):
             return threshold_lut(model.value_range, lower, upper, colours=colours)
         return value_lut(model.value_range, self._regression_display_range(model), cmap=self._cmap)
 
+    def _apply_saved_regression_mask(self, model) -> None:
+        """The remembered background mask (not the package's) on regression ``model``."""
+        saved = self._saved_background()
+        if saved is not None:
+            self._show_background_choice(self.regression_panel.background_box, saved)
+            model.set_object_mask(self.regression_panel.object_mask())
+
     def _show_regression_model(self, model) -> None:
         """A regression model (``task == 'regression'``): value colours, colour bar, the Prediction tab."""
         self._regression = model
@@ -1940,10 +1995,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         self.color_bar.set_scale(model.target.label, display, model.value_range)
         self.color_bar.setVisible(True)
         self.regression_panel.setup(model.target, model.value_range, display, model.object_min_mean)
-        saved = self._saved_background()
-        if saved is not None:                          # the remembered mask, not the package's
-            self._show_background_choice(self.regression_panel.background_box, saved)
-            model.set_object_mask(self.regression_panel.object_mask())
+        self._apply_saved_regression_mask(model)
         saved = self._saved_thresholds().get(str(model.path))
         if saved is not None:                         # this model's sorting threshold of an earlier run
             self.regression_panel.set_threshold(*saved)
@@ -2041,7 +2093,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         for a regression model, the Materials tab's for a classification model. ``model``: the model
         just shown or chosen (nothing happens when it is no longer the running one)."""
         pipeline = self._pipeline
-        running = pipeline.classifier
+        running = pipeline.selected_classifier                     # the model the next lines get
         if model is not None and model is not running:
             return
         regression = getattr(running, 'task', 'classification') == 'regression'
@@ -2105,7 +2157,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         from pipeline import cut_class
         try:
             if min_mean is not None:
-                cut_class(self._pipeline.classifier)          # refused: a class 254 and no background
+                cut_class(self._pipeline.selected_classifier)   # refused: a class 254 and no background
             self._pipeline.set_object_mask(min_mean)
         except ValueError as exc:
             logger.warning("Object mask not used: %s", exc)
@@ -2214,6 +2266,7 @@ class PushbroomScannerMainWindow(QMainWindow):
                                     count_delay_lines=self._count_delay)
         if s.model_generation != self._shown_generation:      # first lines of a newly chosen model
             self._show_model_classes(s.model_generation)
+        self._follow_active_model(s)
         # Images at gui_hz; the class statistics at ~10 Hz and the performance charts at ~5 Hz
         # (their stage numbers change every 0.5 s): less GUI time holding the GIL.
         self._tick = getattr(self, '_tick', 0) + 1
@@ -3061,7 +3114,7 @@ def main() -> None:
         explicit = parse_set_overrides(args.set)
     except ValueError as exc:
         parser.error(str(exc))
-    config = load_config(args.config, explicit=explicit, **overrides)
+    config = load_config(args.config, explicit=explicit, add_missing_keys=True, **overrides)
     if args.source:
         config = replace(config, source=replace(config.source, path=str(Path(args.source).resolve()),
                                                 pattern=args.pattern))

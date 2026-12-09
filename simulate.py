@@ -112,7 +112,7 @@ def main(argv=None) -> int:
         explicit = parse_set_overrides(args.set)
     except ValueError as exc:
         p.error(str(exc))
-    config = load_config(args.config, explicit=explicit, **overrides)
+    config = load_config(args.config, explicit=explicit, add_missing_keys=True, **overrides)
     if args.source:                     # a path typed on the command line is relative to the shell
         config = replace(config, source=replace(config.source, path=str(Path(args.source).resolve()),
                                                 pattern=args.pattern))

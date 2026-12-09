@@ -29,14 +29,13 @@ class SmileRuntime:
     Threading: not thread-safe; call ``set_bin``/``load`` and ``apply`` from the same
     thread (or serialise them externally).
     """
-    def __init__(self, folder, fallback_folder=None):
+    def __init__(self, folder):
         """Args:
-            folder: Directory containing ``smile_model_bin<N>.npz`` files (str or ``os.PathLike``).
-            fallback_folder: Read-only directory searched when ``folder`` has no model for the
-                bin (older per-backend layout), or ``None``.
+            folder: Directory containing ``smile_model_bin<N>.npz`` files (str or ``os.PathLike``;
+                in the application the camera profile's ``smile`` folder), or ``None`` when no
+                camera profile is known (no model is loaded then).
         """
-        self.folder = Path(folder)
-        self.fallback_folder = None if fallback_folder is None else Path(fallback_folder)
+        self.folder = None if folder is None else Path(folder)
         self.calibration = None
         self.bin_value = None
         self.path = None
@@ -67,7 +66,7 @@ class SmileRuntime:
 
         Args:
             bin_value: Hardware bin; the file ``smile_model_bin<bin_value>.npz`` is looked up in the
-                folder, then in ``fallback_folder``.
+                folder (no other folder is searched).
 
         Returns:
             bool: True if a model was found and loaded, False if correction is now disabled.
@@ -75,10 +74,8 @@ class SmileRuntime:
         self.calibration = None
         self.bin_value = int(bin_value)
         self.path = None
-        path = self.folder / f'smile_model_bin{bin_value}.npz'
-        if not path.exists() and self.fallback_folder is not None:
-            path = self.fallback_folder / path.name
-        if path.exists():
+        path = None if self.folder is None else self.folder / f'smile_model_bin{bin_value}.npz'
+        if path is not None and path.exists():
             self.load(path, bin_value)
             logger.info('Smile model loaded: %s', path)
             return True

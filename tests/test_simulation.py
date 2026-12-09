@@ -1606,3 +1606,79 @@ def test_nan_or_inf_pixels_go_to_the_background_class(tmp_path, background):
         assert ids.tolist() == [1, 3, 3, 3, 2] and confidence[1:4].tolist() == [0.0, 0.0, 0.0]
     else:                                                     # no background class: argmax as before
         assert clf.predict(x, columns)[[0, 4]].tolist() == [1, 2]
+
+
+
+def test_background_warmup_limit_is_a_whole_number_from_0(tmp_path):
+    """processing.background_warmup_limit: default 1, 0 turns background warm-up off, anything but
+    a whole number >= 0 is refused."""
+    assert SimulationConfig().processing.background_warmup_limit == 1
+    for good in (0, 1, 5):
+        path = tmp_path / f'good{good}.json'
+        path.write_text(json.dumps({'processing': {'background_warmup_limit': good}}), encoding='utf-8')
+        assert load_config(path).processing.background_warmup_limit == good
+    for bad in (-1, 1.5, 2.0, True, '2', None):
+        path = tmp_path / 'bad.json'
+        path.write_text(json.dumps({'processing': {'background_warmup_limit': bad}}), encoding='utf-8')
+        with pytest.raises(ValueError, match='background_warmup_limit'):
+            load_config(path)
+
+
+def test_an_older_config_gets_background_warmup_limit_added_with_the_default(tmp_path):
+    """A file from before the key: it works with the default (1), and the key is written into it,
+    the rest of the file (values, order, line ends) as it was; a file with the key is not touched."""
+    old = {'camera': {'fps': 120.0}, 'processing': {'workers': 3, 'numba_threads': 6},
+           'display': {'gui_hz': 25}}
+    path = tmp_path / 'old.json'
+    path.write_bytes(json.dumps(old, indent=2).replace('\n', '\r\n').encode('utf-8') + b'\r\n')
+    config = load_config(path, add_missing_keys=True)
+    assert config.processing.background_warmup_limit == 1 and config.processing.workers == 3
+    raw = path.read_bytes()
+    assert raw.count(b'\r\n') == raw.count(b'\n')                   # its line ends
+    data = json.loads(raw)
+    assert list(data) == list(old) and list(data['processing']) == ['workers', 'numba_threads',
+                                                                    'background_warmup_limit']
+    assert data['processing']['background_warmup_limit'] == 1
+    assert {k: v for k, v in data['processing'].items() if k != 'background_warmup_limit'} == old['processing']
+    assert data['camera'] == old['camera'] and data['display'] == old['display']
+
+    no_section = tmp_path / 'no_processing.json'                    # no processing section at all
+    no_section.write_text(json.dumps({'camera': {'fps': 50.0}}, indent=2) + '\n', encoding='utf-8')
+    assert load_config(no_section, add_missing_keys=True).processing.background_warmup_limit == 1
+    assert json.loads(no_section.read_text(encoding='utf-8'))['processing'] == {'background_warmup_limit': 1}
+
+    mtime, before = path.stat().st_mtime_ns, path.read_bytes()
+    load_config(path, add_missing_keys=True)
+    assert path.read_bytes() == before and path.stat().st_mtime_ns == mtime     # has it: untouched
+
+    zero = tmp_path / 'zero.json'
+    zero.write_text(json.dumps({'processing': {'background_warmup_limit': 0}}), encoding='utf-8')
+    assert load_config(zero, add_missing_keys=True).processing.background_warmup_limit == 0  # 0 stays 0 (off)
+
+
+def test_a_read_only_older_config_still_loads_with_the_default(tmp_path, monkeypatch, caplog):
+    """A file that cannot be written: the default is used and the log says the key was not added."""
+    import builtins
+    path = tmp_path / 'readonly.json'
+    path.write_text(json.dumps({'processing': {'workers': 2}}), encoding='utf-8')
+    real_open = builtins.open
+
+    def refuse(file, mode='r', *args, **kwargs):
+        if str(file) == str(path) and 'w' in mode:
+            raise PermissionError('read-only')
+        return real_open(file, mode, *args, **kwargs)
+    monkeypatch.setattr(builtins, 'open', refuse)
+    with caplog.at_level('WARNING'):
+        assert load_config(path, add_missing_keys=True).processing.background_warmup_limit == 1
+    assert 'could not add processing.background_warmup_limit' in caplog.text
+    assert json.loads(path.read_text(encoding='utf-8')) == {'processing': {'workers': 2}}
+
+
+def test_a_config_is_only_read_unless_the_program_starts_with_it(tmp_path):
+    """load_config without add_missing_keys (tools, E2E references, recorded runs): the file keeps
+    its bytes and the missing key takes its default."""
+    path = tmp_path / 'recorded.json'
+    path.write_text(json.dumps({'processing': {'workers': 2}}, indent=1), encoding='utf-8')
+    before, mtime = path.read_bytes(), path.stat().st_mtime_ns
+    assert load_config(path).processing.background_warmup_limit == 1
+    assert path.read_bytes() == before and path.stat().st_mtime_ns == mtime

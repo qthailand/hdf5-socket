@@ -21,8 +21,14 @@ Layout of a store folder (in the application: the camera profile's ``radiometric
                                        (``factors = scale / F``; only for a reference fitted with
                                        one, whose ``info.flatfield`` names it; older ones have none)
         active.json                    {"format_version": 1, "active": ["ref_...", ...]}
+        history/ref_.../               references no longer active (kept: cubes name them)
 
 At most one active reference per key: activating one deactivates the others with the same key.
+The folder holds only the active references: :meth:`RadiometricReferenceStore.activate` and
+:meth:`~RadiometricReferenceStore.deactivate` move every other one to ``history/``
+(:meth:`~RadiometricReferenceStore.archive_inactive`). A reference saved without activation stays
+until the next activation. :meth:`~RadiometricReferenceStore.load` also finds references in
+``history/``.
 
 Data conventions:
     Factors multiply dark-subtracted counts of a ``(lines, samples, bands)`` cube (see
@@ -94,6 +100,8 @@ _FLATFIELD_FILE = "flatfield.npy"
 #: were fitted with ``F``; float32 rounding gives about 1e-7).
 _FLATFIELD_FIT_RTOL = 1e-4
 _ACTIVE_FILE = "active.json"
+#: Sub-folder keeping the references that are no longer active.
+HISTORY_FOLDER = "history"
 #: Temperatures at or below this are a camera's "no reading" value (-999), not a reading.
 _NO_TEMPERATURE_C = -273.15
 #: Start of the reason given for an active reference whose files cannot be read.
@@ -453,6 +461,16 @@ class RadiometricReference:
     info: dict = field(default_factory=dict)
 
     @property
+    def files(self) -> Path:
+        """Folder holding the files now: ``folder``, or ``history/<id>`` beside it once a newer
+        one moved it there (an object read earlier stays usable)."""
+        if not self.folder.is_dir():
+            moved = self.folder.parent / HISTORY_FOLDER / self.folder.name
+            if moved.is_dir():
+                return moved
+        return self.folder
+
+    @property
     def created(self) -> datetime.datetime:
         """``created_at`` as an aware datetime (a time without offset is taken as local time)."""
         return _aware(self.created_at)
@@ -476,7 +494,7 @@ class RadiometricReference:
         Raises:
             ValueError: The stored file does not have the key's slit rows and bands any more.
         """
-        factors, wavelengths = load_factor_profile(self.folder / _FACTORS_FILE)
+        factors, wavelengths = load_factor_profile(self.files / _FACTORS_FILE)
         factors = np.asarray(factors, dtype=np.float32)
         expected = (self.key.lines, len(self.key.wavelengths))
         if factors.shape != expected:
@@ -488,11 +506,11 @@ class RadiometricReference:
 
     def roi_mask(self) -> np.ndarray:
         """Boolean ROI ``(lines, samples)`` of the reference scan."""
-        return np.load(self.folder / _MASK_FILE).astype(bool)
+        return np.load(self.files / _MASK_FILE).astype(bool)
 
     def roi_mean_spectrum(self) -> Optional[np.ndarray]:
         """Mean ROI counts per band, or ``None`` when none was stored."""
-        path = self.folder / _MEAN_FILE
+        path = self.files / _MEAN_FILE
         return np.load(path) if path.is_file() else None
 
     def flatfield(self) -> Optional[np.ndarray]:
@@ -504,7 +522,7 @@ class RadiometricReference:
             ValueError: The stored profile is not the one the factors were fitted with
                 (:func:`check_flatfield_fits`).
         """
-        path = self.folder / _FLATFIELD_FILE
+        path = self.files / _FLATFIELD_FILE
         if not path.is_file():
             return None
         try:
@@ -776,7 +794,7 @@ class RadiometricReferenceStore:
             for n in range(1, 1000):
                 ref_id = base if n == 1 else f"{base}_{n}"
                 target = self.folder / ref_id
-                if target.exists():
+                if target.exists() or (self.folder / HISTORY_FOLDER / ref_id).exists():   # ids never reused
                     continue
                 record["id"] = ref_id
                 (staging / _REFERENCE_FILE).write_text(json.dumps(record, indent=2, ensure_ascii=False),
@@ -826,6 +844,7 @@ class RadiometricReferenceStore:
         self._write_active(kept + [reference.id])
         if replaced:
             logger.info("Radiometric reference %s replaces %s", reference.id, ", ".join(replaced))
+        self.archive_inactive()
         return replaced
 
     def deactivate(self, ref_id: str) -> None:
@@ -837,6 +856,47 @@ class RadiometricReferenceStore:
         ids = self._read_active(strict=True)
         if ref_id in ids:
             self._write_active([i for i in ids if i != ref_id])
+        self.archive_inactive()
+
+    @property
+    def history_folder(self) -> Path:
+        """``history/``: references that are no longer active."""
+        return self.folder / HISTORY_FOLDER
+
+    def archive_inactive(self, dry_run: bool = False) -> List[str]:
+        """Move every reference folder not listed in ``active.json`` to ``history/``.
+
+        Nothing is moved while ``active.json`` cannot be parsed (which ones are active is then
+        unknown). Returns the ids moved (with ``dry_run``: the ids that would be, nothing moved).
+        """
+        try:
+            active = set(self._read_active(strict=True))
+        except (OSError, ValueError) as exc:
+            logger.warning("Radiometric references not archived: %s", exc)
+            return []
+        moved = []
+        if not self.folder.is_dir():
+            return moved
+        for path in sorted(self.folder.iterdir()):
+            if not path.is_dir() or not _REFERENCE_ID.match(path.name) or path.name in active:
+                continue
+            target = self.history_folder / path.name
+            if target.exists():
+                logger.warning("Radiometric reference %s not archived: %s exists", path.name, target)
+                continue
+            if dry_run:
+                moved.append(path.name)
+                continue
+            try:
+                self.history_folder.mkdir(parents=True, exist_ok=True)
+                path.rename(target)
+            except OSError as exc:              # e.g. a file of it open in another program
+                logger.warning("Radiometric reference %s not archived: %s", path.name, exc)
+                continue
+            moved.append(path.name)
+        if moved and not dry_run:
+            logger.info("Radiometric references moved to %s: %s", self.history_folder, ", ".join(moved))
+        return moved
 
     def _write_active(self, ids: List[str]) -> None:
         self.folder.mkdir(parents=True, exist_ok=True)
@@ -849,7 +909,9 @@ class RadiometricReferenceStore:
     def _folder_of(self, ref_id: str) -> Path:
         if not isinstance(ref_id, str) or not _REFERENCE_ID.match(ref_id):
             raise ValueError(f"{ref_id!r} is not a radiometric reference id")
-        return self.folder / ref_id
+        folder = self.folder / ref_id
+        archived = self.folder / HISTORY_FOLDER / ref_id
+        return archived if not folder.is_dir() and archived.is_dir() else folder
 
     def load(self, ref_id: str) -> RadiometricReference:
         """Read one reference.
@@ -869,7 +931,8 @@ class RadiometricReferenceStore:
             raise ValueError(f"{ref_id}: {exc}") from None
 
     def references(self) -> List[RadiometricReference]:
-        """Every readable reference, newest first (unreadable folders are logged and skipped)."""
+        """Every readable reference of the folder (not ``history/``), newest first (unreadable
+        folders are logged and skipped)."""
         found = []
         if not self.folder.is_dir():
             return found

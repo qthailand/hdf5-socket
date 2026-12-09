@@ -71,9 +71,10 @@ def test_model_is_switched_at_one_line_while_running(tmp_path):
         before = pipeline.snapshot()
         assert before.model_generation == 0 and set(np.flatnonzero(before.counts).tolist()) <= {0, 1, 2}
         assert pipeline.set_classifier(second) == 1
-        assert pipeline.classifier is second
-        assert 'linear.joblib' in pipeline.plans[0].provenance['model bands'][1]
+        assert pipeline.selected_classifier is second
         assert wait_for(lambda: pipeline.snapshot().model_generation == 1)
+        assert pipeline.classifier is second                 # active once warmed up: its plans too
+        assert 'linear.joblib' in pipeline.plans[0].provenance['model bands'][1]
         assert wait_for(lambda: pipeline.snapshot().counted_lines > 100)
         after = pipeline.snapshot()
         # only the new model's classes are counted, every pixel of every counted line
@@ -141,7 +142,8 @@ def test_a_model_set_while_running_is_warmed_up_in_every_worker_first(tmp_path):
     try:
         assert wait_for(lambda: pipeline.snapshot().lines_processed > 50)
         assert pipeline.set_classifier(second) == 1
-        assert pipeline.classifier is second             # the choice shows at once ...
+        assert pipeline.selected_classifier is second    # the choice is pending ...
+        assert pipeline.pending_classifier is second
         before = pipeline.snapshot()
         assert before.model_generation == 0              # ... the lines get it once it is warm
         assert wait_for(lambda: pipeline.snapshot().model_generation == 1)
@@ -159,22 +161,50 @@ def test_a_model_set_while_running_is_warmed_up_in_every_worker_first(tmp_path):
     assert pipeline.snapshot().error is None
 
 
-def test_a_worker_that_does_not_warm_up_in_time_does_not_hold_the_model_back(tmp_path, monkeypatch):
+def active_state(pipeline):
+    """What the active model's lines depend on: the model tuple, the plans' columns and provenance."""
+    plan = pipeline.plans[0]
+    return pipeline._model, plan.columns, dict(plan.provenance)
+
+
+def keeps_classifying_with_the_active_model(pipeline, classes=(0, 1, 2), lines=100):
+    """The lines go on with the active model: its generation, its classes only, none lost."""
+    n = pipeline.snapshot().lines_processed
+    assert wait_for(lambda: pipeline.snapshot().lines_processed > n + lines)
+    s = pipeline.snapshot()
+    assert s.model_generation == 0 and set(np.flatnonzero(s.counts).tolist()) <= set(classes)
+    assert s.lines_lost == 0 and s.state == 'running' and s.error is None
+
+
+def test_a_model_not_warmed_up_in_time_is_rejected_and_the_active_one_stays(tmp_path, monkeypatch):
+    """A worker still warming up after WARM_UP_TIMEOUT_S: the pending model is rejected, the
+    active model (lines, columns, provenance) stays; a later choice gets a new generation."""
     from pipeline import Pipeline
     monkeypatch.setattr(Pipeline, 'WARM_UP_TIMEOUT_S', 0.3)
     config, package, linear, cube = setup(tmp_path, fps=300.0)
     pipeline = build_pipeline(config)
+    first = pipeline.classifier
     second = SlowFirstCall(load_classifier(linear), delay=2.0)
     pipeline.start()
     try:
         assert wait_for(lambda: pipeline.snapshot().lines_processed > 50)
-        t = time.perf_counter()
-        pipeline.set_classifier(second)
-        assert wait_for(lambda: pipeline._model[0] == 1)  # the lines get it ...
-        assert time.perf_counter() - t < 2.0             # ... before the first worker's 2 s warm-up ended
-        assert wait_for(lambda: pipeline.snapshot().model_generation == 1)
+        before = active_state(pipeline)
+        assert pipeline.set_classifier(second) == 1
+        assert wait_for(lambda: pipeline.snapshot().model_rejections == 1, timeout=5.0)
+        s = pipeline.snapshot()
+        assert 'linear.joblib' in s.model_rejected and 'not done within 0.3 s' in s.model_rejected
+        assert pipeline.classifier is first and pipeline.selected_classifier is first
+        assert pipeline.pending_classifier is None
+        assert active_state(pipeline) == before
+        keeps_classifying_with_the_active_model(pipeline)
+        third = load_classifier(linear)                     # a working model afterwards: generation 2
+        monkeypatch.setattr(Pipeline, 'WARM_UP_TIMEOUT_S', 20.0)
+        assert pipeline.set_classifier(third) == 2
+        assert wait_for(lambda: pipeline.snapshot().model_generation == 2)
+        assert pipeline.classifier is third and pipeline.snapshot().model_rejections == 1
     finally:
         assert pipeline.stop()
+    assert pipeline.snapshot().error is None
 
 
 def test_a_model_set_while_stopped_applies_at_once_and_a_pending_one_at_the_stop(tmp_path):
@@ -299,15 +329,15 @@ def test_gui_switches_the_model_from_the_selector(tmp_path):
         assert window.class_legend_widget._names == ['Background', 'Leaf', 'Wood']
         assert window._lut[1].tolist() == [5, 245, 21]                # the package's colour
 
-        tiles[1].click()                                               # 'linear'
-        assert [t.isChecked() for t in tiles] == [False, True, False]
-        assert window._pipeline.classifier.category_names == {7: 'low', 9: 'high'}
-        assert Path(window.config.model.path).name == 'linear.joblib'  # a restart keeps the choice
+        tiles[1].click()                                               # 'linear': pending until warmed up
+        assert window._pipeline.selected_classifier.category_names == {7: 'low', 9: 'high'}
 
         def shown():
             window._refresh_gui_slot()
             return window._shown_generation == 1
         assert wait_for(shown)
+        assert window._pipeline.classifier.category_names == {7: 'low', 9: 'high'}   # active now
+        assert Path(window.config.model.path).name == 'linear.joblib'  # a restart keeps the active model
         assert window.class_legend_widget._names == ['low', 'high']
         assert [t.isChecked() for t in selector.tiles] == [False, True, False]
         assert window._lut[1].tolist() != [5, 245, 21]                # Tab10 again
@@ -322,6 +352,22 @@ def test_gui_switches_the_model_from_the_selector(tmp_path):
         tiles[1].click()                                               # the model in use: stays highlighted
         assert window._pipeline.classifier.category_names == {7: 'low', 9: 'high'}
         assert [t.isChecked() for t in tiles] == [False, True, False]
+
+        # a model whose warm-up fails: rejected; the GUI keeps showing (and remembering) the active one
+        failing = FailsInWarmUp(load_classifier(package))
+        window._on_model_chosen(replace(tiles[2].entry, classifier=failing))   # rejected within ms
+
+        def rejected():
+            window._refresh_gui_slot()
+            return getattr(window, '_rejection_box', None) is not None
+        assert wait_for(rejected)
+        assert window._rejection_box.isVisible() and 'not used' in window._rejection_box.text()
+        assert 'linear.joblib stays active' in window._rejection_box.text()
+        assert window._pipeline.classifier.category_names == {7: 'low', 9: 'high'}
+        assert [t.isChecked() for t in selector.tiles] == [False, True, False]
+        assert Path(window.config.model.path).name == 'linear.joblib'
+        assert 'linear.joblib' in window._info_label.text() and window._shown_generation == 1
+        window._rejection_box.close()
     finally:
         assert window._pipeline.stop()                 # not close(): that saves the user's window layout
 
@@ -539,3 +585,261 @@ def test_tile_marks_a_resampled_model(tmp_path):
                                  resampled_nm=1.17))
     assert plain.kind_label.property('resampled') is False and moved.kind_label.property('resampled') is True
     assert moved.isEnabled() and moved.kind_label.text().endswith('resampled 1.2 nm')
+
+
+class FailsInWarmUp:
+    """A classifier that raises in a warm-up (``_warm_model`` on the stack) and classifies every
+    other line; counts the warm-ups tried."""
+
+    def __init__(self, inner):
+        self.inner, self.warm_ups = inner, []
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    def predict(self, x, columns):
+        if any(f.function == '_warm_model' for f in inspect.stack()):
+            self.warm_ups.append(threading.current_thread().name)
+            raise KeyError(-42)
+        return self.inner.predict(x, columns)
+
+
+def test_a_failed_warm_up_rejects_the_model_and_the_active_one_stays(tmp_path, monkeypatch, caplog):
+    """A warm-up that raises rejects the pending model at once (no timeout wait, no other worker
+    tries it, nothing logs it as warmed up); the active model, its columns and provenance stay
+    and its lines go on as before."""
+    from pipeline import Pipeline
+    monkeypatch.setattr(Pipeline, 'WARM_UP_TIMEOUT_S', 60.0)
+    config, package, linear, cube = setup(tmp_path, fps=300.0)
+    pipeline = build_pipeline(config)
+    first = pipeline.classifier
+    second = FailsInWarmUp(load_classifier(linear))
+    pipeline.start()
+    try:
+        assert wait_for(lambda: pipeline.snapshot().lines_processed > 50)
+        before = active_state(pipeline)
+        t = time.perf_counter()
+        pipeline.set_classifier(second)
+        assert wait_for(lambda: pipeline.snapshot().model_rejections == 1, timeout=10.0)
+        assert time.perf_counter() - t < 10.0
+        s = pipeline.snapshot()
+        assert 'warm-up failed in worker-' in s.model_rejected and 'KeyError' in s.model_rejected
+        assert len(second.warm_ups) == 1                     # rejected at the first failure
+        assert pipeline.classifier is first and pipeline.selected_classifier is first
+        assert pipeline.pending_classifier is None and pipeline._bindings == {}
+        assert active_state(pipeline) == before
+        keeps_classifying_with_the_active_model(pipeline)
+    finally:
+        assert pipeline.stop()
+    assert pipeline.snapshot().error is None
+    assert 'warmed up' not in caplog.text
+    assert 'rejected' in caplog.text and 'stays active' in caplog.text
+
+
+def test_a_rejected_model_leaves_the_active_models_results_unchanged(tmp_path, monkeypatch):
+    """The file played once: with a model rejected in the middle, every line (map, counts) is the
+    active model's, exactly as in a run where nothing was chosen."""
+    from test_simulation import run_to_end
+    config, package, linear, cube = setup(tmp_path, loop=False, fps=0)
+    config = replace(config, camera=replace(config.camera, fps=60.0))
+    reference = run_to_end(build_pipeline(config))
+    pipeline = build_pipeline(config)
+    pipeline.start()
+    try:
+        assert wait_for(lambda: pipeline.snapshot().lines_processed >= 3)
+        pipeline.set_classifier(FailsInWarmUp(load_classifier(linear)))
+        assert wait_for(lambda: pipeline.snapshot().model_rejections == 1, timeout=10.0)
+        assert pipeline.snapshot().lines_processed < 15                 # in the middle of the file
+        assert wait_for(lambda: pipeline.snapshot().state == 'finished')
+    finally:
+        pipeline.stop()
+    s = pipeline.snapshot()
+    assert s.error is None and s.model_generation == 0 and s.lines_processed == reference.lines_processed
+    np.testing.assert_array_equal(s.canvas, reference.canvas)
+    np.testing.assert_array_equal(s.counts, reference.counts)
+
+
+def test_a_model_that_fails_its_warm_up_at_the_start_stops_the_run_before_the_camera(tmp_path):
+    """The start's warm-up runs the lines' path: if it raises, the worker is not ready, the camera
+    does not start and the run ends in an error that says so (not a silent first-line failure)."""
+    config, package, linear, cube = setup(tmp_path, fps=300.0)
+    pipeline = build_pipeline(config)
+    pipeline.set_classifier(FailsInWarmUp(load_classifier(linear)))
+    pipeline.start()
+    assert wait_for(lambda: pipeline.snapshot().state == 'error')
+    pipeline.stop()
+    s = pipeline.snapshot()
+    assert 'failed its warm-up' in s.error and 'KeyError' in s.error
+    assert s.lines_processed == 0 and s.frames_delivered == 0
+    assert not all(ready.is_set() for ready in pipeline._ready)
+
+
+def test_a_choice_left_while_warming_keeps_warming_and_is_immediate_when_chosen_again(tmp_path):
+    """A pending model replaced by another choice keeps warming up in the background; chosen
+    again it is active at once (no warm-up on a camera line), and so is a model that was active."""
+    config, package, linear, cube = setup(tmp_path, fps=300.0)
+    pipeline = build_pipeline(config)
+    first = pipeline.classifier
+    a = SlowFirstCall(load_classifier(linear), delay=0.5)
+    b = SlowFirstCall(load_classifier(linear_model(tmp_path / 'models', 'second')), delay=0.5)
+    pipeline.start()
+    try:
+        assert wait_for(lambda: pipeline.snapshot().lines_processed > 50)
+        assert pipeline.set_classifier(a) == 1
+        assert pipeline.set_classifier(b) == 2                       # a is left while it warms up
+        assert pipeline.pending_classifier is b and pipeline.classifier is first
+        assert [m[1] for m in pipeline._keep_warm] == [a]
+        assert wait_for(lambda: pipeline.snapshot().model_generation == 2)
+        assert pipeline.classifier is b
+        assert wait_for(lambda: sorted(name for name, _ in a.first_calls) == ['worker-0', 'worker-1'])
+        assert wait_for(lambda: not pipeline._keep_warm)             # a: warm in every worker
+        assert pipeline.set_classifier(a) == 3
+        assert pipeline.classifier is a and pipeline.pending_classifier is None    # at once
+        assert wait_for(lambda: pipeline.snapshot().model_generation == 3)
+        assert pipeline.set_classifier(first) == 4 and pipeline.classifier is first   # was active: warm
+        assert wait_for(lambda: pipeline.snapshot().model_generation == 4)
+        assert len(a.first_calls) == 2 and all(warm for _, warm in a.first_calls + b.first_calls)
+        assert pipeline.snapshot().lines_lost == 0 and pipeline.snapshot().model_rejections == 0
+    finally:
+        assert pipeline.stop()
+    assert pipeline.snapshot().error is None
+
+
+def test_going_back_to_the_active_model_while_another_warms_keeps_its_lines(tmp_path):
+    """Back to the active model while another warms up: no new generation (counts and map go on),
+    the other one keeps warming for later."""
+    config, package, linear, cube = setup(tmp_path, fps=300.0)
+    pipeline = build_pipeline(config)
+    first = pipeline.classifier
+    slow = SlowFirstCall(load_classifier(linear), delay=1.0)
+    pipeline.start()
+    try:
+        assert wait_for(lambda: pipeline.snapshot().lines_processed > 50)
+        assert pipeline.set_classifier(slow) == 1
+        assert pipeline.set_classifier(first) == 0                   # the active model's generation
+        assert pipeline.pending_classifier is None and pipeline.classifier is first
+        assert [m[1] for m in pipeline._keep_warm] == [slow]
+        keeps_classifying_with_the_active_model(pipeline)
+        assert wait_for(lambda: not pipeline._keep_warm)             # warmed up meanwhile
+        assert pipeline.set_classifier(slow) == 2 and pipeline.classifier is slow
+    finally:
+        assert pipeline.stop()
+
+
+def test_gui_spins_the_tile_of_the_model_warming_up(tmp_path):
+    """The chosen model's tile turns a spinner until it is active (the old model stays highlighted
+    and runs meanwhile); another choice moves the spinner; back to the active model stops it."""
+    pytest.importorskip('PyQt5')
+    from PyQt5.QtWidgets import QApplication
+    from themes import apply_theme
+    import gui
+    app = QApplication.instance() or QApplication([])
+    apply_theme(app, 'dark')
+    config, package, linear, cube = setup(tmp_path, fps=300.0)
+    window = gui.PushbroomScannerMainWindow(config)
+    try:
+        window._gui_timer.stop()
+        selector = window.model_selector
+        assert wait_for(lambda: app.processEvents() or len(selector.tiles) == 2)
+        linear_tile, package_tile = selector.tiles
+        assert [t.isChecked() for t in selector.tiles] == [False, True]
+        assert not linear_tile.spinner.spinning and not package_tile.spinner.spinning
+
+        slow = SlowFirstCall(load_classifier(linear), delay=1.0)
+        window._on_model_chosen(replace(linear_tile.entry, classifier=slow))
+        assert linear_tile.spinner.spinning and not package_tile.spinner.spinning
+        assert 'Warming up' in linear_tile.toolTip()
+        assert [t.isChecked() for t in selector.tiles] == [False, True]     # the running model
+        assert window._pipeline.classifier is not slow
+
+        def active(classifier):
+            window._refresh_gui_slot()
+            return window._pipeline.classifier is classifier and window._shown_generation == window._pipeline._model[0]
+        assert wait_for(lambda: active(slow))
+        window._refresh_gui_slot()
+        assert not linear_tile.spinner.spinning and [t.isChecked() for t in selector.tiles] == [True, False]
+        assert 'Warming up' not in linear_tile.toolTip()
+
+        other = SlowFirstCall(load_classifier(package), delay=1.0)    # the package again, slow
+        window._on_model_chosen(replace(package_tile.entry, classifier=other))
+        assert package_tile.spinner.spinning and not linear_tile.spinner.spinning
+        window._on_model_chosen(linear_tile.entry if linear_tile.entry.classifier is slow
+                                else replace(linear_tile.entry, classifier=slow))   # back to the active one
+        window._refresh_gui_slot()
+        assert not package_tile.spinner.spinning and not linear_tile.spinner.spinning
+        assert window._pipeline.classifier is slow and [t.isChecked() for t in selector.tiles] == [True, False]
+    finally:
+        assert window._pipeline.stop()
+
+
+
+def limited(config, limit):
+    return replace(config, processing=replace(config.processing, background_warmup_limit=limit)).validate()
+
+
+def test_the_background_warm_up_limit_keeps_the_newest_choices_left(tmp_path):
+    """processing.background_warmup_limit: how many choices left while warming go on warming in
+    the background - the newest; the pending and the active model are not counted."""
+    config, package, linear, cube = setup(tmp_path, fps=300.0)
+    for limit, kept in ((1, ['c']), (2, ['b', 'c'])):
+        pipeline = build_pipeline(limited(config, limit))
+        models = {name: SlowFirstCall(load_classifier(linear_model(tmp_path / 'models', f'{name}{limit}')), delay=2.0)
+                  for name in 'abcd'}
+        names = {id(m): name for name, m in models.items()}
+        pipeline.start()
+        try:
+            assert wait_for(lambda: pipeline.snapshot().lines_processed > 20)
+            for name in 'abcd':
+                pipeline.set_classifier(models[name])
+            assert pipeline.pending_classifier is models['d']
+            with pipeline._lock:
+                assert [names[id(m[1])] for m in pipeline._keep_warm] == kept, limit
+        finally:
+            assert pipeline.stop()
+
+
+def test_a_background_warm_up_limit_of_0_warms_no_choice_left(tmp_path):
+    """0: a choice left while it warms up stops warming; chosen again it warms up as any choice."""
+    config, package, linear, cube = setup(tmp_path, fps=300.0)
+    pipeline = build_pipeline(limited(config, 0))
+    first = pipeline.classifier
+    left = SlowFirstCall(load_classifier(linear), delay=0.3)
+    pipeline.start()
+    try:
+        assert wait_for(lambda: pipeline.snapshot().lines_processed > 50)
+        pipeline.set_classifier(left)
+        assert pipeline.set_classifier(first) == 0                   # back: left is not kept warming
+        assert not pipeline._keep_warm and pipeline.pending_classifier is None
+        time.sleep(1.0)
+        assert len(left.first_calls) <= 1                            # only a warm-up already begun
+        assert pipeline.set_classifier(left) == 2 and pipeline.pending_classifier is left
+        assert wait_for(lambda: pipeline.classifier is left)
+        assert all(warm for _, warm in left.first_calls)
+    finally:
+        assert pipeline.stop()
+
+
+def test_models_warmed_up_already_do_not_count_in_the_background_limit(tmp_path):
+    """A choice left that has finished warming leaves the background list: with a limit of 1 the
+    next choice left still warms, and both are immediate when chosen again."""
+    config, package, linear, cube = setup(tmp_path, fps=300.0)
+    pipeline = build_pipeline(limited(config, 1))
+    a, b, c, d = (SlowFirstCall(load_classifier(linear_model(tmp_path / 'models', name)), delay=0.3)
+                  for name in 'abcd')
+    pipeline.start()
+    try:
+        assert wait_for(lambda: pipeline.snapshot().lines_processed > 50)
+        pipeline.set_classifier(a)
+        pipeline.set_classifier(b)                                   # a: warming in the background
+        assert wait_for(lambda: pipeline.classifier is b and not pipeline._keep_warm)   # a: warm
+        pipeline.set_classifier(c)
+        pipeline.set_classifier(d)                                   # c: the one in the background
+        assert [m[1] for m in pipeline._keep_warm] == [c]
+        assert wait_for(lambda: pipeline.classifier is d and not pipeline._keep_warm)
+        for model in (a, c):
+            pipeline.set_classifier(model)
+            assert pipeline.classifier is model and pipeline.pending_classifier is None
+        assert all(warm for m in (a, b, c, d) for _, warm in m.first_calls)
+        assert pipeline.snapshot().model_rejections == 0
+    finally:
+        assert pipeline.stop()

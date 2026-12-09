@@ -18,6 +18,12 @@ The recorded calibration (map_x, dark, wavelength fit) is used as stored, never 
 :class:`FusedCPU` checks its first frame of every configuration against hsi's CPU path and
 must agree within 1 count (the tolerance hsi applies to its CUDA backends); otherwise the
 caller falls back to hsi's path.
+
+The kernels release the GIL (``nogil``): the workers preprocess their lines at the same time.
+Each worker has its own :class:`FusedCPU` (buffers and map cache); a kernel reads the frame (the
+ring slot the worker holds until its job ends) and the binner's / calibration's tables (read only)
+and writes an output array made for that call. Concurrent parallel kernels need a thread-safe
+Numba threading layer (``numba_layer``).
 """
 from __future__ import annotations
 
@@ -32,7 +38,7 @@ from modules.preprocessing.maps import horizontal_table, prepare_maps
 logger = logging.getLogger(__name__)
 
 
-@njit(parallel=True, cache=True)
+@njit(parallel=True, cache=True, nogil=True)
 def _smile_bin(src, xy, frac, weights, iL, iR, w, out):
     """out[r, k] = binned( Smile(src)[r, iL[k]:iR[k]] ), Smile = 4/2-tap horizontal interpolation."""
     height, width = src.shape
@@ -62,7 +68,7 @@ def _smile_bin(src, xy, frac, weights, iL, iR, w, out):
             out[r, k] = 65535 if val > 65535 else val
 
 
-@njit(parallel=True, cache=True)
+@njit(parallel=True, cache=True, nogil=True)
 def _flip_bin(src, rows, iL, iR, w, out):
     """Binning without Smile; output row ``r`` reads source row ``rows[r]`` (reversed = the flip).
 

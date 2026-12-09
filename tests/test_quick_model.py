@@ -238,24 +238,26 @@ def test_gui_adds_the_trained_model_as_a_session_tile_and_switches(tmp_path):
         quick = selector.tiles[2]
         assert quick.property('session') is True and quick.kind_label.text() == 'linear · 2 classes · session'
         assert 'gone when the program closes' in quick.toolTip()
-        assert [t.isChecked() for t in selector.tiles] == [False, False, True]     # switched to it
-        assert window._pipeline.classifier.session
-        assert Path(window.config.model.path).name == 'package.hsipkg'   # a restart loads a file, not this
+        assert window._pipeline.selected_classifier.session              # pending until warmed up
         assert not list(tmp_path.rglob('Quick*'))                         # nothing written
 
         def shown():
             window._refresh_gui_slot()
             return window._shown_generation == 1
         assert wait_for(shown)
+        assert [t.isChecked() for t in selector.tiles] == [False, False, True]     # switched to it (active)
+        assert window._pipeline.classifier.session
+        assert Path(window.config.model.path).name == 'package.hsipkg'   # a restart loads a file, not this
         assert window.class_legend_widget._names == ['class 1', 'class 2']
         assert window._lut[1].tolist() == window._quick_labels.colors[1]
         s = window._pipeline.snapshot()
         assert set(np.flatnonzero(s.counts).tolist()) <= {1, 2} and s.error is None
 
         selector.tiles[0].click()                      # back to a model file, and to the quick model again
-        assert window._pipeline.classifier.category_names == {7: 'low', 9: 'high'}
+        assert wait_for(lambda: window._refresh_gui_slot() or
+                        window._pipeline.classifier.category_names == {7: 'low', 9: 'high'})   # active
         selector.tiles[2].click()
-        assert window._pipeline.classifier.session
+        assert wait_for(lambda: window._refresh_gui_slot() or window._pipeline.classifier.session)
 
         selector.rescan_button.click()                 # a rescan keeps the session tile
         assert wait_for(lambda: app.processEvents() or len(selector.tiles) == 3)

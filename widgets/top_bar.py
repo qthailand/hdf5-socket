@@ -24,7 +24,6 @@ from PyQt5.QtWidgets import (QApplication, QButtonGroup, QFrame, QGridLayout, QH
 
 from widgets.icons import CLOSE, FAULT, IconMark, qta
 
-APP = 'fa5s.layer-group'
 PAGES = (('Operation', 'fa5s.desktop'),
          ('Setup & Calibration', 'fa5s.sliders-h'),
          ('Diagnostics', 'fa5s.heartbeat'))
@@ -433,13 +432,7 @@ class TopBar(QFrame):
         row = QHBoxLayout(first)
         row.setContentsMargins(14, 8, 16, 8)
         row.setSpacing(10)
-        badge = QLabel()
-        badge.setObjectName('appBadge')
-        badge.setFixedSize(34, 34)
-        badge.setAlignment(Qt.AlignCenter)
-        badge.setPixmap(_icon(APP, t['on_accent']).pixmap(QSize(20, 20)))
-        row.addWidget(badge)
-        name = QLabel(title)
+        name = QLabel(title)                          # no badge before it: the window icon is the logo
         name.setObjectName('appTitle')
         row.addWidget(name)
         divider = QFrame()

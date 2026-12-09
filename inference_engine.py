@@ -1254,7 +1254,9 @@ class HsiPackageClassifier(_HsiPackageBase):
         return scores, valid
 
     def _make_gpu(self, cupy):
-        return _MlcCupy(self, cupy)
+        """The CUDA engine, fused (one launch per line) when the kernel compiles and agrees with
+        the CPU; else the CuPy calls."""
+        return _fused_engine(self, _MlcCupy(self, cupy), 'MLC')
 
     def _reference_scores(self, binned: np.ndarray, columns) -> tuple[np.ndarray, np.ndarray]:
         """``(scores (n, classes) float64, valid)``: the scores of the kernel, all in float64."""
@@ -1929,6 +1931,95 @@ class _CupyLine:
         return np.asarray(scores.get(), dtype=np.float64), np.asarray(valid.get(), dtype=bool)
 
 
+class _FusedLine:
+    """A :class:`_CupyLine` whose whole chain is **one kernel launch** per line (``fused_cuda``)
+    after :meth:`fuse`, as :class:`_XgbCupy`: every CuPy call is Python under the GIL the
+    pipeline's workers share, and the fused kernels replace some 30-45 of them per line. The
+    subclass names its kernel (``_kernel_name``), uploads what the kernel reads
+    (:meth:`_prepare_fused`) and lists its model arguments (:meth:`_model_args`). The owning
+    classifier fuses after making the engine and keeps it only if its self-test against the CPU
+    passes (else :meth:`unfuse`: the CuPy calls)."""
+    _kernel_name = ''
+    _kernels = None
+
+    @property
+    def fused(self) -> bool:
+        return self._kernels is not None
+
+    def fuse(self) -> None:
+        """One launch per line from now on (compiled here for float32 lines). Raises when the
+        package cannot run so (L2 normalization, Kubelka-Munk, more than ``MAX_CLASSES`` classes,
+        too much for the block's shared memory) or the kernel does not compile."""
+        import fused_cuda
+        if self._l2 is not None:
+            raise RuntimeError('L2-normalized package (its norm is not in the fused kernel)')
+        if self._km is not None:
+            raise RuntimeError('Kubelka-Munk package (the transform is not in the fused kernel)')
+        if self._n_classes() > fused_cuda.MAX_CLASSES:
+            raise RuntimeError(f'{self._n_classes()} classes (the fused kernel takes {fused_cuda.MAX_CLASSES})')
+        if self._shared(self._n_bands()) > fused_cuda.MAX_SHARED:
+            raise RuntimeError(f'{self._n_bands()} bands do not fit in the shared memory of a block')
+        self._prepare_fused()
+        kernels = fused_cuda.Kernels(self._cp, self._kernel_name)
+        kernels(np.float32)
+        self._kernels = kernels
+
+    def unfuse(self) -> None:
+        self._kernels = None
+
+    def _launch(self, x, columns):
+        """``(scores (n, K) float64, class index (n,) int32, valid (n,) uint8, class id (n,) uint8)``
+        on the device: one launch for the line."""
+        import fused_cuda
+        cp = self._cp
+        line = fused_cuda.device_line(cp, x)
+        n = int(line.shape[0])
+        cols = self.cached(columns)
+        k = self._n_classes()
+        scores = cp.empty((n, k), cp.float64)
+        winner, valid, ids = cp.empty(n, cp.int32), cp.empty(n, cp.uint8), cp.empty(n, cp.uint8)
+        if n:
+            n_bands = int(cols.size)
+            self._kernels(line.dtype)(
+                (n,), (fused_cuda.THREADS,),
+                (line, np.int64(line.shape[1]), cols, np.int32(n_bands), np.int32(self._snv))
+                + self._model_args() + (self._class_ids, np.int32(self._invalid), scores, winner, valid, ids),
+                shared_mem=self._shared(n_bands))
+        return scores, winner, valid, ids
+
+    def _run(self, x, columns):
+        if not self.fused:
+            return super()._run(x, columns)
+        scores, _, valid, _ = self._launch(x, columns)
+        return scores, valid.astype(self._cp.bool_)
+
+    def predict(self, x, columns) -> tuple[np.ndarray, np.ndarray]:
+        if not self.fused:
+            return super().predict(x, columns)
+        _, winner, valid, _ = self._launch(x, columns)
+        out = self._cp.concatenate([winner, valid.astype(self._cp.int32)]).get()        # one download
+        n = int(winner.shape[0])
+        return out[:n].astype(np.intp), out[n:] > 0
+
+    def predict_ids(self, x, columns):
+        if not self.fused:
+            return super().predict_ids(x, columns)
+        return self._launch(x, columns)[3]
+
+
+def _fused_engine(clf, gpu, kind: str):
+    """``gpu`` (a :class:`_FusedLine`) fused when its kernel compiles and ``clf``'s self-test against
+    the CPU passes; otherwise its CuPy calls, the reason logged."""
+    try:
+        gpu.fuse()
+        clf._gpu_self_test(gpu)
+    except Exception as exc:
+        gpu.unfuse()
+        logger.warning("%s %s: fused CUDA kernel not used (%s: %s); CuPy calls", kind,
+                       os.path.basename(str(getattr(clf, 'path', ''))), type(exc).__name__, exc)
+    return gpu
+
+
 class _JoblibLinearCupy(_CupyLine):
     """A joblib (quick / SGD) model: ``x[:, columns] @ W_fused + b_fused`` in float32 as
     :func:`_linear_classify`; a pixel with a score that is not finite has no class. A resampled
@@ -1963,10 +2054,14 @@ class _PackageLinearCupy(_CupyLine):
         return z.astype(self._cp.float32) @ self._w + self._b, valid
 
 
-class _MlcCupy(_CupyLine):
+class _MlcCupy(_FusedLine, _CupyLine):
     """Gaussian maximum likelihood (:func:`_mlc_classify` without its early drop): features
     ``z @ feature_map`` (float64, then float32 as the kernel's), per class ``whiten @ (f - centre)``
-    for all pixels at once (float32 batched product), ``constant - 0.5 |.|^2`` (float64)."""
+    for all pixels at once (float32 batched product), ``constant - 0.5 |.|^2`` (float64).
+
+    Fused (``fused_cuda`` ``mlc_line``, the default of :class:`HsiPackageClassifier`): the same
+    per pixel in one launch, ``whiten`` read as lower triangular as the CPU kernel reads it."""
+    _kernel_name = 'mlc_line'
 
     def __init__(self, clf, cupy=None) -> None:
         super().__init__(clf, cupy)
@@ -1974,6 +2069,26 @@ class _MlcCupy(_CupyLine):
         self._centers = self.up(clf._centers, np.float32)                              # (K, F)
         self._whiten_t = self.up(clf._whitening.transpose(0, 2, 1), np.float32)        # (K, F, F)
         self._constants = self.up(clf._constants64, np.float64)
+        self._whitening_host = clf._whitening
+
+    def _n_classes(self) -> int:
+        return int(self._constants.shape[0])
+
+    def _n_bands(self) -> int:
+        return int(self._map.shape[0])
+
+    def _shared(self, n_bands: int) -> int:
+        import fused_cuda
+        return fused_cuda.shared_bytes(n_bands, 0, int(self._map.shape[1]))
+
+    def _prepare_fused(self) -> None:
+        if np.any(np.triu(self._whitening_host, 1)):
+            raise RuntimeError('whitening not lower triangular')
+        self._whiten = self.up(self._whitening_host, np.float32)                      # (K, F, F), rows j
+
+    def _model_args(self) -> tuple:
+        return (self._map, np.int32(self._map.shape[1]), self._centers, self._whiten, self._constants,
+                np.int32(self._n_classes()))
 
     def scores(self, z, valid):
         cp = self._cp
@@ -2296,15 +2411,21 @@ class _XgbCupy(_CupyLine):
         return self._value[node] @ self._onehot + self._base, valid
 
 
-class _CatBoostCupy(_CupyLine):
+class _CatBoostCupy(_FusedLine, _CupyLine):
     """:func:`_catboost_raw` on the device: the used features (float64, then float32 as catboost
     compares), all trees' comparisons at once, the leaf values gathered and summed per class
     (float64); :meth:`predict_confidence` also the winner's softmax probability, in one download.
     The sum over trees is CuPy's reduction (not strictly in tree order): raw values may differ
-    from the CPU kernel in the last bits, never by more than ~1e-12."""
+    from the CPU kernel in the last bits, never by more than ~1e-12.
+
+    Fused (``fused_cuda`` ``catboost_line``, the default): the line in one launch instead of ~30
+    calls (2026-12 capture: 31 launches, 70 % of the model's time waiting for the GIL)."""
+    _kernel_name = 'catboost_line'
 
     def __init__(self, clf: 'HsiCatBoostClassifier', cupy=None) -> None:
         super().__init__(clf, cupy)
+        self._clf_arrays = (clf._split_feature, clf._split_border, clf._leaf_values)
+        self._n_bands_ = int(clf.n_bands)
         n_trees, depth = clf._split_feature.shape
         self._split_feature = self.up(clf._split_feature, np.int64)
         self._split_border = self.up(clf._split_border, np.float32)
@@ -2321,6 +2442,38 @@ class _CatBoostCupy(_CupyLine):
         else:
             self._affine = self.up(clf._affine_used, np.float64)
             self._shift = self.up(clf._shift_used, np.float64)
+
+    def _n_classes(self) -> int:
+        return int(self._bias.shape[0])
+
+    def _n_bands(self) -> int:
+        return self._n_bands_
+
+    def _n_features(self) -> int:
+        return int(self._bands.shape[0] if self._fused else self._shift.shape[0])
+
+    def _shared(self, n_bands: int) -> int:
+        import fused_cuda
+        f = self._n_features()
+        return fused_cuda.shared_bytes(n_bands, f, f)
+
+    def _prepare_fused(self) -> None:
+        split_feature, split_border, leaves = self._clf_arrays
+        n_trees, depth = split_feature.shape
+        if leaves.shape[1] != 1 << depth:
+            raise RuntimeError(f'{leaves.shape[1]} leaves per tree of depth {depth}')
+        self._tree_args = (self.up(split_feature, np.int32), self.up(split_border, np.float32),
+                           np.int32(n_trees), np.int32(depth), self._leaves)
+        self._none = self.up(np.zeros(1), np.float64)
+        self._no_bands = self.up(np.zeros(1, np.int64), np.int64)
+
+    def _model_args(self) -> tuple:
+        none, f = self._none, np.int32(self._n_features())
+        if self._fused:
+            features = (np.int32(1), self._bands, self._mean, self._scale, none, none, f)
+        else:
+            features = (np.int32(0), self._no_bands, none, none, self._affine, self._shift, f)
+        return features + self._tree_args + (np.float64(self._model_scale), self._bias, np.int32(self._n_classes()))
 
     def scores(self, z, valid):
         cp = self._cp
@@ -2427,7 +2580,9 @@ class HsiCatBoostClassifier(_HsiPackageBase):
     _CPU_ENGINES = ('numba', 'numpy')
 
     def _make_gpu(self, cupy):
-        return _CatBoostCupy(self, cupy)
+        """The CUDA engine, fused (one launch per line) when the kernel compiles and agrees with
+        the CPU; else the CuPy calls."""
+        return _fused_engine(self, _CatBoostCupy(self, cupy), 'CatBoost')
 
     def _gpu_self_test(self, gpu: _CatBoostCupy) -> None:
         """Raw values of a random line (around the scaler means, and an invalid pixel) by the GPU
@@ -2652,10 +2807,11 @@ class HsiRegressor(_HsiPackageBase):
         if runtime is None or not hasattr(binned, 'get') or not self.accepts_device(columns, runtime):
             return None
         binned, columns = self._inputs(binned, columns)
-        if self._net is not None:
-            out = runtime.predict_net_device(binned, columns, self._net)
-        else:
-            out = runtime.predict_device(binned, columns, self._weights64, self._bias, self._snv)
+        if self._net is None:            # the object mask and the clip in the same launch (fused engine)
+            out = runtime.predict_device(binned, columns, self._weights64, self._bias, self._snv,
+                                         min_mean=self.object_min_mean, clip_negative=self.clip_negative)
+            return None if out is None else (out[0], out[2])
+        out = runtime.predict_net_device(binned, columns, self._net)
         if out is None:
             return None
         values, means, valid = out
@@ -2787,16 +2943,24 @@ class BackgroundMask:
     def accepts_device(self, source: int = 0) -> bool:
         return bool(getattr(self.classifier, 'accepts_device', lambda c: False)(self.columns[source]))
 
-    def objects_device(self, x, source: int = 0):
-        """:meth:`objects` of a line on the device, left on the device; ``None`` when the
-        classifier is not on its CUDA engine."""
-        ids = self.classifier.predict_device(x, self.columns[source])
-        if ids is None:
-            return None
+    def ids_device(self, x, source: int = 0):
+        """The classifier's class ids (uint8, device) of a line on the device, for the caller to
+        check against :attr:`background_ids` (the pipeline's fused packing does it in its own
+        launch); ``None`` when the classifier is not on its CUDA engine."""
+        return self.classifier.predict_device(x, self.columns[source])
+
+    def objects_of(self, ids):
+        """``(n,)`` bool (device): the ids that are not background."""
         objects = ids != np.uint8(self.background_ids[0]) if len(self.background_ids) else ids == ids
         for c in self.background_ids[1:]:
             objects &= ids != np.uint8(c)
         return objects
+
+    def objects_device(self, x, source: int = 0):
+        """:meth:`objects` of a line on the device, left on the device; ``None`` when the
+        classifier is not on its CUDA engine."""
+        ids = self.ids_device(x, source)
+        return None if ids is None else self.objects_of(ids)
 
 
 class SpeedTestClassifier(PushbroomLineClassifier):

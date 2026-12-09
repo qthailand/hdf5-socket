@@ -46,7 +46,8 @@
   "processing": {
     "workers": 4,
     "profile_every_s": 5.0,
-    "numba_threads": 6
+    "numba_threads": 6,
+    "background_warmup_limit": 1
   },
   "display": {
     "gui_hz": 30,
