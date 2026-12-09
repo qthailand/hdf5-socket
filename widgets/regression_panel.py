@@ -18,7 +18,7 @@ from PyQt5.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QDouble
                              QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget)
 
 from regression import (COLORMAPS, DEFAULT_COLORMAP, LEVELS, VERDICT_COLOURS, code_values, colormap,
-                        colormap_name, range_shares, verdict as value_verdict)
+                        colormap_name, range_shares, verdict as value_verdict, verdict_colours)
 from themes import make_panel
 from widgets.background_model_box import BackgroundModelBox
 from widgets.composition_widget import DonutChart
@@ -235,39 +235,49 @@ VERDICT_TEXT = {'in': 'In range', 'above': 'Above range', 'below': 'Below range'
 VERDICT_ORDER = ('in', 'above', 'below')
 
 
-def _rgb_hex(verdict: str) -> str:
-    return '#%02X%02X%02X' % VERDICT_COLOURS[verdict]
+def _rgb_hex(verdict: str, colours: dict | None = None) -> str:
+    return '#%02X%02X%02X' % tuple((colours or VERDICT_COLOURS)[verdict])
 
 
-def _dot_icon(verdict: str) -> QIcon:
+def _dot_icon(verdict: str, colours: dict | None = None) -> QIcon:
     pixmap = QPixmap(12, 12)
     pixmap.fill(Qt.transparent)
     p = QPainter(pixmap)
     p.setRenderHint(QPainter.Antialiasing)
-    p.setPen(Qt.NoPen)
-    p.setBrush(QColor(*VERDICT_COLOURS[verdict]))
+    p.setPen(QPen(QColor(255, 255, 255, 90), 1))          # a light rim: dark colour-map ends stay visible
+    p.setBrush(QColor(*(colours or VERDICT_COLOURS)[verdict]))
     p.drawEllipse(1, 1, 10, 10)
     p.end()
     return QIcon(pixmap)
 
 
-def _dot(verdict: str) -> QLabel:
+def _paint_dot(dot: QLabel, verdict: str, colours: dict | None = None) -> None:
+    dot.setStyleSheet(f"background: {_rgb_hex(verdict, colours)}; border-radius: 6px; "
+                      "border: 1px solid rgba(255, 255, 255, 90);")
+
+
+def _dot(verdict: str, colours: dict | None = None) -> QLabel:
     """A round colour mark of a verdict (the text beside it names it: colour is never alone)."""
     dot = QLabel()
     dot.setFixedSize(12, 12)
-    dot.setStyleSheet(f"background: {_rgb_hex(verdict)}; border-radius: 6px;")
+    _paint_dot(dot, verdict, colours)
     return dot
 
 
 class RangeBar(QWidget):
-    """The acceptable range on a scale: red below, green inside, amber above, white limit marks;
-    grey when the threshold is off."""
+    """The acceptable range on a scale in the three verdict colours (the colour bar's, see
+    ``regression.verdict_colours``), white limit marks; grey when the threshold is off."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.scale = (0.0, 1.0)
         self.limits = (0.25, 0.75)
         self.active = True
+        self.colours = dict(VERDICT_COLOURS)
+
+    def set_colours(self, colours: dict) -> None:
+        self.colours = dict(colours)
+        self.update()
         self.setMinimumHeight(40)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
@@ -291,7 +301,7 @@ class RangeBar(QWidget):
         p.setClipPath(clip)
         parts = ((bar.left(), x1, 'below'), (x1, x2, 'in'), (x2, bar.right(), 'above'))
         for left, right, verdict in parts:
-            colour = QColor(*VERDICT_COLOURS[verdict]) if self.active else _theme_colour('border_strong')
+            colour = QColor(*self.colours[verdict]) if self.active else _theme_colour('border_strong')
             p.fillRect(QRectF(left, bar.top(), max(right - left, 0.0), bar.height()), colour)
         p.setClipping(False)
         if self.active:
@@ -361,13 +371,14 @@ class ThresholdBox(QFrame):
         legend = QGridLayout()
         legend.setHorizontalSpacing(8)
         legend.setVerticalSpacing(4)
-        self.limit_labels = {}
+        self.limit_labels, self.dots = {}, {}
         for row, verdict in enumerate(('below', 'in', 'above')):
             name = QLabel(VERDICT_TEXT[verdict])
             name.setObjectName('fieldLabel')
             limit = QLabel('')
             limit.setObjectName('fieldValue')
-            legend.addWidget(_dot(verdict), row, 0)
+            self.dots[verdict] = _dot(verdict)
+            legend.addWidget(self.dots[verdict], row, 0)
             legend.addWidget(name, row, 1)
             legend.addWidget(limit, row, 2, alignment=Qt.AlignRight)
             self.limit_labels[verdict] = limit
@@ -423,6 +434,12 @@ class ThresholdBox(QFrame):
         """The bar's scale (the map's colour range); widened to show both limits."""
         self._scale = (float(lo), float(hi))
         self._sync()
+
+    def set_colours(self, colours: dict) -> None:
+        """The verdict colours of the bar and the legend dots."""
+        self.bar.set_colours(colours)
+        for verdict, dot in self.dots.items():
+            _paint_dot(dot, verdict, colours)
 
     def number(self, value: float) -> str:
         return f"{value:.{self.decimals}f}" + (f" {self.units}" if self.units else '')
@@ -487,7 +504,8 @@ class QualityCard(QFrame):
         legend = QGridLayout()
         legend.setHorizontalSpacing(8)
         legend.setVerticalSpacing(8)
-        self.names, self.limits, self.shares = {}, {}, {}
+        self.names, self.limits, self.shares, self.dots = {}, {}, {}, {}
+        self.colours = dict(VERDICT_COLOURS)
         for r, verdict in enumerate(VERDICT_ORDER):
             texts = QVBoxLayout()
             texts.setSpacing(0)
@@ -500,7 +518,8 @@ class QualityCard(QFrame):
             share = QLabel('—')
             share.setObjectName('qualityShare')
             share.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            legend.addWidget(_dot(verdict), r, 0, alignment=Qt.AlignTop | Qt.AlignHCenter)
+            self.dots[verdict] = _dot(verdict)
+            legend.addWidget(self.dots[verdict], r, 0, alignment=Qt.AlignTop | Qt.AlignHCenter)
             legend.addLayout(texts, r, 1)
             legend.addWidget(share, r, 2)
             self.names[verdict], self.limits[verdict], self.shares[verdict] = name, limit, share
@@ -526,9 +545,17 @@ class QualityCard(QFrame):
         self._shares = (np.nan, np.nan, np.nan)
         self.set_data(False, {}, (np.nan, np.nan, np.nan), 0)
 
+    def set_colours(self, colours: dict) -> None:
+        """The verdict colours of the donut and the legend dots (the colour bar's)."""
+        self.colours = dict(colours)
+        for verdict, dot in self.dots.items():
+            _paint_dot(dot, verdict, colours)
+        self.set_data(*self._data)
+
     def set_data(self, enabled: bool, limits: dict, shares: tuple, pixels: int) -> None:
         """``shares``: ``(below, in, above)`` fractions (regression.range_shares); ``limits``: the
         legend's range text per verdict."""
+        self._data = (enabled, dict(limits), tuple(shares), pixels)
         self._shares = tuple(shares)
         below, inside, above = shares
         values = {'below': below, 'in': inside, 'above': above}
@@ -537,7 +564,8 @@ class QualityCard(QFrame):
         for verdict in VERDICT_ORDER:
             self.limits[verdict].setText(limits.get(verdict, '') if enabled else '')
             self.shares[verdict].setText(f"{100.0 * values[verdict]:.1f} %" if known else '—')
-        self.donut.set_slices([(VERDICT_TEXT[v], _rgb_hex(v), 100.0 * values[v], int(round(values[v] * pixels)))
+        self.donut.set_slices([(VERDICT_TEXT[v], _rgb_hex(v, self.colours), 100.0 * values[v],
+                                int(round(values[v] * pixels)))
                                for v in VERDICT_ORDER] if known else [])
 
     @property
@@ -757,6 +785,7 @@ class RegressionPanel(QWidget):
             spin.blockSignals(False)
         if hasattr(self, 'threshold_box'):
             self.threshold_box.set_scale(*self.display_range())
+            self._recolour()
         if emit:
             self.display_range_changed.emit(*self.display_range())
 
@@ -772,9 +801,26 @@ class RegressionPanel(QWidget):
                 self.lo_spin.setValue(hi - 10 ** -self.lo_spin.decimals())
                 self.lo_spin.blockSignals(False)
         self.threshold_box.set_scale(*self.display_range())
+        self._recolour()
         self.display_range_changed.emit(*self.display_range())
 
     # ------------------------------------------------------------------ sorting threshold ---
+
+    def verdict_colours(self) -> dict:
+        """Below / in / above range in the colour bar's colours (``regression.verdict_colours``)."""
+        _, lower, upper, _ = self.threshold()
+        return verdict_colours(self.display_range(), lower, upper, self.colormap())
+
+    def _recolour(self) -> None:
+        """Every verdict mark (range bar, legends, donut, objects table) in :meth:`verdict_colours`."""
+        colours = self.verdict_colours()
+        self.threshold_box.set_colours(colours)
+        self.quality.set_colours(colours)
+        table = self.objects_table
+        for r in range(table.rowCount()):
+            item = table.item(r, 5)
+            if item is not None and item.text():
+                item.setIcon(_dot_icon(item.text(), colours))
 
     def threshold(self) -> tuple:
         """``(enabled, lower, upper, map coloured by range)`` of the sorting threshold."""
@@ -792,6 +838,7 @@ class RegressionPanel(QWidget):
     def _show_threshold(self) -> None:
         """Quality distribution, histogram limits and the objects' range column for the threshold."""
         enabled, lower, upper, _ = self.threshold()
+        self._recolour()
         shares = range_shares(self._counts, self.value_range, lower, upper)
         limits = {v: self.threshold_box.limit_text(v) for v in ('below', 'in', 'above')}
         self.quality.set_data(enabled, limits, shares, int(self._summary.get('n', 0)))
@@ -814,11 +861,13 @@ class RegressionPanel(QWidget):
         self.cmap_label.setText(self.cmap_picker.label())
         self.histogram.cmap = self.cmap_picker.colormap()
         self.histogram.update()
+        self._recolour()
 
     def _on_colormap_edited(self, cmap: str) -> None:
         self.cmap_label.setText(self.cmap_picker.label())
         self.histogram.cmap = cmap
         self.histogram.update()
+        self._recolour()
         self.colormap_changed.emit(cmap)
 
     def set_background_models(self, items) -> None:
@@ -878,7 +927,7 @@ class RegressionPanel(QWidget):
                 item = QTableWidgetItem(text)
                 item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter if c else Qt.AlignCenter)
                 if c == 5 and verdict:                     # the object's verdict by its mean, a dot beside
-                    item.setIcon(_dot_icon(verdict))
+                    item.setIcon(_dot_icon(verdict, self.verdict_colours()))
                 table.setItem(r, c, item)
 
     @property

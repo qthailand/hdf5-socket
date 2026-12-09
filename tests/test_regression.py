@@ -691,7 +691,13 @@ def test_gui_sorting_threshold_quality_donut_and_map(window):
     assert w.color_bar.isVisible()
     box.map_button.click()                                                  # the map in range colours
     assert not w.color_bar.isVisible()
-    np.testing.assert_array_equal(w._lut, regression.threshold_lut(w._regression.value_range, 20.0, 40.0))
+    colours = regression.verdict_colours(panel.display_range(), 20.0, 40.0, panel.colormap())
+    assert colours == panel.verdict_colours()                               # the colour bar's colours
+    np.testing.assert_array_equal(w._lut, regression.threshold_lut(w._regression.value_range, 20.0, 40.0,
+                                                                   colours=colours))
+    assert box.bar.colours == colours and panel.quality.colours == colours
+    donut = {name: colour.name().upper() for name, colour, *_ in panel.quality.donut._slices}
+    assert donut['In range'] == '#%02X%02X%02X' % colours['in']
     from model_catalog import probe_model
     w._on_model_chosen(probe_model(classes, w._pipeline.plans, w.config.model.band_tolerance_nm))
     assert refresh_until(app, w, lambda: w._shown_generation == 1)
@@ -1274,3 +1280,18 @@ def test_gui_colour_map_swatches_recolour_the_map_and_are_remembered(window):
     names = list(regression.COLORMAPS)
     assert w._cmap == names[(names.index('viridis') + 1) % len(names)] + '_r'
     assert panel.cmap_picker.colormap() == w._cmap
+def test_verdict_colours_are_the_colour_bar_middle_of_each_part():
+    cmap = 'viridis'
+    colours = regression.verdict_colours((0.0, 100.0), 20.0, 60.0, cmap)
+    for verdict, t in (('below', 0.10), ('in', 0.40), ('above', 0.80)):
+        assert colours[verdict] == tuple(int(c) for c in regression.colormap(np.array(t), cmap))
+    # a limit outside the colour range: that part takes the bar's end colour
+    ends = regression.verdict_colours((0.0, 100.0), -10.0, 150.0, cmap)
+    assert ends['below'] == tuple(int(c) for c in regression.colormap(np.array(0.0), cmap))
+    assert ends['above'] == tuple(int(c) for c in regression.colormap(np.array(1.0), cmap))
+    # reversed map: below and above swap ends
+    rev = regression.verdict_colours((0.0, 100.0), 20.0, 60.0, cmap + '_r')
+    assert rev['below'] == tuple(int(c) for c in regression.colormap(np.array(0.90), cmap))
+    lut = regression.threshold_lut((0.0, 100.0), 20.0, 60.0, colours=colours)
+    values = regression.code_values((0.0, 100.0))
+    assert tuple(lut[int(np.argmin(np.abs(values - 40.0)))]) == colours['in']

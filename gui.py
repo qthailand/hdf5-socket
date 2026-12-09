@@ -42,7 +42,7 @@ from pipeline_overview import (calibration_files, describe, flatfield_state, inp
 from quick_model import LabelSet
 from regression import (BACKGROUND_CODE, COLORMAPS, canonical_colormap, colormap_name, colour_hex,
                         histogram_quantiles, objects as find_objects, summary as value_summary, threshold_lut,
-                        value_lut)
+                        value_lut, verdict_colours)
 from sim_config import load_config, parse_set_overrides
 from themes import apply_theme, make_panel, repolish, set_accent, use_dark_title_bar
 from utils import generate_tab10_lut
@@ -1900,12 +1900,14 @@ class PushbroomScannerMainWindow(QMainWindow):
 
     def _regression_lut(self, model):
         """The belt-map LUT of a regression model: its values on the colour map, or the three
-        sorting-range colours (no colour bar then: the threshold's legend explains them)."""
+        sorting-range colours, taken from that colour map (no colour bar then: the threshold's
+        legend explains them)."""
         enabled, lower, upper, map_on = self.regression_panel.threshold()
         by_range = enabled and map_on
         self.color_bar.setVisible(not by_range)
         if by_range:
-            return threshold_lut(model.value_range, lower, upper)
+            colours = verdict_colours(self._regression_display_range(model), lower, upper, self._cmap)
+            return threshold_lut(model.value_range, lower, upper, colours=colours)
         return value_lut(model.value_range, self._regression_display_range(model), cmap=self._cmap)
 
     def _show_regression_model(self, model) -> None:

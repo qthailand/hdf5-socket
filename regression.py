@@ -217,9 +217,25 @@ def colour_hex(value: float, display_range: tuple, cmap: str = DEFAULT_COLORMAP)
 # ---------------------------------------------------------------------- sorting threshold ---
 
 #: verdicts of a value against a sorting threshold, with their colours (map, donut, legend): in
-#: range green, above amber, below red
+#: range green, above amber, below red: only where no colour map is known (the display takes
+#: :func:`verdict_colours`, the colour bar's own colours)
 VERDICTS = ('below', 'in', 'above')
 VERDICT_COLOURS = {'below': (208, 91, 91), 'in': (42, 154, 108), 'above': (224, 160, 48)}
+
+
+def verdict_colours(display_range: tuple, lower: float, upper: float, cmap: str = DEFAULT_COLORMAP) -> dict:
+    """``{verdict: (r, g, b)}`` taken from the colour bar: the colour map ``cmap`` at the middle of
+    each verdict's part of the colour range ``display_range`` (below: lo..lower, in: lower..upper,
+    above: upper..hi). A part outside the colour range takes the bar's colour at that end."""
+    lo, hi = float(display_range[0]), float(display_range[1])
+    span = max(hi - lo, 1e-12)
+
+    def position(value: float) -> float:
+        return min(max((float(value) - lo) / span, 0.0), 1.0)
+
+    t_lower, t_upper = sorted((position(lower), position(upper)))
+    middles = {'below': t_lower / 2.0, 'in': (t_lower + t_upper) / 2.0, 'above': (t_upper + 1.0) / 2.0}
+    return {v: tuple(int(c) for c in colormap(np.array(t), cmap)) for v, t in middles.items()}
 
 
 def verdict(value: float, lower: float, upper: float) -> str:
@@ -254,11 +270,13 @@ def range_shares(counts, value_range: tuple, lower: float, upper: float) -> tupl
 
 
 def threshold_lut(value_range: tuple, lower: float, upper: float, background=(0, 0, 0),
-                  lost=(255, 0, 255)) -> np.ndarray:
-    """``(256, 3)`` belt-map LUT colouring each code by its :func:`verdict` (the code's value)."""
+                  lost=(255, 0, 255), colours: dict | None = None) -> np.ndarray:
+    """``(256, 3)`` belt-map LUT colouring each code by its :func:`verdict` (the code's value), in
+    ``colours`` (:func:`verdict_colours`; default :data:`VERDICT_COLOURS`)."""
+    colours = colours or VERDICT_COLOURS
     lut = np.zeros((256, 3), np.uint8)
     for code, value in enumerate(code_values(value_range)):
-        lut[code] = VERDICT_COLOURS[verdict(value, lower, upper)]
+        lut[code] = colours[verdict(value, lower, upper)]
     lut[BACKGROUND_CODE] = background
     lut[LOST_CODE] = lost
     return lut
