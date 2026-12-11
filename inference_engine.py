@@ -2894,6 +2894,19 @@ class HsiRegressor(_HsiPackageBase):
             np.maximum(values, np.float32(0.0), out=values)
         return values, valid
 
+    def input_means(self, spectra: np.ndarray, columns) -> np.ndarray:
+        """``(n,)`` float32: the mean the object mask compares with ``object_min_mean`` of every
+        pixel of ``spectra`` ``(n, C)`` (the model input bands after a resampling, Kubelka-Munk or
+        L2 normalization of the package, before SNV), in chunks."""
+        spectra = np.asarray(spectra)
+        self._check_columns(spectra, columns)
+        out = np.empty(spectra.shape[0], np.float32)
+        for start in range(0, spectra.shape[0], self._CHUNK):
+            part = slice(start, start + self._CHUNK)
+            z, cols = self._inputs(spectra[part], columns)
+            out[part] = np.take(z, np.asarray(cols, np.intp), axis=1).mean(axis=1, dtype=np.float64)
+        return out
+
 
 def background_class_ids(classifier) -> np.ndarray:
     """Class ids (uint8) a classification model calls background: the ones its package marks as

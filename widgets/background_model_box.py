@@ -10,7 +10,8 @@ the cutting; this widget only says what is chosen, and shows what is in use (``s
 from __future__ import annotations
 
 from PyQt5.QtCore import pyqtSignal
-from PyQt5.QtWidgets import QCheckBox, QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout,
+                             QWidget)
 
 
 class BackgroundModelBox(QWidget):
@@ -19,6 +20,7 @@ class BackgroundModelBox(QWidget):
 
     changed = pyqtSignal(object)                      # key (model path) of the chosen model, or None (off)
     mask_changed = pyqtSignal(object)                 # mean-input threshold, or None (off)
+    auto_requested = pyqtSignal()                     # Auto: the owner finds a threshold (set_auto_mask)
 
     def __init__(self, tooltip: str, mask_tooltip: str, title: str = '', parent=None) -> None:
         super().__init__(parent)
@@ -41,10 +43,23 @@ class BackgroundModelBox(QWidget):
         self.mask_spin.setEnabled(False)
         self.mask_check.toggled.connect(self._mask_edited)
         self.mask_spin.valueChanged.connect(self._mask_edited)
+        self.mask_auto = QPushButton('Auto')
+        self.mask_auto.setObjectName('quietButton')
+        self.mask_auto.setToolTip("Otsu's threshold of the mean input of the pixels of the newest lines: the "
+                                  "value between the dark belt and the brighter objects (set once, and the "
+                                  "mask switched on).\nScan belt with objects on it first; with only belt or "
+                                  "only objects in view there is no second group to split off.")
+        self.mask_auto.clicked.connect(self.auto_requested.emit)
         row.addWidget(self.mask_check)
         row.addWidget(self.mask_spin)
+        row.addWidget(self.mask_auto)
         row.addStretch()
         layout.addLayout(row)
+        self.mask_note = QLabel('')
+        self.mask_note.setObjectName('fieldLabel')
+        self.mask_note.setWordWrap(True)
+        self.mask_note.setVisible(False)
+        layout.addWidget(self.mask_note)
         row = QHBoxLayout()
         self.check = QCheckBox('Background from model:')
         self.check.setObjectName('stepCheck')
@@ -148,8 +163,25 @@ class BackgroundModelBox(QWidget):
         for widget in (self.mask_check, self.mask_spin):
             widget.blockSignals(False)
 
+    def set_auto_mask(self, value, note: str = '') -> None:
+        """The Auto result: ``value`` in the box and the mask on (one ``mask_changed``); ``None``
+        leaves the mask as it is. ``note`` is shown under the row (empty: hidden)."""
+        self.mask_note.setText(note)
+        self.mask_note.setVisible(bool(note))
+        if value is None:
+            return
+        for widget in (self.mask_check, self.mask_spin):
+            widget.blockSignals(True)
+        self.mask_check.setChecked(True)
+        self.mask_spin.setValue(float(value))
+        for widget in (self.mask_check, self.mask_spin):
+            widget.blockSignals(False)
+        self.mask_spin.setEnabled(True)
+        self.mask_changed.emit(self.mask())
+
     def _mask_edited(self, _=None) -> None:
         self.mask_spin.setEnabled(self.mask_check.isChecked())
+        self.mask_note.setVisible(False)              # an Auto note is about the value Auto set
         self.mask_changed.emit(self.mask())
 
     def _edited(self, _=None) -> None:

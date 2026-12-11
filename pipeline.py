@@ -1035,6 +1035,18 @@ class Pipeline:
         self.object_min_mean = None if min_mean is None else float(min_mean)
         logger.info("Object mask (classes): %s", 'off' if min_mean is None else f"mean input >= {min_mean:g}")
 
+    def object_mask_sample(self, max_mb: float = 128.0) -> tuple[int, np.ndarray]:
+        """``(lines, means)``: the mean of the model input bands of the pixels of the newest lines of
+        the spectrum history (at most ``max_mb`` MB of them), as the object mask of the newest model
+        chosen compares it (``object_threshold.object_means``); for the Auto threshold. ``lines``
+        is 0 while the history is off or empty."""
+        from object_threshold import object_means
+        ids, spectra = self.spectrum_snapshot(max_mb)
+        if not len(ids):
+            return 0, np.zeros(0, np.float32)
+        _, classifier, columns, _ = self._latest_model()
+        return len(ids), object_means(classifier, spectra, columns[0])
+
     def set_backend(self, name: str) -> None:
         """Switch the correction backend (``auto``, ``cpu``, ``cupy_cuda``, ``opencv_cuda``) while running.
 
@@ -1253,6 +1265,12 @@ class Pipeline:
         """Lines the spectrum history can hold (0 = off)."""
         ids = self._spec_ids
         return 0 if ids is None else len(ids)
+
+    @property
+    def spectrum_kept(self) -> int:
+        """Lines the spectrum history holds now (0 = off or none yet)."""
+        ids = self._spec_ids
+        return 0 if ids is None else int(np.count_nonzero(ids >= 0))
 
     def spectrum_at(self, line: int, row: int) -> np.ndarray | None:
         """Model-input spectrum (bands,) float32 of slit pixel ``row`` in ``line``; ``None`` when

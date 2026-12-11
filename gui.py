@@ -170,6 +170,8 @@ class PushbroomScannerMainWindow(QMainWindow):
         for box in (reg_box, self.class_background):
             box.changed.connect(lambda _key, box=box: self._remember_background(box))
             box.mask_changed.connect(lambda _v, box=box: self._remember_background(box))
+            box.auto_requested.connect(lambda box=box: self._auto_object_mask(box))
+        self._auto_mask_wait = None                    # (box, started, timer) while Auto collects lines
         self.regression_panel.object_mask_changed.connect(self._on_object_mask_changed)
         self.regression_panel.background_model_changed.connect(lambda _key: self._apply_background_model())
         self.class_background.changed.connect(lambda _key: self._apply_background_model())
@@ -2163,6 +2165,69 @@ class PushbroomScannerMainWindow(QMainWindow):
             logger.warning("Object mask not used: %s", exc)
             self._pipeline.set_object_mask(None)
             self.class_background.set_mask(None)
+
+    #: Auto object mask: lines it waits for (if the spectrum history has fewer), at most this long (s)
+    AUTO_MASK_LINES = 200
+    AUTO_MASK_WAIT_S = 5.0
+    AUTO_MASK_MB = 128.0
+
+    def _auto_object_mask(self, box) -> None:
+        """Auto of an object mask: Otsu's threshold of the mean input of the newest lines' pixels
+        (``object_threshold``), into ``box`` with the mask on. With the spectrum history off it
+        keeps lines meanwhile and waits for :attr:`AUTO_MASK_LINES` of them (at most
+        :attr:`AUTO_MASK_WAIT_S` s)."""
+        if self._auto_mask_wait is not None:
+            return
+        pipeline = self._pipeline
+        if not pipeline.spectrum_lines:
+            pipeline.start_spectrum_history()
+        if pipeline.spectrum_kept >= min(self.AUTO_MASK_LINES, pipeline.spectrum_lines):
+            self._finish_auto_object_mask(box)
+            return
+        box.mask_auto.setEnabled(False)
+        box.set_auto_mask(None, 'Auto: collecting lines…')
+        timer = QTimer(self)
+        timer.setInterval(200)
+        timer.timeout.connect(self._poll_auto_object_mask)
+        self._auto_mask_wait = (box, time.monotonic(), timer)
+        timer.start()
+
+    def _poll_auto_object_mask(self) -> None:
+        box, started, timer = self._auto_mask_wait
+        pipeline = self._pipeline
+        enough = pipeline.spectrum_kept >= min(self.AUTO_MASK_LINES, pipeline.spectrum_lines)
+        if not enough and time.monotonic() - started < self.AUTO_MASK_WAIT_S:
+            return
+        timer.stop()
+        timer.deleteLater()
+        self._auto_mask_wait = None
+        box.mask_auto.setEnabled(True)
+        self._finish_auto_object_mask(box)
+
+    def _finish_auto_object_mask(self, box) -> None:
+        from object_threshold import CLEAR_SPLIT, otsu_threshold, split_score
+        try:
+            lines, means = self._pipeline.object_mask_sample(self.AUTO_MASK_MB)
+        except Exception as exc:                        # e.g. a model whose columns do not fit the history
+            logger.warning("Auto object mask: %s", exc)
+            box.set_auto_mask(None, f'Auto: {exc}')
+            self._sync_spectrum_history()
+            return
+        self._sync_spectrum_history()                    # the history only while the preview is on
+        if not lines:
+            box.set_auto_mask(None, 'Auto: no lines arrived (is the scan running?)')
+            return
+        value = otsu_threshold(means)
+        if value is None:
+            box.set_auto_mask(None, f'Auto: the {lines} newest lines have one brightness: nothing to split')
+            return
+        score = split_score(means, value)
+        belt = float(np.mean(means < value)) * 100.0
+        note = f'Otsu {value:.4g} from {lines} lines: {belt:.0f} % belt, split {score:.2f}'
+        if score < CLEAR_SPLIT:
+            note += ' (weak: only belt in view, or objects about as dark as the belt? check the map)'
+        logger.info("Auto object mask: %s", note)
+        box.set_auto_mask(value, note)
 
     def _on_object_mask_changed(self, min_mean) -> None:
         """Object mask of the running regression model (applies from the next line)."""
