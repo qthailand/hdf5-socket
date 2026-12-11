@@ -25,6 +25,7 @@ _TIME = re.compile(r'^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),(\d{3})')
 _PROFILE = re.compile(r'\[profile\] backend=(?P<backend>.+?) cam=(?P<cam>[\d.]+)/s proc=(?P<proc>[\d.]+)/s '
                       r'lost=(?P<lost>\d+) buffers=(?P<used>\d+)/(?P<buffers>\d+) latency p50=(?P<p50>[\d.]+) '
                       r'p99=(?P<p99>[\d.]+) ms.*?backlog=(?P<backlog>\d+)')
+_RX = re.compile(r'rx=(?P<rx>[\d.]+)/s lost_camera=(?P<lost_camera>\d+)')
 _PATH = re.compile(r'lines gpu=(?P<gpu>\d+) cpu=(?P<cpu>\d+)(?: \((?P<why>[^)]*)\))?')
 _STAGE = re.compile(r'(\w+)=([\d.]+)ms')
 _SWITCH = re.compile(r'Model -> (?P<path>.+?) \(generation (?P<gen>\d+)\)')
@@ -54,6 +55,8 @@ def summarize(lines, skip_s: float = 30.0, switch_margin_s: float = 15.0) -> dic
         if (m := _PROFILE.search(line)):
             row = {k: float(v) for k, v in m.groupdict().items() if k != 'backend'}
             row.update(t=rel, backend=m.group('backend'))
+            if (rx := _RX.search(line)):                 # frames from the camera, lines the camera lost
+                row.update(rx=float(rx.group('rx')), lost_camera=int(rx.group('lost_camera')))
             if (path := _PATH.search(line)):           # lines on the GPU device line / host path
                 row.update(gpu=int(path.group('gpu')), cpu=int(path.group('cpu')), why=path.group('why') or '')
             if '|' in line:                            # mean ms per stage of the interval
@@ -92,6 +95,13 @@ def summarize(lines, skip_s: float = 30.0, switch_margin_s: float = 15.0) -> dic
             'backlog_max': int(max(r['backlog'] for r in rows)),
             'latency_p50_median': stat('p50', statistics.median), 'latency_p99_median': stat('p99', statistics.median),
             'latency_p99_max': stat('p99', max)}
+        rx = [r for r in rows if 'rx' in r]
+        if rx:                      # cam < rx: lines dropped for want of a free buffer (processing too slow)
+            out['steady']['camera_rx_fps_mean'] = round(statistics.mean(r['rx'] for r in rx), 2)
+            out['steady']['camera_rx_fps_min'] = round(min(r['rx'] for r in rx), 2)
+            out['steady']['lost_camera_in_window'] = rx[-1]['lost_camera'] - rx[0]['lost_camera']
+            out['steady']['lost_no_buffer_in_window'] = (out['steady']['lost_in_window']
+                                                         - out['steady']['lost_camera_in_window'])
         paths = [r for r in rows if 'gpu' in r]
         if paths:
             gpu, cpu = sum(r['gpu'] for r in paths), sum(r['cpu'] for r in paths)

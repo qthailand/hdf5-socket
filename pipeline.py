@@ -2416,17 +2416,19 @@ class Pipeline:
                     snap = self.snapshot()
                     parts = snap.latency_parts_ms or {}
                     split = ' '.join(f"{k}={v['p50']:.1f}/{v['p99']:.1f}" for k, v in parts.items())
-                    # lines of this interval on the GPU device line / the host path, and why not GPU
+                    # cam = lines into the pipeline, rx = frames from the camera (live; cam < rx: no free
+                    # buffer), lost_camera = lines the camera/link lost; lines of this interval on the GPU
+                    # device line / the host path, and why not GPU
                     gpu, cpu = snap.device_lines - log_path[0], snap.host_lines - log_path[1]
                     log_path = (snap.device_lines, snap.host_lines)
                     why = f" ({snap.device_declined})" if cpu and snap.device_declined else ''
                     logger.info("[profile] backend=%s cam=%.0f/s proc=%.0f/s lost=%d buffers=%d/%d "
                                 "latency p50=%.2f p99=%.2f ms (clock %s; p50/p99 %s) backlog=%d "
-                                "lines gpu=%d cpu=%d%s | %s",
+                                "rx=%.0f/s lost_camera=%d lines gpu=%d cpu=%d%s | %s",
                                 snap.backend, snap.camera_fps,
                                 snap.processed_fps, snap.lines_lost, snap.buffers_in_use, snap.buffer_frames,
                                 snap.latency_ms['p50'], snap.latency_ms['p99'], snap.line_clock, split,
-                                snap.backlog, gpu, cpu, why,
+                                snap.backlog, snap.target_fps, snap.lines_lost_camera, gpu, cpu, why,
                                 '  '.join(f"{n}={t / c:.3f}ms" for n, (t, c) in log_acc.items() if c))
                     log_acc.clear()
                     log_t = now
