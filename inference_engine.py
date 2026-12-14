@@ -24,6 +24,12 @@ other stages; the CPU (numba) kernels are the fallback: when there is no CUDA, w
 disagrees with them on a self-test line, or after a GPU failure (``engine`` / ``engine_note``,
 :meth:`~PushbroomLineClassifier.set_engine`). ``predict_confidence`` (offline checks) runs on the CPU (CatBoost: on the engine).
 
+:meth:`~PushbroomLineClassifier.line_probabilities` gives a live line's ids (exactly predict's) with
+every class's probability per pixel, for the ``soft`` spatial filter (``spatial_filter.py``); the
+probabilities run on the CPU (numba, no GIL). ``supports_line_probabilities`` /
+``line_probabilities_note`` say which models have them (not: SVM, SGD with a loss other than
+log_loss / modified_huber, regression, the speed-only model).
+
 Binning is not done here: the frame workers bin raw frames exactly like the HSI acquisition
 (see ``sim_config.build_plan``) and pass ``(slit, n_bins)`` lines. :meth:`bind` maps the
 model's bands onto the input's wavelengths, so a different calibration or a cut wavelength
@@ -577,6 +583,272 @@ def _mlp_classify(x, columns, snv, first_w, first_b, rest_w, rest_b, w_start, b_
             out[r] = class_ids[best] if valid or invalid < 0 else invalid
 
 
+# ------------------------------------------------------------------ class probabilities per line ---
+# :meth:`PushbroomLineClassifier.line_probabilities` (the live ``soft`` spatial filter, ``spatial_filter.py``)
+# needs every pixel's class probabilities, not only its class. The predict kernels above keep only the
+# winner (the MLC kernel even stops scoring a class once it has lost), so these kernels compute the
+# scores again, in one numba call each that holds no GIL and uses no BLAS (see _linear_classify),
+# and _score_probabilities turns them into probabilities. The class itself always comes from predict().
+
+#: how :func:`_score_probabilities` turns a model's scores into probabilities
+_PROB_OVR_SIGMOID = 0     # SGD log_loss (sklearn predict_proba): sigmoid of every class score, normalised
+_PROB_OVR_HUBER = 1       # SGD modified_huber: (clip(score, -1, 1) + 1) / 2 per class, normalised
+_PROB_SOFTMAX = 2         # MLP, XGBoost, CatBoost, PLS-DA, the MLC posterior (scores = log-likelihoods)
+_PROB_BINARY_SIGMOID = 3  # two classes from the score difference d = s[-1] - s[0] (one score: s[0]): [1 - p, p]
+_PROB_BINARY_HUBER = 4    # the same with modified_huber's p = (clip(d, -1, 1) + 1) / 2
+
+#: a class whose MLC log-likelihood is this far below the best has posterior < exp(-104) < 1e-45: 0 in
+#: float32, so _mlc_posterior stops scoring it there (as _mlc_classify stops at the best) at no cost in result
+_MLC_POSTERIOR_CUT = 104.0
+
+
+@njit(cache=True, nogil=True)
+def _score_probabilities(scores, valid, kind, inv_temperature, out):
+    """``out (n, K)`` float32 class probabilities of ``scores (n, Q)`` (see the ``_PROB_*`` kinds;
+    a binary kind writes 2 columns from 1 or 2 scores). Computed in float64; every row sums to 1.
+
+    A row that is not ``valid`` or has a score that is not finite is all 0: a pixel without a
+    spectrum has no probabilities (the spatial filter's soft vote then gets nothing from it).
+    ``inv_temperature`` divides nothing but the sigmoid's argument (``_PROB_OVR_SIGMOID``): the
+    temperature of a joblib artifact, as :meth:`PushbroomLineClassifier.predict_confidence`.
+    """
+    n, q = scores.shape
+    k = out.shape[1]
+    for r in range(n):
+        good = valid[r]
+        if good:
+            for c in range(q):
+                if not math.isfinite(scores[r, c]):
+                    good = False
+        if not good:
+            for c in range(k):
+                out[r, c] = 0.0
+            continue
+        if kind == _PROB_BINARY_SIGMOID or kind == _PROB_BINARY_HUBER:
+            d = float(scores[r, q - 1]) - (float(scores[r, 0]) if q > 1 else 0.0)
+            if kind == _PROB_BINARY_SIGMOID:
+                p = 1.0 / (1.0 + math.exp(-max(min(d, 700.0), -700.0)))
+            else:
+                p = (max(min(d, 1.0), -1.0) + 1.0) / 2.0
+            out[r, 0] = 1.0 - p
+            out[r, 1] = p
+            continue
+        top = 0.0
+        if kind == _PROB_SOFTMAX:
+            top = float(scores[r, 0])
+            for c in range(1, q):
+                top = max(top, float(scores[r, c]))
+        total = 0.0
+        for c in range(q):
+            s = float(scores[r, c])
+            if kind == _PROB_SOFTMAX:
+                p = math.exp(s - top)                     # the largest term is exp(0) = 1: total >= 1
+            elif kind == _PROB_OVR_SIGMOID:
+                p = 1.0 / (1.0 + math.exp(-max(min(s * inv_temperature, 700.0), -700.0)))
+            else:
+                p = (max(min(s, 1.0), -1.0) + 1.0) / 2.0
+            out[r, c] = p
+            total += p
+        if total > 0.0:
+            for c in range(q):
+                out[r, c] = out[r, c] / total
+        else:                                             # every score <= -1 (modified_huber): sklearn's uniform
+            for c in range(q):
+                out[r, c] = 1.0 / q
+
+
+@njit(parallel=True, cache=True, nogil=True)
+def _linear_scores(x, columns, snv, weights, bias, out, valid):
+    """``out (n, K)`` float32 scores ``z @ weights + bias`` (float64 sums) of a linear model, ``z``
+    the bands ``columns`` of every row of ``x`` (after SNV, population SD, if ``snv``).
+
+    ``valid[r]``: the row has a spectrum (finite; with SNV not constant), as
+    ``_HsiPackageBase._spectra`` decides it; an invalid row is scored as z = 0."""
+    n = x.shape[0]
+    n_bands = columns.shape[0]
+    n_classes = weights.shape[1]
+    for task in prange((n + _MLC_ROWS - 1) // _MLC_ROWS):
+        acc = np.empty(n_classes)
+        for r in range(task * _MLC_ROWS, min(n, (task + 1) * _MLC_ROWS)):
+            good = True
+            mean = 0.0
+            deviation = 1.0
+            if snv:
+                total = 0.0
+                for b in range(n_bands):
+                    total += x[r, columns[b]]
+                mean = total / n_bands
+                squares = 0.0
+                for b in range(n_bands):
+                    v = x[r, columns[b]] - mean
+                    squares += v * v
+                deviation = math.sqrt(squares / n_bands)
+                good = deviation > 0.0 and deviation != math.inf       # False for 0, NaN, infinity
+            else:
+                for b in range(n_bands):
+                    if not math.isfinite(x[r, columns[b]]):
+                        good = False
+            for c in range(n_classes):
+                acc[c] = bias[c]
+            if good:
+                for b in range(n_bands):
+                    v = (x[r, columns[b]] - mean) / deviation
+                    for c in range(n_classes):
+                        acc[c] += v * weights[b, c]
+            for c in range(n_classes):
+                out[r, c] = acc[c]
+            valid[r] = good
+
+
+@njit(parallel=True, fastmath={'reassoc', 'contract'}, cache=True, nogil=True)
+def _mlc_posterior(x, columns, tap_count, tap_index, taps, snv, inv_scale, centers, whiten, constants, out):
+    """``out (n, K)`` float32 posterior of every class of the Gaussian maximum-likelihood model
+    (softmax of the full scores of :func:`_mlc_classify`, the same features and arithmetic).
+
+    A class is still dropped early, but only once its score is ``_MLC_POSTERIOR_CUT`` below the best
+    complete one: its posterior is then 0 in float32 anyway. A pixel without features is all 0.
+    """
+    n = x.shape[0]
+    n_bands = columns.shape[0]
+    n_features = tap_count.shape[0]
+    n_classes = constants.shape[0]
+    for task in prange((n + _MLC_ROWS - 1) // _MLC_ROWS):
+        features = np.empty(n_features, np.float32)
+        delta = np.empty(n_features, np.float32)
+        scores = np.empty(n_classes)
+        guess = 0
+        for r in range(task * _MLC_ROWS, min(n, (task + 1) * _MLC_ROWS)):
+            valid = True
+            mean = 0.0
+            deviation = 1.0
+            if snv:
+                total = 0.0
+                for b in range(n_bands):
+                    total += x[r, columns[b]]
+                mean = total / n_bands
+                squares = 0.0
+                for b in range(n_bands):
+                    v = x[r, columns[b]] - mean
+                    squares += v * v
+                deviation = math.sqrt(squares / n_bands)
+                valid = deviation > 0.0 and deviation != math.inf       # False for 0, NaN, infinity
+            else:
+                for b in range(n_bands):
+                    if not math.isfinite(x[r, columns[b]]):
+                        valid = False
+            if not valid:
+                for k in range(n_classes):
+                    out[r, k] = 0.0
+                continue
+            for j in range(n_features):
+                value = 0.0
+                for t in range(tap_count[j]):
+                    value += taps[j, t] * (x[r, columns[tap_index[j, t]]] - mean)
+                features[j] = value / deviation * inv_scale[j]
+            best = -math.inf
+            best_k = guess
+            for turn in range(n_classes):
+                k = (guess + turn) % n_classes
+                for j in range(n_features):
+                    delta[j] = features[j] - centers[k, j]
+                score = constants[k]
+                lost = False
+                for j in range(n_features):
+                    y = np.float32(0.0)
+                    for i in range(j + 1):
+                        y += whiten[k, j, i] * delta[i]
+                    score -= 0.5 * y * y
+                    if score < best - _MLC_POSTERIOR_CUT:
+                        lost = True
+                        break
+                scores[k] = -math.inf if lost else score
+                if not lost and score > best:
+                    best = score
+                    best_k = k
+            guess = best_k
+            total = 0.0
+            if math.isfinite(best):
+                for k in range(n_classes):
+                    e = math.exp(scores[k] - best) if scores[k] > -math.inf else 0.0
+                    scores[k] = e
+                    total += e
+            if total > 0.0 and math.isfinite(total):
+                for k in range(n_classes):
+                    out[r, k] = scores[k] / total
+            else:                                       # a score overflowed: no posterior
+                for k in range(n_classes):
+                    out[r, k] = 0.0
+
+
+@njit(parallel=True, fastmath={'reassoc', 'contract'}, cache=True, nogil=True)
+def _mlp_scores(x, columns, snv, first_w, first_b, rest_w, rest_b, w_start, b_start, widths, activation,
+                out, valid):
+    """``out (n, widths[-1])`` float32 output-layer scores of the multilayer perceptron of
+    :func:`_mlp_classify` (the same layers and arithmetic) and ``valid (n,)``; an invalid pixel is
+    fed z = 0, as there."""
+    n = x.shape[0]
+    n_bands = columns.shape[0]
+    n_more = widths.shape[0] - 1
+    width = 0
+    for layer in range(widths.shape[0]):
+        width = max(width, widths[layer])
+    for task in prange((n + _MLP_ROWS - 1) // _MLP_ROWS):
+        a = np.empty(width, np.float32)
+        h = np.empty(width, np.float32)
+        for r in range(task * _MLP_ROWS, min(n, (task + 1) * _MLP_ROWS)):
+            good = True
+            mean = 0.0
+            deviation = 1.0
+            if snv:
+                total = 0.0
+                for b in range(n_bands):
+                    total += x[r, columns[b]]
+                mean = total / n_bands
+                squares = 0.0
+                for b in range(n_bands):
+                    v = x[r, columns[b]] - mean
+                    squares += v * v
+                deviation = math.sqrt(squares / n_bands)
+                good = deviation > 0.0 and deviation != math.inf       # False for 0, NaN, infinity
+            else:
+                for b in range(n_bands):
+                    if not math.isfinite(x[r, columns[b]]):
+                        good = False
+            n_out = widths[0]
+            for j in range(n_out):
+                a[j] = first_b[j]
+            if good:
+                for b in range(n_bands):
+                    v = np.float32((x[r, columns[b]] - mean) / deviation)
+                    for j in range(n_out):
+                        a[j] += v * first_w[b, j]
+            for layer in range(n_more):
+                n_in = widths[layer]
+                n_out = widths[layer + 1]
+                for i in range(n_in):
+                    if activation == 0:
+                        if a[i] < 0.0:
+                            a[i] = 0.0
+                    elif activation == 1:
+                        a[i] = math.tanh(a[i])
+                    elif activation == 2:
+                        a[i] = 1.0 / (1.0 + math.exp(-max(min(a[i], 80.0), -80.0)))
+                ws = w_start[layer]
+                bs = b_start[layer]
+                for j in range(n_out):
+                    h[j] = rest_b[bs + j]
+                for i in range(n_in):
+                    ai = a[i]
+                    row = ws + i * n_out
+                    for j in range(n_out):
+                        h[j] += ai * rest_w[row + j]
+                for j in range(n_out):
+                    a[j] = h[j]
+            for j in range(n_out):
+                out[r, j] = a[j]
+            valid[r] = good
+
+
 class Resampled:
     """Binding of a model whose bands lie between the input's: linear interpolation by wavelength.
 
@@ -661,6 +933,8 @@ class PushbroomLineClassifier:
         self.temperature = float(artifact.get('temperature', 1.0))
         if not self.temperature > 0:
             raise ValueError(f"temperature must be > 0, got {self.temperature}")
+        # what the weights were trained with (the artifact's sklearn model says; quick_model: log_loss)
+        self._artifact_loss = str(artifact.get('loss') or getattr(artifact.get('model'), 'loss', None) or 'log_loss')
         # 'counts' (dark-corrected DN, as dataset.bip) or 'reflectance' (after the reflectance step)
         self.input_units_declared = 'input_units' in artifact
         self.input_units = str(artifact.get('input_units', 'counts'))
@@ -991,6 +1265,93 @@ class PushbroomLineClassifier:
                 confidence[bad] = 0.0
         return ids, confidence
 
+    # ------------------------------------------------------------------ probabilities per line ---
+    #: loss of the artifact's weights (sklearn ``SGDClassifier``); only these give probabilities
+    _artifact_loss = 'log_loss'
+
+    @property
+    def line_probabilities_note(self) -> str:
+        """Why this model gives no :meth:`line_probabilities` ('' when it does): the pipeline shows
+        it when the ``soft`` spatial filter has to decide by ``majority`` instead."""
+        if self.W_fused is None:
+            return 'the model has no linear weights'
+        if self._artifact_loss not in _PROBABILITY_LOSSES:
+            return (f"an SGD model trained with loss {self._artifact_loss!r} gives no probabilities "
+                    "(sklearn predict_proba needs log_loss or modified_huber)")
+        return ''
+
+    @property
+    def supports_line_probabilities(self) -> bool:
+        """True when :meth:`line_probabilities` gives every pixel's class probabilities."""
+        return not self.line_probabilities_note
+
+    def line_probabilities(self, binned, columns) -> tuple[np.ndarray, np.ndarray]:
+        """``(ids (n,) uint8, probabilities (n, K) float32)`` of one ``(slit, n_bins)`` frame, for the
+        live ``soft`` spatial filter (``spatial_filter.py``).
+
+        ``ids`` are exactly what :meth:`predict` returns for the same input (it is called, on the
+        engine :meth:`set_engine` chose; or, where the CPU engine scores a line in the very code its
+        predict runs, they come from those scores). The probabilities are computed on the CPU, in
+        numba kernels without the GIL; column ``j`` is class ``_class_ids[j]`` (``classes_`` order).
+        Every row sums to 1, except the rows of pixels without a spectrum (not finite; with SNV
+        constant), which are all 0. Their arg max is ``ids`` wherever predict's own rule is the arg
+        max of these probabilities, except within float rounding of a tie (the kernels sum in
+        another order): see each model's ``_line_probabilities``.
+
+        ``ValueError`` when the model gives none (:attr:`line_probabilities_note` says why).
+        """
+        note = self.line_probabilities_note
+        if note:
+            raise ValueError(f"{os.path.basename(str(getattr(self, 'path', '')))}: no class probabilities "
+                             f"per pixel: {note}")
+        on_gpu = self._gpu is not None and self.engine == 'cupy_cuda'
+        probabilities, ids = self._line_probabilities(_host(binned), columns, not on_gpu)
+        if ids is None:
+            ids = self.predict(binned, columns)
+        return ids, probabilities
+
+    def _line_probabilities(self, binned: np.ndarray, columns, with_ids: bool) -> tuple:
+        """``(probabilities (n, K) float32, ids or None)`` of a line on the host. ``ids`` only when
+        ``with_ids`` (the CPU engine runs predict) and they come from the scores computed here by
+        predict's own code; ``None``: :meth:`line_probabilities` calls predict.
+
+        A joblib artifact: sklearn's ``predict_proba`` of its loss, as :meth:`predict_confidence`
+        (log_loss: one-vs-rest sigmoids of the scores divided by ``temperature``, normalised;
+        modified_huber: ``(clip(score, -1, 1) + 1) / 2`` normalised, which ties every class whose
+        score is >= 1, where predict still takes the largest score)."""
+        self._check_columns(binned, columns)
+        if isinstance(columns, Resampled):                 # interpolation folded into the weights
+            columns, weights = columns.columns, columns.linear_weights
+        else:
+            weights = self.W_fused
+        scores, valid = _line_linear(binned, columns, False, weights, self.b_fused)
+        kind = _PROB_OVR_HUBER if self._artifact_loss == 'modified_huber' else _PROB_OVR_SIGMOID
+        return _probabilities(scores, valid, kind, self._class_ids.size, 1.0 / self.temperature), None
+
+
+#: SGD losses with probabilities (sklearn ``SGDClassifier.predict_proba``)
+_PROBABILITY_LOSSES = ('log_loss', 'log', 'modified_huber')
+
+
+def _line_linear(x: np.ndarray, columns, snv: bool, weights: np.ndarray, bias: np.ndarray) -> tuple:
+    """``(scores (n, K) float32, valid (n,))`` of :func:`_linear_scores`."""
+    x = np.ascontiguousarray(x, dtype=np.float32)                # one compiled signature; no copy if float32
+    scores = np.empty((x.shape[0], weights.shape[1]), np.float32)
+    valid = np.empty(x.shape[0], np.bool_)
+    _linear_scores(x, np.ascontiguousarray(columns, dtype=np.intp), bool(snv),
+                   np.ascontiguousarray(weights, dtype=np.float32), np.ascontiguousarray(bias, dtype=np.float32),
+                   scores, valid)
+    return scores, valid
+
+
+def _probabilities(scores: np.ndarray, valid: np.ndarray, kind: int, n_classes: int,
+                   inv_temperature: float = 1.0) -> np.ndarray:
+    """``(n, n_classes)`` float32 probabilities of :func:`_score_probabilities`."""
+    out = np.empty((scores.shape[0], n_classes), np.float32)
+    _score_probabilities(np.ascontiguousarray(scores), np.ascontiguousarray(valid, dtype=np.bool_), int(kind),
+                         float(inv_temperature), out)
+    return out
+
 
 def load_classifier(model_artifact_path, mlc_reg_covar: float = 0.0) -> PushbroomLineClassifier:
     """The classifier of a model file: an HSI MLOps package (a zip) or a joblib artifact.
@@ -1142,6 +1503,11 @@ class _HsiPackageBase(PushbroomLineClassifier):
     def accepts_device(self, columns) -> bool:
         """A resampled binding is resampled on the CPU: such a line must be on the host."""
         return super().accepts_device(columns) and not isinstance(columns, Resampled)
+
+    @property
+    def line_probabilities_note(self) -> str:
+        """'' for the package models that give class probabilities (they say so themselves)."""
+        return f"{getattr(self.package, 'algorithm', 'this model')}: no class probabilities per pixel"
 
 
 class HsiPackageClassifier(_HsiPackageBase):
@@ -1301,6 +1667,21 @@ class HsiPackageClassifier(_HsiPackageBase):
                 ids[~valid] = self._invalid_class
         return ids, confidence
 
+    @property
+    def line_probabilities_note(self) -> str:
+        return ''
+
+    def _line_probabilities(self, binned: np.ndarray, columns, with_ids: bool) -> tuple:
+        """The posterior of every class (softmax of the full scores, see :func:`_mlc_posterior`), the
+        uncalibrated one of :meth:`predict_confidence`. Its arg max is predict's class; on an exact
+        tie of two scores predict takes the lower class index, as ``argmax`` does."""
+        binned, columns = self._inputs(binned, columns)
+        x = np.ascontiguousarray(binned, dtype=np.float32)       # one compiled signature; no copy if float32
+        out = np.empty((x.shape[0], self._constants.size), np.float32)
+        _mlc_posterior(x, np.ascontiguousarray(columns, dtype=np.intp), self._tap_count, self._tap_index, self._taps,
+                       self._snv, self._inv_scale, self._centers, self._whitening, self._constants64, out)
+        return out, None
+
 
 class HsiSvmClassifier(_HsiPackageBase):
     """An RBF support vector machine trained in HSI MLOps (``sklearn.svm.SVC`` in a ``.hsipkg``).
@@ -1438,6 +1819,15 @@ class HsiSvmClassifier(_HsiPackageBase):
         _svm_probability(decisions, svm.prob_a, svm.prob_b, self.classes_.size, probability)
         return probability
 
+    @property
+    def line_probabilities_note(self) -> str:
+        """None live: libsvm's probabilities are Platt sigmoids of the class pairs (fitted by a
+        cross-validation of their own at training) coupled per pixel, so their arg max is not always
+        the vote's class (1 of 608 pixels on a Kratom_231169 line), and a model trained without
+        ``probability=True`` has none. (The coupling itself is cheap: ~70 us per 608-pixel line.)"""
+        return ("SVM: libsvm's probabilities are fitted apart from the vote (Platt scaling) and can disagree "
+                "with its class")
+
 
 class HsiLinearClassifier(_HsiPackageBase):
     """A linear model trained in HSI MLOps (``sklearn.linear_model.SGDClassifier`` or a PLS-DA,
@@ -1554,6 +1944,33 @@ class HsiLinearClassifier(_HsiPackageBase):
                 ids[~good] = self._invalid_class
         return ids, confidence
 
+    @property
+    def line_probabilities_note(self) -> str:
+        from hsi_package import PLS_RESPONSE
+        loss = self.package.linear.loss
+        if loss == PLS_RESPONSE or loss in _PROBABILITY_LOSSES:
+            return ''
+        return (f"SGD loss {loss}: no probabilities (sklearn predict_proba needs log_loss or modified_huber; "
+                "retrain with one of them for the soft filter)")
+
+    def _line_probabilities(self, binned: np.ndarray, columns, with_ids: bool) -> tuple:
+        """What :meth:`predict_confidence` takes the winner's value of, for every class: ``predict_proba``
+        of a ``log_loss`` / ``modified_huber`` SGD (two classes: of its one score), the softmax of a
+        PLS-DA's class responses (``hsi_lab_core``'s, not calibrated: responses near 0..1 give flat
+        probabilities). ``modified_huber`` ties every class whose score is >= 1 (predict still takes
+        the largest score), and so does a sigmoid that rounds to 1 (scores above ~37)."""
+        from hsi_package import PLS_RESPONSE
+        binned, columns = self._inputs(binned, columns)
+        scores, valid = _line_linear(binned, columns, self._snv, self.W_fused, self.b_fused)
+        loss = self.package.linear.loss
+        if loss == PLS_RESPONSE:
+            kind = _PROB_SOFTMAX
+        elif loss == 'modified_huber':
+            kind = _PROB_BINARY_HUBER if self._binary else _PROB_OVR_HUBER
+        else:
+            kind = _PROB_BINARY_SIGMOID if self._binary else _PROB_OVR_SIGMOID
+        return _probabilities(scores, valid, kind, self._class_ids.size), None
+
 
 class HsiMlpClassifier(_HsiPackageBase):
     """A multilayer perceptron trained in HSI MLOps (``sklearn.neural_network.MLPClassifier``
@@ -1652,6 +2069,23 @@ class HsiMlpClassifier(_HsiPackageBase):
             if self._invalid_class is not None:
                 ids[~good] = self._invalid_class
         return ids, confidence
+
+    @property
+    def line_probabilities_note(self) -> str:
+        return ''
+
+    def _line_probabilities(self, binned: np.ndarray, columns, with_ids: bool) -> tuple:
+        """``MLPClassifier.predict_proba`` (softmax of the output layer; two classes: the logistic of
+        its one score) of the float32 network :func:`_mlp_classify` runs (:func:`_mlp_scores`)."""
+        binned, columns = self._inputs(binned, columns)
+        x = np.ascontiguousarray(binned, dtype=np.float32)       # one compiled signature; no copy if float32
+        scores = np.empty((x.shape[0], int(self._widths[-1])), np.float32)
+        valid = np.empty(x.shape[0], np.bool_)
+        _mlp_scores(x, np.ascontiguousarray(columns, dtype=np.intp), self._snv, self._first_w, self._first_b,
+                    self._rest_w, self._rest_b, self._w_start, self._b_start, self._widths, self._activation,
+                    scores, valid)
+        kind = _PROB_BINARY_SIGMOID if scores.shape[1] == 1 else _PROB_SOFTMAX
+        return _probabilities(scores, valid, kind, self._class_ids.size), None
 
 
 class HsiXgbClassifier(_HsiPackageBase):
@@ -1756,11 +2190,25 @@ class HsiXgbClassifier(_HsiPackageBase):
 
     def _predict_cpu(self, binned: np.ndarray, columns: np.ndarray) -> np.ndarray:
         """Class id (uint8) of every slit pixel of one ``(slit, n_bins)`` frame (``XGBClassifier.predict``)."""
-        margins, good = self._margins(binned, columns)
+        return self._winner_ids(*self._margins(binned, columns))
+
+    def _winner_ids(self, margins: np.ndarray, good: np.ndarray) -> np.ndarray:
+        """Class ids of the largest margins; a pixel without features the background class."""
         ids = self._class_ids[margins.argmax(axis=1)]
         if self._invalid_class is not None and not good.all():
             ids[~good] = self._invalid_class
         return ids
+
+    @property
+    def line_probabilities_note(self) -> str:
+        return ''
+
+    def _line_probabilities(self, binned: np.ndarray, columns, with_ids: bool) -> tuple:
+        """``XGBClassifier.predict_proba`` (softmax of the margins); on the CPU engine the ids come
+        from the same margins (:meth:`_predict_cpu`'s code: one tree walk for both)."""
+        margins, good = self._margins(binned, columns)
+        ids = self._winner_ids(margins, good) if with_ids else None
+        return _probabilities(margins, good, _PROB_SOFTMAX, self._class_ids.size), ids
 
     def probabilities(self, binned: np.ndarray, columns: np.ndarray) -> np.ndarray:
         """``(n, classes)`` ``XGBClassifier.predict_proba`` (float64); offline checks only."""
@@ -2673,12 +3121,25 @@ class HsiCatBoostClassifier(_HsiPackageBase):
 
     def _predict_cpu(self, binned: np.ndarray, columns: np.ndarray) -> np.ndarray:
         """Class id (uint8) of every slit pixel of one ``(slit, n_bins)`` frame (``CatBoostClassifier.predict``)."""
-        raw, good = self._raw_cpu(binned, columns)
-        winner = raw.argmax(axis=1)
-        ids = self._class_ids[winner]
+        return self._winner_ids(*self._raw_cpu(binned, columns))
+
+    def _winner_ids(self, raw: np.ndarray, good: np.ndarray) -> np.ndarray:
+        """Class ids of the largest raw values; a pixel without features the background class."""
+        ids = self._class_ids[raw.argmax(axis=1)]
         if self._invalid_class is not None and not good.all():
             ids[~good] = self._invalid_class
         return ids
+
+    @property
+    def line_probabilities_note(self) -> str:
+        return ''
+
+    def _line_probabilities(self, binned: np.ndarray, columns, with_ids: bool) -> tuple:
+        """``CatBoostClassifier.predict_proba`` (MultiClass: softmax of the raw values) of the CPU
+        kernel; on the CPU engine the ids come from the same raw values (:meth:`_predict_cpu`'s code)."""
+        raw, good = self._raw_cpu(binned, columns)
+        ids = self._winner_ids(raw, good) if with_ids else None
+        return _probabilities(raw, good, _PROB_SOFTMAX, self._class_ids.size), ids
 
     def probabilities(self, binned: np.ndarray, columns: np.ndarray) -> np.ndarray:
         """``(n, classes)`` ``CatBoostClassifier.predict_proba`` (float64); offline checks only."""
@@ -2864,6 +3325,10 @@ class HsiRegressor(_HsiPackageBase):
         from regression import encode
         return encode(values, valid, self.value_range)
 
+    @property
+    def line_probabilities_note(self) -> str:
+        return 'regression: one value per pixel, no classes'
+
     def predict(self, binned: np.ndarray, columns, runtime=None) -> np.ndarray:
         """Value codes (``uint8``, see ``regression.encode``) of every slit pixel of one frame."""
         return self.encode(*self.predict_values(binned, columns, runtime))
@@ -2999,6 +3464,10 @@ class SpeedTestClassifier(PushbroomLineClassifier):
         self.selected_bands = np.arange(0, dtype=np.intp)
         self.path = (f"speed-only model ({'all' if n_selected is None else n_selected} bands x {n_classes} classes, "
                      "no trained weights)")
+
+    @property
+    def line_probabilities_note(self) -> str:
+        return 'speed-only model: random weights, its classes mean nothing'
 
     def bind(self, wavelengths, n_columns: int, tolerance_nm: float = 0.5, resample: bool = True):
         n = n_columns if self._n_selected is None else self._n_selected

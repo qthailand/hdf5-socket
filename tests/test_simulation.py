@@ -1636,8 +1636,9 @@ def test_an_older_config_gets_background_warmup_limit_added_with_the_default(tmp
     raw = path.read_bytes()
     assert raw.count(b'\r\n') == raw.count(b'\n')                   # its line ends
     data = json.loads(raw)
-    assert list(data) == list(old) and list(data['processing']) == ['workers', 'numba_threads',
-                                                                    'background_warmup_limit']
+    assert list(data) == list(old) + ['spatial_filter'] and list(data['processing']) == [
+        'workers', 'numba_threads', 'background_warmup_limit']
+    assert data['spatial_filter'] == {'mode': 'off', 'size': 3}
     assert data['processing']['background_warmup_limit'] == 1
     assert {k: v for k, v in data['processing'].items() if k != 'background_warmup_limit'} == old['processing']
     assert data['camera'] == old['camera'] and data['display'] == old['display']

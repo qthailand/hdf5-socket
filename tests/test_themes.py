@@ -33,7 +33,8 @@ def test_theme_has_chart_tokens(theme):
 
 
 @pytest.mark.parametrize('module', ['gui.py', 'widgets/class_legend_widget.py', 'widgets/performance_panel.py',
-                                    'widgets/composition_widget.py', 'widgets/focus_panel.py'])
+                                    'widgets/composition_widget.py', 'widgets/focus_panel.py',
+                                    'widgets/spatial_filter_box.py'])
 def test_no_hard_coded_colours_in_widgets(module):
     source = (ROOT / module).read_text(encoding='utf-8')
     assert not re.findall(r'#[0-9A-Fa-f]{6}\b', source), "colours belong in themes/*.json"

@@ -96,5 +96,9 @@
     "frames": "auto",
     "avg_window": 20,
     "slit_offset": 453
+  },
+  "spatial_filter": {
+    "mode": "off",
+    "size": 3
   }
 }

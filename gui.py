@@ -62,6 +62,7 @@ from widgets.sensor_dialog import SensorDialog, SensorForm
 from widgets.spectrum_panel import SpectrumPanel, TrainingBand
 from widgets.icons import icon as fa_icon
 from widgets.side_tabs import SideTabs
+from widgets.spatial_filter_box import SpatialFilterBox
 from widgets.top_bar import CAMERA as CAMERA_ICON, SOURCE_FILE, TopBar
 from widgets.temperature_peek import RANGES as TEMPERATURE_RANGES, TemperaturePeek, reference_band, show_window
 
@@ -181,6 +182,8 @@ class PushbroomScannerMainWindow(QMainWindow):
         self.regression_panel.background_model_changed.connect(lambda _key: self._apply_background_model())
         self.class_background.changed.connect(lambda _key: self._apply_background_model())
         self.class_background.mask_changed.connect(self._on_class_object_mask_changed)
+        self.spatial_filter_box.set_choice(*self._pipeline.spatial_filter)
+        self.spatial_filter_box.changed.connect(self._on_spatial_filter_changed)
         self.regression_panel.auto_range_requested.connect(self._auto_display_range)
         self.regression_panel.threshold_changed.connect(self._on_threshold_changed)
         self.regression_panel.settings_requested.connect(
@@ -441,6 +444,11 @@ class PushbroomScannerMainWindow(QMainWindow):
             'model\'s background class (black, not counted as a material), or no class when it has none.\n'
             'Off: the model decides every pixel.', title='BACKGROUND CUT')
         self.class_legend_widget.add_section(self.class_background)
+        # Spatial filter of the class map: the chosen mode and window, kept in self.config (a
+        # pipeline restart builds the new pipeline from it); simulation.json is not written
+        flt = self.config.spatial_filter
+        self.spatial_filter_box = SpatialFilterBox(flt.mode, flt.size)
+        self.class_legend_widget.add_section(self.spatial_filter_box)
         self.model_selector = ModelSelector()
         self.class_legend_widget.add_section(self.model_selector)
         self.composition_widget = CompositionWidget()
@@ -2182,6 +2190,18 @@ class PushbroomScannerMainWindow(QMainWindow):
             self._pipeline.set_object_mask(None)
             self.class_background.set_mask(None)
 
+    def _on_spatial_filter_changed(self, mode: str, size: int) -> None:
+        """Spatial filter (Materials tab): applies from the next line, and is kept for a pipeline
+        restart (self.config). Refused: the box shows the settings that stay."""
+        previous = self._pipeline.spatial_filter
+        try:
+            self._pipeline.set_spatial_filter(mode, size)       # the same check as simulation.json's
+        except ValueError as exc:
+            logger.warning("Spatial filter not changed: %s", exc)
+            self.spatial_filter_box.set_choice(*previous)
+            return
+        self.config = replace(self.config, spatial_filter=replace(self.config.spatial_filter, mode=mode, size=size))
+
     #: Auto object mask: lines it waits for (if the spectrum history has fewer), at most this long (s)
     AUTO_MASK_LINES = 200
     AUTO_MASK_WAIT_S = 5.0
@@ -2398,6 +2418,7 @@ class PushbroomScannerMainWindow(QMainWindow):
             recent = s.counts - self._prev_counts
             self._prev_counts, self._prev_counted_lines = s.counts, s.counted_lines
             self.class_legend_widget.update_counts(recent, s.counts, s.counted_lines)
+            self.spatial_filter_box.show_snapshot(s)
         if charts_due and self.performance_panel.isVisible():
             with _nv.nvtx_range('gui_charts'):
                 self.performance_panel.update_snapshot(s)

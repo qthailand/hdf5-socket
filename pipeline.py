@@ -23,6 +23,10 @@ A pushbroom frame is one line of the belt, so no frame may vanish unnoticed::
   (GenICam), else the arrival time (see ``camera_source.CameraClock``).
 * Statistics: class pixel counts are accumulated per line in the aggregator, in line order,
   independently of how often the GUI draws.
+* Spatial filter (``spatial_filter``, :meth:`Pipeline.set_spatial_filter`): in the aggregator,
+  between the in-order release and the count, a k x k majority / soft vote of the class map; a
+  line is counted and drawn (k - 1) / 2 lines later, and each decision goes out with its true
+  line index to a line listener (:meth:`Pipeline.set_line_listener`, e.g. an ejector controller).
 
 Qt-free; the GUI and ``simulate.py`` only call :meth:`Pipeline.start`, :meth:`snapshot`,
 :meth:`reset_counts` and :meth:`stop`.
@@ -44,6 +48,8 @@ from modules.preprocessing import PreprocessingRuntime
 from modules.profiling import nvtx as _nv
 from regression import line_stats
 from sim_config import STEP_NAMES, apply_reflectance, geometry_model
+import spatial_filter
+from spatial_filter import LineDecision, SpatialLineFilter
 
 #: A raw pixel at or above this fraction of the camera's full scale counts as clipped. Below
 #: 1.0 on purpose: a camera that averages its hardware bin (POA) reports less than full scale
@@ -121,6 +127,38 @@ def cut_class(model) -> int:
             raise ValueError(f"{model.path} has a class {CUT_CLASS} and no background class: the cut-out "
                              "pixels would look like that class") from None
         return CUT_CLASS
+
+
+def filter_classes(classifier) -> tuple | None:
+    """``(class ids, fixed ids)`` of a classification model for the spatial filter
+    (``SpatialLineFilter.set_classes``): its class ids in the column order of its probabilities
+    (``_class_ids``, else ``classes_``), and the ids that keep their id and do not vote - its
+    background classes and the cut id of :func:`cut_class` when that is no class of its own (254,
+    invalid 255 and ids that are no class never vote anyway). ``None``: no class ids (a regression
+    model, a stand-in without classes)."""
+    if getattr(classifier, 'task', 'classification') == 'regression':
+        return None
+    class_ids = getattr(classifier, '_class_ids', None)
+    if class_ids is None:
+        class_ids = getattr(classifier, 'classes_', None)
+    if class_ids is None:
+        return None
+    class_ids = np.asarray(class_ids).ravel()
+    if not class_ids.size or class_ids.min() < 0 or class_ids.max() > 255:
+        return None
+    from inference_engine import background_class_ids
+    fixed = []
+    try:
+        fixed = [int(c) for c in background_class_ids(classifier)]
+    except ValueError:
+        pass
+    try:
+        cut = cut_class(classifier)
+    except ValueError:                           # a class 254 and no background: the host path says so
+        cut = None
+    if cut is not None and cut not in class_ids:
+        fixed.append(cut)
+    return class_ids.astype(np.uint8), tuple(fixed)
 
 
 def input_mean(x: np.ndarray, columns) -> np.ndarray:
@@ -221,6 +259,9 @@ class _Job:
     partner: '_Job | None' = None  # the next line, binned with this one (spatial_bin 2); None: alone
     t_start: float = 0.0  # perf_counter time a worker took the line (queue wait ends)
     t_end: float = 0.0    # perf_counter time the worker handed the result on (processing ends)
+    t_ordered: float = 0.0  # perf_counter time the aggregator took it in line order (latency_ms ends)
+    t_emit: float = 0.0     # perf_counter time the spatial filter released it (decision ready)
+    soft: bool = False      # the worker computes class probabilities for the soft spatial filter
 
 
 #: put in the workers' queue to wake a waiting worker: a pending model is to be warmed up
@@ -290,6 +331,18 @@ class Snapshot:
     # queue, in-order release, aggregator)
     latency_parts_ms: dict | None = None
     backlog: int = 0                 # results finished by the workers but not counted yet
+    # spatial filter of the class map (spatial_filter.py, set_spatial_filter); latency_ms stays
+    # sensor -> ordered, the filter's wait is latency_parts_ms['filter'] (present while it is on)
+    filter_mode: str = 'off'         # as set: off | majority | soft
+    filter_size: int = 3             # window side k as set
+    filter_effective_mode: str = 'off'   # what runs: 'off' also for a regression model or one without object classes
+    filter_note: str = ''            # why it differs from filter_mode (e.g. why soft runs as majority)
+    filter_delay_lines: int = 0      # lines each decision waits for the window: (k - 1) // 2, 0 when off
+    filter_delay_ms: float = 0.0     # filter_delay_lines at the line rate (file 'max': the mean line period)
+    filter_delay_mm: float = 0.0     # belt travel during that delay (0: belt speed or line rate unknown)
+    filter_wait_p99_ms: float = 0.0  # measured: ordered -> released by the filter
+    decision_latency_p99_ms: float = 0.0   # sensor -> filtered decision (= latency_ms when off)
+    filter_held: int = 0             # lines in the filter waiting for their window
 
 
 class _LineDone(NamedTuple):
@@ -306,6 +359,7 @@ class _LineDone(NamedTuple):
     clips: list
     bin_ms: float
     predict_ms: float
+    probs: np.ndarray | None = None  # (pixels, K) class probabilities (soft spatial filter), else None
 
 
 class _DeviceSpec(NamedTuple):
@@ -570,7 +624,32 @@ class Pipeline:
         self._latency = np.zeros(_LATENCY_WINDOW, np.float32)
         self._latency_n = 0
         self._latency_parts = np.zeros((_LATENCY_WINDOW, 4), np.float32)   # see Snapshot.latency_parts_ms
+        # same window: the spatial filter's wait (ordered -> released) and sensor -> released; apart
+        # from _latency_parts, whose four parts add up to latency_ms (sensor -> ordered)
+        self._filter_wait = np.zeros(_LATENCY_WINDOW, np.float32)
+        self._decision_latency = np.zeros(_LATENCY_WINDOW, np.float32)
         self._backlog = 0
+        # Spatial filter (simulation.json spatial_filter, set_spatial_filter): (mode, size, settings
+        # generation), replaced as a whole; the workers read it once per job (soft: probabilities),
+        # the aggregator at each ordered line. The filter itself (_flt) is the aggregator's alone.
+        flt_cfg = getattr(config, 'spatial_filter', None)
+        mode, size = SpatialLineFilter.check(getattr(flt_cfg, 'mode', 'off'), getattr(flt_cfg, 'size', 3))
+        self._filter_cfg = (mode, size, 0)
+        self._flt = SpatialLineFilter()
+        self._flt_key = None                     # (model generation, source, cycle, settings generation)
+        self._flt_on = False                     # the filter runs on the current lines (else: pass-through)
+        self._emitted_line = -1                  # line of the newest released line (gap of the next one)
+        # what snapshot() reports: (effective mode, note, delay lines) - set at once by a new setting
+        # or model (_report_filter), by the aggregator for the lines it releases
+        self._filter_state = ('off', '', 0)
+        self._report_filter(classifier)
+        self._filter_held = 0
+        # _soft_for: (id(classifier), settings generation) -> (classifier, soft); a few entries, so a
+        # worker decides per job without building a filter plan (the classifier is kept: its id stays its own)
+        self._soft_cache: dict[tuple, tuple] = {}
+        self._filter_warmed = False              # spatial_filter.warm() ran (once, before the first line)
+        self._line_listener = None               # set_line_listener: fn(LineDecision) per released line
+        self._listener_failed = False            # its first exception is logged, the rest not
         self._stride = disp.canvas_line_stride
         self._canvas = np.zeros((self._slit, disp.canvas_width), np.uint8)
         # Same ring, same columns: what the model saw (before classification), for the raw zone.
@@ -605,6 +684,7 @@ class Pipeline:
         self._waiting: _Job | None = None
         self._line_period = 0.0                  # s between handed-over lines (mean), for the idle flush
         self._last_queued = 0.0
+        self._queued_until = 0                   # delivered lines (seq) handed to the workers so far
         self._canvas_col = 0
         self._canvas_filled = 0
         self._canvas_line = 0
@@ -950,6 +1030,8 @@ class Pipeline:
         self._warm_entry(model)
         self._prune_warm()
         generation, classifier, columns, _ = model
+        self._report_filter(classifier)          # the spatial filter it runs (also when stopped)
+        self._soft_cache = {}                    # it holds classifiers: let the dropped ones go
         bindings = self._bindings.pop(generation, None)
         for plan, src, plan_columns, binding in zip(self.plans, self.sources, columns,
                                                     bindings or [None] * len(self.plans)):
@@ -1167,6 +1249,125 @@ class Pipeline:
                 self._spatial_bin = n
                 self._invalidate_spectra_locked()           # the model input changes
         logger.info("Model input: %s", "2 x 2 pixel mean" if n == 2 else "every pixel")
+
+    @property
+    def spatial_filter(self) -> tuple[str, int]:
+        """``(mode, size)`` of the spatial filter as set (see :meth:`set_spatial_filter`)."""
+        mode, size, _ = self._filter_cfg
+        return mode, size
+
+    def set_spatial_filter(self, mode: str, size: int) -> None:
+        """Spatial post-filter of the class map while running (``simulation.json`` ``spatial_filter``):
+        ``mode`` 'off', 'majority' or 'soft', window ``size`` 3, 5 or 7 (``ValueError`` otherwise).
+
+        Applies from the next line in line order: the aggregator first releases the lines it holds
+        with the old settings, then starts the new window (and its delay of ``(size - 1) // 2``
+        lines). Soft needs the model's class probabilities: the workers compute them from the next
+        job on, on the CPU path; a model without them runs as majority (``Snapshot.filter_note``).
+        """
+        mode, size = SpatialLineFilter.check(mode, size)
+        with self._lock:
+            if (mode, size) == self._filter_cfg[:2]:
+                return
+            self._filter_cfg = (mode, size, self._filter_cfg[2] + 1)
+            # reported at once (the GUI shows the new setting while the lines still flow, and a
+            # stopped pipeline has no aggregator to do it); the aggregator switches the filter itself
+            self._report_filter(self._model[1])
+        logger.info("Spatial filter -> %s", 'off' if mode == 'off' else f"{mode} {size} x {size}")
+
+    def set_line_listener(self, listener) -> None:
+        """Call ``listener(LineDecision)`` for every classification line the aggregator releases, in
+        line order (``None``: no listener). It runs in the aggregator thread, outside the pipeline's
+        lock: it must be quick (queue the work, e.g. for an ejector controller). An exception it
+        raises is logged once and does not stop the line.
+
+        ``LineDecision.line`` is the true sensor line (lost lines included): an ejector schedules on
+        it plus its fixed camera-to-valve distance in lines, so the filter's delay only uses up part
+        of that time (``Snapshot.decision_latency_p99_ms``)."""
+        if listener is not None and not callable(listener):
+            raise TypeError(f"the line listener must be callable or None, not {type(listener).__name__}")
+        self._listener_failed = False
+        self._line_listener = listener
+
+    @staticmethod
+    def _filter_plan(classifier, mode: str, size: int) -> tuple:
+        """``(effective mode, note, (class ids, fixed ids) or None, delay lines)``: what the spatial
+        filter runs for ``classifier``'s lines with these settings."""
+        if mode == 'off':
+            return 'off', '', None, 0
+        if getattr(classifier, 'task', 'classification') == 'regression':
+            return 'off', 'regression model: its values are not filtered', None, 0
+        classes = filter_classes(classifier)
+        note = ''
+        effective = mode
+        if mode == 'soft':
+            failed = getattr(classifier, '_soft_unusable', None)
+            if failed:
+                effective = 'majority'
+                note = f"soft: the model's class probabilities failed ({failed})"
+            elif getattr(classifier, 'supports_line_probabilities', False):
+                note = 'soft: probabilities on the CPU path'
+            else:
+                effective = 'majority'
+                note = (str(getattr(classifier, 'line_probabilities_note', '') or '')
+                        or 'the model gives no class probabilities')
+        if classes is not None:
+            probe = SpatialLineFilter(effective, size)
+            probe.set_classes(*classes)
+            if probe.active:
+                return effective, note, classes, probe.delay_lines
+        return 'off', 'the model has no object classes to filter', None, 0
+
+    def _report_filter(self, classifier) -> None:
+        """What :meth:`snapshot` reports of the spatial filter (``filter_effective_mode``, ``_note``,
+        ``_delay_lines``): the plan of the current settings for ``classifier`` (the active model).
+        Call with ``_lock`` held (or before the start): a new setting or model is reported at once,
+        not only when the aggregator releases the next line with it."""
+        mode, size, _ = self._filter_cfg
+        effective, note, _, delay = self._filter_plan(classifier, mode, size)
+        self._filter_state = (effective, note, delay)
+
+    def _soft_failed(self, classifier, exc: BaseException) -> None:
+        """``classifier``'s class probabilities failed (warm-up or a live line): from now on soft runs
+        as majority for it (:meth:`_filter_plan`), and the snapshot says why."""
+        if getattr(classifier, '_soft_unusable', None):
+            return
+        try:
+            classifier._soft_unusable = f"{type(exc).__name__}: {exc}"
+        except AttributeError:                                # a slotted object: soft stays as it was
+            return
+        with self._lock:
+            self._soft_cache = {}
+            self._report_filter(self._model[1] if self._model is not None else classifier)
+
+    #: entries of the _soft_for cache before it starts again (models in flight, pending, kept warm)
+    _SOFT_CACHE = 16
+
+    def _soft_for(self, classifier) -> bool:
+        """The workers compute class probabilities for ``classifier``'s lines: only when the filter
+        actually runs soft for it (:meth:`_filter_plan`) - a model without object classes, or with
+        no probabilities, runs off / majority and keeps the device path. Cached per (classifier,
+        settings generation), so a job pays one dict lookup."""
+        cfg = self._filter_cfg                               # one consistent (mode, size, generation)
+        key = (id(classifier), cfg[2])
+        hit = self._soft_cache.get(key)
+        if hit is not None and hit[0] is classifier:
+            return hit[1]
+        soft = cfg[0] == 'soft' and self._filter_plan(classifier, cfg[0], cfg[1])[0] == 'soft'
+        cache = self._soft_cache if len(self._soft_cache) < self._SOFT_CACHE else {}
+        cache[key] = (classifier, soft)
+        self._soft_cache = cache                             # replaced, never cleared under a reader
+        return soft
+
+    def _line_seconds(self) -> float:
+        """Seconds per camera line: the line rate (file playback setting, live measured rate), else
+        the mean period between handed-over lines (file playback at 'max'); 0 when unknown."""
+        return 1.0 / self._fps if self._fps > 0 else self._line_period
+
+    def _filter_idle_s(self) -> float:
+        """Held lines are released truncated after this long without a new result (the camera
+        paused): the same limit as the spatial bin's held line (:meth:`_flush_held`)."""
+        return min(self.FLUSH_MAX_S, max(self.FLUSH_MIN_S, self.FLUSH_PERIODS * self._line_seconds()))
 
     def start_calibration_capture(self, max_lines: int = 256) -> None:
         """Keep the newest ``max_lines`` binned lines *before* the reflectance step.
@@ -1433,10 +1634,21 @@ class Pipeline:
             latency = ({'p50': float(np.percentile(lat, 50)), 'p99': float(np.percentile(lat, 99)),
                         'max': float(lat.max())} if n else {'p50': 0.0, 'p99': 0.0, 'max': 0.0})
             parts = None
+            filter_wait_p99 = decision_p99 = 0.0
             if n:
                 q = np.percentile(self._latency_parts[:n], (50, 99), axis=0)
                 parts = {name: {'p50': float(q[0, i]), 'p99': float(q[1, i])}
                          for i, name in enumerate(('camera', 'queue', 'work', 'after'))}
+                wait = np.percentile(self._filter_wait[:n], (50, 99))
+                filter_wait_p99 = float(wait[1])
+                decision_p99 = float(np.percentile(self._decision_latency[:n], 99))
+                if self._filter_cfg[0] != 'off' or wait[1] > 0:     # the filter's own part, while it is on
+                    parts['filter'] = {'p50': float(wait[0]), 'p99': filter_wait_p99}
+            filter_mode, filter_size, _ = self._filter_cfg
+            effective, filter_note, delay_lines = self._filter_state
+            line_s = self._line_seconds()
+            belt = float(getattr(getattr(self.config, 'camera', None), 'belt_speed_m_s', 0.0) or 0.0)
+            delay_mm = delay_lines * belt * 1000.0 / self._fps if self._fps > 0 and belt > 0 else 0.0
             width = self._canvas.shape[1]
             n = self._canvas_filled if canvas_columns is None else min(self._canvas_filled, int(canvas_columns))
             # the newest n columns, oldest first (the canvas is a ring; copy only what is asked)
@@ -1494,7 +1706,12 @@ class Pipeline:
                 regression_engine=self.regression_engine_name, regression_engine_note=self._regression_engine_note(),
                 classifier_engine='' if regression else str(getattr(self.classifier, 'engine', '')),
                 classifier_engine_note='' if regression else str(getattr(self.classifier, 'engine_note', '')),
-                gpu_line=self._gpu_line_text())
+                gpu_line=self._gpu_line_text(),
+                filter_mode=filter_mode, filter_size=filter_size, filter_effective_mode=effective,
+                filter_note=filter_note, filter_delay_lines=delay_lines,
+                filter_delay_ms=delay_lines * line_s * 1000.0, filter_delay_mm=delay_mm,
+                filter_wait_p99_ms=filter_wait_p99, decision_latency_p99_ms=decision_p99,
+                filter_held=self._filter_held)
         return snap
 
     # --------------------------------------------------------------------------- camera ---
@@ -1785,8 +2002,8 @@ class Pipeline:
         held, self._waiting = self._waiting, None
         if self._spatial_bin != 2:
             if held is not None:
-                self._work.put(held)
-            self._work.put(job)
+                self._queue_job(held)
+            self._queue_job(job)
             return
         job.spatial_bin = 2
         if held is None:
@@ -1794,9 +2011,9 @@ class Pipeline:
         elif (job.line == held.line + 1 and job.seq == held.seq + 1 and job.source == held.source
               and job.cycle == held.cycle and job.model is held.model):
             held.partner = job
-            self._work.put(held)
+            self._queue_job(held)
         else:
-            self._work.put(held)                         # a lost line, another file or model between
+            self._queue_job(held)                        # a lost line, another file or model between
             self._waiting = job
 
     #: an idle camera: a waiting line goes alone after this many line periods (at least
@@ -1814,7 +2031,15 @@ class Pipeline:
             if time.perf_counter() - held.t_queued < limit:
                 return
         self._waiting = None
-        self._work.put(held)
+        self._queue_job(held)
+
+    def _queue_job(self, job: _Job) -> None:
+        """Put a job on the workers' queue and note the delivered lines handed over so far: the
+        spatial filter's idle flush tells a paused camera (every handed-over line is back in
+        order) from a worker still busy with one (:meth:`_aggregate_loop`)."""
+        last = job.partner.seq if job.partner is not None else job.seq
+        self._work.put(job)
+        self._queued_until = max(self._queued_until, last + 1)
 
     def _wait_slot(self):
         while not self._stop.is_set():
@@ -1872,11 +2097,15 @@ class Pipeline:
                     reg_generation = self._reg_generation
                     self._new_regression_runtime(k)
                     self._new_worker_runtime(k)
+                # soft spatial filter: class probabilities with the ids, on the host path only
+                job.soft = self._soft_for(classifier)
                 done = None
-                if runtime is not None and self._cal_ring is None:
+                if runtime is not None and self._cal_ring is None and not job.soft:
                     done = self._device_job(k, runtime, plan, on, lines, job, prof)
                 elif runtime is None:
                     self._declined = f"preprocessing backend {self.backend_name}, not CuPy"
+                elif job.soft:
+                    self._declined = 'soft spatial filter: class probabilities on the CPU path'
                 else:
                     self._declined = 'calibration capture open'
                 self._device_line[k] = done is not None
@@ -1891,8 +2120,11 @@ class Pipeline:
                         prof._record('spatial_bin', done.bin_ms / len(lines))
                     prof._record('predict', done.predict_ms / len(lines))
                 ids, values, valid, slit = done.ids, done.values, done.valid, done.slit
+                probs = done.probs
                 if job.spatial_bin == 2:                              # the block's class to its pixels
                     ids = np.repeat(ids, 2)[:slit]
+                    if probs is not None:
+                        probs = np.repeat(probs, 2, axis=0)[:slit]
                     if values is not None:
                         values, valid = np.repeat(values, 2)[:slit], np.repeat(valid, 2)[:slit]
                 reg = None
@@ -1909,7 +2141,7 @@ class Pipeline:
                     line_job.partner = None                          # the result travels per line
                     line_job.t_end = time.perf_counter()
                     self._free.put(line_job.slot)                    # buffer back to the camera
-                    self._results.put((line_job, ids, intensity, pre, spec, clipped, reg))
+                    self._results.put((line_job, ids, intensity, pre, spec, clipped, reg, probs))
                 _nv.pop(in_job)
         except Exception as exc:
             self._fail(f'worker-{k}', exc)
@@ -1941,7 +2173,7 @@ class Pipeline:
         x = bin_2x2(inputs) if job.spatial_bin == 2 else inputs[0]    # (ceil(slit / 2), bands)
         t1 = time.perf_counter()
         _, classifier, columns, background = job.model
-        values = valid = None
+        values = valid = probs = None
         in_model = _nv.push('model')
         if getattr(classifier, 'task', 'classification') == 'regression':
             values, valid = classifier.predict_values(x, columns[job.source], self._reg_runtimes[k])
@@ -1951,7 +2183,19 @@ class Pipeline:
                 values[~objects] = np.nan
             ids = classifier.encode(values, valid)
         else:
-            ids = classifier.predict(x, columns[job.source])
+            if job.soft and not getattr(classifier, '_soft_unusable', None):
+                # the ids are exactly predict's; the probabilities (classifier._class_ids order) feed
+                # the soft spatial filter; a pixel cut below keeps its row, but its fixed id never votes
+                try:
+                    ids, probs = classifier.line_probabilities(x, columns[job.source])
+                except Exception as exc:                  # noqa: BLE001 - the line still gets its ids
+                    logger.error("class probabilities of %s failed on a line: %s: %s; soft runs as "
+                                 "majority for this model", getattr(classifier, 'path', 'the model'),
+                                 type(exc).__name__, exc, exc_info=True)
+                    self._soft_failed(classifier, exc)
+                    ids, probs = classifier.predict(x, columns[job.source]), None
+            else:
+                ids = classifier.predict(x, columns[job.source])
             threshold = self.object_min_mean
             belt = None
             if threshold is not None:                  # too dark: the belt
@@ -1973,7 +2217,7 @@ class Pipeline:
         intensities = [binned.mean(axis=1, dtype=np.float32) if job.spatial_bin != 2
                        else np.repeat(x.mean(axis=1, dtype=np.float32), 2)[:slit] for binned in inputs]
         return _LineDone(ids, values, valid, slit, spec, intensities, pres, clips,
-                         (t1 - t0) * 1000.0, (t2 - t1) * 1000.0)
+                         (t1 - t0) * 1000.0, (t2 - t1) * 1000.0, probs)
 
     def _device_job(self, k: int, runtime, plan, on: dict, lines: list, job, prof, frames: list | None = None):
         """:meth:`_host_job` with the line kept on the GPU (gpu_line): the binned line stays on
@@ -2233,6 +2477,11 @@ class Pipeline:
     def _warm_up(self, k: int, runtime, prof) -> None:
         """Select the backend, JIT-compile binning and run the model on the path the lines take
         (:meth:`_warm_model`) before the clock starts."""
+        if k == 0 and not self._filter_warmed:
+            # the spatial filter's kernels (aggregator), once and before the camera starts: turning
+            # the filter on while running never compiles on a live line
+            self._filter_warmed = True
+            spatial_filter.warm()
         frame = np.zeros(self._buffers.shape[1:], self._buffers.dtype)
         for plan in self.plans:
             if plan.stage == 'raw':
@@ -2273,6 +2522,9 @@ class Pipeline:
         shape, dtype = self._buffers.shape[1:], self._buffers.dtype
         prof = StageProfiler()                                    # its times are no line's
         regression = getattr(model[1], 'task', 'classification') == 'regression'
+        # the soft spatial filter's host path (line_probabilities), whatever the setting now: soft
+        # can be chosen while running, and this model counts as warm for the worker from here on
+        probabilities = not regression and bool(getattr(model[1], 'supports_line_probabilities', False))
         try:
             if regression and self._reg_runtimes[k] is None:
                 self._new_regression_runtime(k)                   # in this thread (CUDA context)
@@ -2288,6 +2540,7 @@ class Pipeline:
                     frames.append(frames[0][::-1].copy())
                     lines.append(replace(job))
                 on = _effective(plan, self._steps)
+                # the device line also with soft on: a switch to majority / off takes it at once
                 if runtime is not None and self._cal_ring is None and plan.stage == 'raw':
                     # the first frame of a configuration runs the backend's checked host path:
                     # then the device line once more
@@ -2297,6 +2550,17 @@ class Pipeline:
                         self._host_job(k, runtime, plan, on, lines, job, prof, frames)
                 else:
                     self._host_job(k, runtime, plan, on, lines, job, prof, frames)
+                if probabilities:
+                    soft = [replace(line_job, soft=True) for line_job in lines]
+                    try:
+                        self._host_job(k, runtime, plan, on, soft, soft[0], prof, frames)
+                    except Exception as exc:                      # noqa: BLE001 - see below
+                        if self._soft_for(model[1]):              # the lines take it: a failed warm-up
+                            raise
+                        # not in use now: the model stays, and soft runs as majority for it
+                        logger.warning("worker-%d: class probabilities of %s failed their warm-up: %s: %s",
+                                       k, getattr(model[1], 'path', 'the model'), type(exc).__name__, exc)
+                        self._soft_failed(model[1], exc)
         except Exception as exc:                                  # noqa: BLE001 - returned to the caller
             logger.warning("worker-%d could not warm up %s: %s: %s", k, getattr(model[1], 'path', 'the model'),
                            type(exc).__name__, exc, exc_info=True)
@@ -2372,7 +2636,7 @@ class Pipeline:
     def _aggregate_loop(self) -> None:
         pending: dict[int, tuple] = {}
         next_seq = 0
-        last_line = -1
+        last_result = time.perf_counter()        # newest item from the workers (the idle flush)
         rate_t, rate_n = time.perf_counter(), 0
         profile_every = self.config.processing.profile_every_s
         stage_t = log_t = time.perf_counter()
@@ -2385,8 +2649,11 @@ class Pipeline:
                     time.sleep(0.01)
                     if not self._stop.is_set():
                         continue
+                # lines held by the spatial filter: wake up in time to release them when idle
+                timeout = min(0.25, self._filter_idle_s()) if self._filter_held else 0.25
                 try:
-                    item = self._results.get(timeout=0.25)
+                    item = self._results.get(timeout=timeout)
+                    last_result = time.perf_counter()
                 except queue.Empty:
                     item = False
                 if item is None:
@@ -2397,13 +2664,19 @@ class Pipeline:
                     _nv.mark('result_order', f"waiting for s{next_seq}: {len(pending)} results held")
                 ordering = _nv.push('result_order') if next_seq in pending else False
                 while next_seq in pending:
-                    job, ids, intensity, pre, spec, clipped, reg = pending.pop(next_seq)
+                    item = pending.pop(next_seq)
                     next_seq += 1
-                    with _nv.nvtx_range('result_output'):
-                        self._account(job, ids, job.line - last_line - 1, intensity, pre, spec, clipped, reg)
-                    last_line = job.line
-                    rate_n += 1
+                    item[0].t_ordered = time.perf_counter()          # latency_ms ends here
+                    rate_n += self._filter_line(item)                # -> _account, now or r lines later
                 _nv.pop(ordering)
+                # idle (the camera paused): nothing has come from the workers for the limit and
+                # nothing waits - not an aggregator slowed down by its own work or a slow listener
+                # (results wait in the queue), nor a slow worker (its line was handed over and has
+                # not come back in order: _queued_until); then the held lines go out truncated
+                if (self._filter_held and not pending and self._results.empty()
+                        and next_seq >= self._queued_until
+                        and time.perf_counter() - last_result >= self._filter_idle_s()):
+                    rate_n += self._filter_flush()
                 self._backlog = len(pending) + self._results.qsize()   # done by workers, not counted
 
                 now = time.perf_counter()
@@ -2440,16 +2713,24 @@ class Pipeline:
                     gpu, cpu = snap.device_lines - log_path[0], snap.host_lines - log_path[1]
                     log_path = (snap.device_lines, snap.host_lines)
                     why = f" ({snap.device_declined})" if cpu and snap.device_declined else ''
+                    # the spatial filter (its wait is the 'filter' part of the split): what runs, its
+                    # delay, sensor -> decision
+                    flt = (f" filter={snap.filter_effective_mode}/{snap.filter_size} delay={snap.filter_delay_lines} "
+                           f"lines ({snap.filter_delay_ms:.1f} ms) held={snap.filter_held} "
+                           f"decision p99={snap.decision_latency_p99_ms:.2f} ms" if snap.filter_mode != 'off' else '')
                     logger.info("[profile] backend=%s cam=%.0f/s proc=%.0f/s lost=%d buffers=%d/%d "
                                 "latency p50=%.2f p99=%.2f ms (clock %s; p50/p99 %s) backlog=%d "
-                                "rx=%.0f/s lost_camera=%d lines gpu=%d cpu=%d%s | %s",
+                                "rx=%.0f/s lost_camera=%d lines gpu=%d cpu=%d%s%s | %s",
                                 snap.backend, snap.camera_fps,
                                 snap.processed_fps, snap.lines_lost, snap.buffers_in_use, snap.buffer_frames,
                                 snap.latency_ms['p50'], snap.latency_ms['p99'], snap.line_clock, split,
-                                snap.backlog, snap.target_fps, snap.lines_lost_camera, gpu, cpu, why,
+                                snap.backlog, snap.target_fps, snap.lines_lost_camera, gpu, cpu, why, flt,
                                 '  '.join(f"{n}={t / c:.3f}ms" for n, (t, c) in log_acc.items() if c))
                     log_acc.clear()
                     log_t = now
+            # end of the stream, or stop(): the workers have drained the queue; the held lines are
+            # released before the trailing lost lines and the final state, so every line is counted
+            self._filter_flush()
             self._draw_trailing_lost()
         except Exception as exc:
             self._fail('aggregator', exc)
@@ -2458,13 +2739,84 @@ class Pipeline:
             if self._state in ('running', 'starting'):
                 self._state = 'stopped' if self._stop.is_set() else 'finished'
 
+    # ------------------------------------------------------------------- spatial filter ---
+    # Between the in-order release and _account (aggregator thread only): with the filter on, a
+    # line is counted and drawn - class ids, raw intensity, spectrum and all - when its window is
+    # complete, r = (k - 1) // 2 lines later; nothing unfiltered is ever drawn. Off: at once,
+    # with the worker's ids (as before the filter existed).
+
+    def _filter_line(self, item: tuple) -> int:
+        """Take one ordered result ``(job, ids, intensity, pre, spec, clipped, reg, probs)``;
+        returns the number of lines released (to :meth:`_account`) now.
+
+        A new model generation, file, playlist cycle or setting first releases the held lines with
+        the settings they came with (a window never mixes two models' classes, two recordings or
+        two settings), then starts a new window."""
+        job = item[0]
+        cfg = self._filter_cfg
+        key = (None if job.model is None else job.model[0], job.source, job.cycle, cfg[2])
+        released = 0
+        if key != self._flt_key:
+            released += self._filter_flush()
+            classifier = None if job.model is None else job.model[1]
+            effective, note, classes, delay = self._filter_plan(classifier, cfg[0], cfg[1])
+            self._flt.configure(effective, cfg[1])
+            if classes is not None:
+                self._flt.set_classes(*classes)
+            self._flt_on = self._flt.active
+            self._flt_key = key
+        if not self._flt_on:
+            return released + self._emit(item, item[1], False, 'off')
+        probs = item[7] if len(item) > 7 else None
+        for payload, ids, edge, mode in self._flt.push(job.line, item[1], probs, payload=item):
+            released += self._emit(payload, ids, edge, mode)
+        self._filter_held = self._flt.held
+        return released
+
+    def _filter_flush(self) -> int:
+        """Release every line the filter holds (truncated windows) and empty its ring; returns how many."""
+        if not self._flt_on:
+            return 0
+        released = 0
+        for payload, ids, edge, mode in self._flt.flush():
+            released += self._emit(payload, ids, edge, mode)
+        self._filter_held = 0
+        return released
+
+    def _emit(self, item: tuple, ids: np.ndarray, edge: bool, mode: str) -> int:
+        """Count and draw one released line (:meth:`_account`), then hand its decision to the line
+        listener. The gap of lost lines is taken against the line released before it."""
+        job, _, intensity, pre, spec, clipped, reg = item[:7]
+        # not filtered: decided when in order (no filter wait; decision latency = latency_ms)
+        job.t_emit = time.perf_counter() if self._flt_on else (job.t_ordered or time.perf_counter())
+        with _nv.nvtx_range('result_output'):
+            self._account(job, ids, job.line - self._emitted_line - 1, intensity, pre, spec, clipped, reg)
+        self._emitted_line = job.line
+        listener = self._line_listener
+        if listener is not None and reg is None:            # classification lines only
+            delay = self._flt.delay_lines if self._flt_on else 0
+            decision = LineDecision(
+                line=job.line, seq=job.seq, t_sensor=job.t_sensor, t_emit=job.t_emit, delay_lines=delay,
+                delay_ms=delay * self._line_seconds() * 1000.0, mode=mode, size=self._flt.size,
+                model_generation=None if job.model is None else job.model[0], edge=bool(edge),
+                ids=np.array(ids, dtype=np.uint8, copy=True))
+            try:
+                listener(decision)
+            except Exception:                                # noqa: BLE001 - the line goes on
+                if not self._listener_failed:
+                    self._listener_failed = True
+                    logger.exception("The line listener failed (logged once; it keeps being called)")
+        return 1
+
     def _account(self, job: _Job, ids: np.ndarray, gap: int, intensity: np.ndarray | None = None,
                  pre: np.ndarray | None = None, spec: np.ndarray | None = None,
                  clipped: np.ndarray | None = None, reg: tuple | None = None) -> None:
         """One line, in order. ``gap`` lines before it were lost to overrun. ``reg``: ``(values,
         line statistics)`` of a regression line (``None`` for classes)."""
         counts = np.bincount(ids, minlength=256)
-        t_done = time.perf_counter()
+        # latency ends when the line is in order (job.t_ordered), not when a spatial filter released
+        # it: its wait is a part of its own (latency_parts_ms['filter'], decision latency)
+        t_done = job.t_ordered or time.perf_counter()
         with self._lock:
             if job.model is not None and job.model[0] != self._drawn_generation:
                 # first line of another model: its class ids are new, so the history starts again
@@ -2527,6 +2879,9 @@ class Pipeline:
             parts[1] = (job.t_start - job.t_queued) * 1000.0 if job.t_start else 0.0
             parts[2] = (job.t_end - job.t_start) * 1000.0 if job.t_end else 0.0
             parts[3] = (t_done - job.t_end) * 1000.0 if job.t_end else 0.0   # results queue + order
+            t_emit = job.t_emit or t_done
+            self._filter_wait[i] = (t_emit - t_done) * 1000.0                # held by the spatial filter
+            self._decision_latency[i] = (t_emit - job.t_sensor) * 1000.0     # sensor -> decision
             if latency > _NVTX_SLOW_MS and _nv.enabled():
                 _nv.mark('result_output', f"latency {latency:.0f} ms l{job.line} s{job.seq}: camera "
                          f"{parts[0]:.0f} queue {parts[1]:.0f} work {parts[2]:.0f} after {parts[3]:.0f} ms")

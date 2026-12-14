@@ -39,6 +39,8 @@ from modules.dark import DarkFrameLibrary, DarkProcessor
 from modules.radiometric import check_factor_bands, load_factor_profile
 from modules.smile import SmileRuntime
 from modules.spectral_processing import LambdaBinner
+from spatial_filter import SpatialLineFilter
+from spatial_filter import MODES as SPATIAL_FILTER_MODES, SIZES as SPATIAL_FILTER_SIZES  # noqa: F401 (for the GUI)
 
 logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parent
@@ -231,6 +233,21 @@ CLASSIFIER_ENGINES = ('auto', 'cpu', 'cupy_cuda')
 
 
 @dataclass(frozen=True)
+class SpatialFilterConfig:
+    """Spatial post-filter of the class map (``spatial_filter.py``): the start value; the
+    Materials tab changes it while running (kept for a restart, not written back here).
+
+    Each object pixel takes the decision of the ``size x size`` window around it (``size`` slit
+    pixels x ``size`` camera lines); background, cut (254) and invalid (255) pixels keep their id
+    and do not vote. Every line is decided ``(size - 1) // 2`` camera lines later (the delay the
+    ejector schedules around). Classification models only: a regression model is never filtered.
+    """
+    mode: str = 'off'                    # off | majority (most frequent class) | soft (largest summed
+                                         # probability; models without probabilities: majority)
+    size: int = 3                        # 3 | 5 | 7: window side; delay (size - 1) // 2 lines
+
+
+@dataclass(frozen=True)
 class SimulationConfig:
     source: SourceConfig = field(default_factory=SourceConfig)
     camera: CameraConfig = field(default_factory=CameraConfig)
@@ -242,6 +259,7 @@ class SimulationConfig:
     optics: OpticsConfig = field(default_factory=OpticsConfig)
     live: LiveConfig = field(default_factory=LiveConfig)
     white_reference: WhiteReferenceConfig = field(default_factory=WhiteReferenceConfig)
+    spatial_filter: SpatialFilterConfig = field(default_factory=SpatialFilterConfig)
     base_dir: str = str(ROOT)            # folder relative paths resolve against
 
     def resolve(self, value: str | None) -> Path | None:
@@ -316,6 +334,8 @@ class SimulationConfig:
         limit = self.processing.background_warmup_limit
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
             raise ValueError(f"processing.background_warmup_limit must be a whole number >= 0, got {limit!r}")
+        # the pipeline's own check (strict: True and 3.0 are refused, "majority " is a typo)
+        SpatialLineFilter.check(self.spatial_filter.mode, self.spatial_filter.size)
         if self.display.canvas_line_stride < 1 or self.display.canvas_width < 16:
             raise ValueError("display.canvas_line_stride >= 1 and canvas_width >= 16")
         if not self.display.line_aspect > 0:
@@ -343,7 +363,8 @@ class SimulationConfig:
 _SECTION_CLASSES = {'source': SourceConfig, 'camera': CameraConfig, 'acquisition': AcquisitionConfig,
                     'corrections': CorrectionConfig, 'processing': ProcessingConfig,
                     'display': DisplayConfig, 'model': ModelConfig, 'optics': OpticsConfig,
-                    'live': LiveConfig, 'white_reference': WhiteReferenceConfig}
+                    'live': LiveConfig, 'white_reference': WhiteReferenceConfig,
+                    'spatial_filter': SpatialFilterConfig}
 
 
 def parse_set_overrides(items) -> dict:
@@ -371,7 +392,9 @@ def parse_set_overrides(items) -> dict:
 
 #: keys added since the first configurations: the program's own file (``load_config(...,
 #: add_missing_keys=True)``) gets one it lacks, with this default, so the operator sees and can edit it
-_ADDED_KEYS = {('processing', 'background_warmup_limit'): ProcessingConfig.background_warmup_limit}
+_ADDED_KEYS = {('processing', 'background_warmup_limit'): ProcessingConfig.background_warmup_limit,
+               ('spatial_filter', 'mode'): SpatialFilterConfig.mode,      # a new section: created
+               ('spatial_filter', 'size'): SpatialFilterConfig.size}      # at the end of the file
 
 
 def _add_missing_keys(path: Path, data: dict) -> None:

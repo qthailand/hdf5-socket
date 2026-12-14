@@ -463,7 +463,10 @@ gives the same weights).
   with its own `PreprocessingRuntime` (CUDA context per thread). Kernels are warmed up
   before the clock starts.
 * **Aggregator**: restores line order and accumulates class pixel counts for **every** line;
-  latency = sensor time → line counted (p50/p99/max).
+  latency = sensor time → line in order (p50/p99/max; the spatial filter's wait is reported
+  separately).
+* **Spatial filter** (`spatial_filter`, off by default): in the aggregator, after the order
+  is restored; delays each line by `(k − 1) / 2` lines (see *Spatial filter*).
 * **GUI** pulls a snapshot at `display.gui_hz`; "real-time" share = all lines since the
   previous refresh. `canvas_line_stride` only thins the drawing.
 
@@ -480,6 +483,125 @@ The cubic Smile remap (1–2 ms/frame on CPU) limits the full chain. Above ~1000
 Smile, use the CuPy backend on an NVIDIA GPU (see below). The development PC has no NVIDIA GPU
 (Intel UHD 770 only), so the GPU paths are so far checked only by the emulated tests copied
 from hsi.
+
+## Spatial filter (`spatial_filter`)
+
+A pixel model decides every pixel on its own, so noise shows as single wrong pixels inside an
+object (a few kratom pixels called plastic). The spatial filter (`spatial_filter.py`) replaces
+each object pixel's class with the decision of the `k × k` window around it: `k` slit pixels ×
+`k` camera lines. It runs in the aggregator, after line order is restored, on classification
+models only.
+
+```json
+"spatial_filter": {"mode": "off", "size": 3}
+```
+
+| `mode` | Decision of the window |
+|---|---|
+| `off` | none: every pixel as the model gives it (default; runs and E2E references unchanged) |
+| `majority` | the most frequent object class (class ids only; every classification model). Tie: the centre pixel's own class if it is among the most frequent, else the lowest class index |
+| `soft` | the class with the largest **summed probability** of the object pixels (needs the model's per-pixel probabilities; a model without them runs as `majority`) |
+
+`size` is 3, 5 or 7; nothing else is accepted (not `4`, `true`, `3.0` or `null`: the start
+refuses the file and names the allowed values). An older `simulation.json` gets the section
+written at its end with `off` / `3` the first time `gui.py` or `simulate.py` starts with it;
+`--set spatial_filter.mode=soft --set spatial_filter.size=5` overrides it for one run.
+
+**Which pixels vote.** Pixels with the model's background class ids, the object-mask cut id
+(254, when the model has no background class), invalid pixels (255) and any id that is not a
+class of the model keep their id and do not vote. An object therefore neither grows into the
+belt nor erodes: its pixel count stays, only the material inside it is smoothed. Window edges
+are truncated, not padded: only pixels that exist vote (slit ends, the first lines, lost lines,
+a new file or loop, a model switch, a change of the settings, an idle release).
+
+**Delay.** The window needs the `r = (k − 1) / 2` lines after the centre one, so line `n` is
+decided when line `n + r` arrives: 1 / 2 / 3 camera lines for k = 3 / 5 / 7 (at 250 lines/s
+4 / 8 / 12 ms; at 0.4 m/s that is 1.6 mm of belt per line). The belt map, the RAW zone and the
+counts lag by those lines; nothing unfiltered is drawn or counted. The held lines are decided
+with the lines present (truncated) and released
+
+* at the end of the stream and at stop (before the final counts: every line is counted once);
+* when the next line in order belongs to another model, file or playlist loop, or comes after
+  a change of the settings (a window never mixes two of them; the held lines keep the settings
+  they came with);
+* when no result has come from the workers for `clamp(2.5 × T, 0.05 s, 2 s)` and every line
+  handed to them is back in order (a paused camera, a slow file; a slow worker or a slow line
+  listener is no pause), `T` = the line period (1 / the line rate; at file playback `max` the mean period
+  between lines): the same limit as the 2 × 2 bin's waiting line.
+
+The filter's window kernels (numba) are compiled once in the warm-up before the camera starts,
+also while the filter is off, so switching it on while running never compiles on a live line.
+
+**Ejector.** This project has no ejector. The pipeline publishes each decision with the line it
+belongs to; the ejector controller compensates by scheduling on the line, not on the time the
+decision arrives: valve time = time of sensor line `line` + the fixed camera-to-valve distance
+in lines. The filter then only uses part of the timing budget: the distance must cover the
+decision latency, `distance_lines / line rate > decision_latency_p99` (which already includes
+`r` lines), with margin for the valve's own reaction.
+
+**Outward (headless).**
+
+* `Pipeline.set_spatial_filter(mode, size)` (applied from the next ordered line: the held
+  lines are decided with the old settings first; `ValueError` on any other value) and
+  `Pipeline.spatial_filter` → `(mode, size)`.
+* `Pipeline.set_line_listener(fn)` (`None` to remove): `fn(LineDecision)` is called for every
+  classification line, in line order, from the aggregator thread and outside the pipeline's
+  lock. `LineDecision` carries `line` (true sensor line index, lost lines included: schedule on
+  this), `seq`, `t_sensor`, `t_emit`, `delay_lines`, `delay_ms`, `mode` (used for this line),
+  `size`, `model_generation`, `edge` (the window missed lines) and `ids` (the filtered class
+  ids, a copy). The listener must return quickly and queue its own work: it runs in the line
+  path. An exception it raises is logged once and does not stop the line.
+* `Snapshot`: `filter_mode`, `filter_size` (as set), `filter_effective_mode` (what runs: `off`
+  for a regression model or a model without object classes, `majority` when soft has no
+  probabilities), `filter_note` (why), `filter_delay_lines`, `filter_delay_ms` (at the line
+  rate; at file playback `max` the mean line period), `filter_delay_mm` (0 when the belt speed
+  or the line rate is unknown), `filter_wait_p99_ms` (measured: line in order → released by the
+  filter), `decision_latency_p99_ms` (sensor → filtered decision; = the latency p99 while the
+  filter is off) and `filter_held` (lines waiting for their window now).
+  `latency_ms` stays sensor → line in order, without the filter's wait, so the buffer warning
+  of the latency tile is not misled (the held lines hold no camera buffer). While the filter is
+  set, `latency_parts_ms` has a `filter` part (p50 / p99 of that wait); it is not one of the
+  four parts (`camera`, `queue`, `work`, `after`) that add up to `latency_ms`.
+* `simulate.py` prints the filter in its per-second line and writes a `spatial_filter` block
+  in its report (as set and as run, the delay in lines / ms / mm, `filter_wait_p99_ms`,
+  `decision_latency_p99_ms`).
+
+**GUI.** The **Materials** tab has a *Spatial filter* section of one-click buttons: **Off /
+Majority / Soft** and the window **3×3 / 5×5 / 7×7** (disabled while Off). The line below them
+shows what runs: the delay (lines · ms · mm), the note when soft runs as majority, or *Not
+applied* and why (a regression model); its tooltip gives the decision latency p99 and the lines
+held. A click applies at once and is kept when the pipeline restarts (Start, new sensor
+settings); it is not written to `simulation.json` (set the start value there). While the filter
+is on, the **Diagnostics** performance panel writes the decision latency p99 and the filter wait
+p99 below its latency chart.
+
+**Soft needs probabilities.** Per-pixel probabilities (columns in the model's class order) come
+from: joblib linear models trained with `log_loss` (one-vs-rest sigmoid of the scores divided
+by `temperature`, normalised) or `modified_huber`; HSI MLOps packages: MLC (the Gaussian
+posterior of the full scores, `_mlc_posterior`), SGD with `log_loss` or `modified_huber`,
+PLS-DA (softmax of the responses), MLP (softmax), XGBoost (softmax of the margins) and CatBoost
+(softmax of the raw scores). SGD with any other loss (hinge, squared hinge, perceptron, ...),
+SVM (libsvm's Platt probabilities can disagree with its vote), the speed-test model and
+regression models have none (`supports_line_probabilities` / `line_probabilities_note` in
+`inference_engine.py`): soft runs as majority (regression: not filtered) and `filter_note`
+says why.
+
+With soft on, a job takes the **host path**: the GPU device line is declined
+(`device_declined`: *soft spatial filter: class probabilities on the CPU path*), the
+preprocessing backend's output is downloaded and the remaining steps run on the CPU, and the
+probabilities are computed on the CPU (numba, no GIL). The class ids still come from the model's
+own engine (CuPy on the GPU when its engine is `cupy_cuda`, the line uploaded again; on the CPU
+engine some models take them from the same scores). With soft set at the start, the warm-up
+runs the probabilities too. Check the headroom on the performance panel before using soft at
+full line rate. Majority works on the class ids and keeps the device line and any engine.
+
+**What it gains.** Measured offline on the labelled cubes of `C:\Datacubes\Kratom_231169`
+(`report_spatial_filters_2026-12-11.png`): **+0.9 to +2.3 points** of balanced accuracy for the
+good models, soft 5 – 7 best, majority 5 – 7 close behind. The choice of model matters far more
+(CatBoost 94 % vs MLP_SG 54 %). The model's errors are clustered, not single pixels, so a
+filter cannot fix a systematic error (for MLP_SG every filter made it worse), and the risk of
+erasing a small contaminant (1 – 20 px; none in that dataset) is still untested: test on such
+material before relying on it.
 
 ## Same algorithms as hsi
 
@@ -831,7 +953,7 @@ The **Diagnostics** workspace measures speed and efficiency of the pipeline
 |---|---|
 | **Time per line** (ms per line per worker) | Dark, Hot pixel, Flip + Smile, Binning, Model, Total — bars for *Now* (last 0.5 s), *Avg* of every backend that ran since Reset (CPU vs CuPy side by side after a switch) and *Peak*. Red dashed line = **budget** = workers × 1000 / line rate: a Total beyond it cannot keep up. |
 | **Throughput** (lines/s) | Target, Camera, Processed, Capacity (est.) = workers × 1000 / Total. The estimate is optimistic on CPU (workers share cores); the real maximum: `simulate.py --fps 0 --overrun block`. |
-| **Latency** (ms) | Queue wait (time in the buffers before a worker took the line), p50 / p99 / max from sensor time to line counted. A growing queue wait = the chain falls behind. |
+| **Latency** (ms) | Queue wait (time in the buffers before a worker took the line), p50 / p99 / max from sensor time to line in order. A growing queue wait = the chain falls behind. While the spatial filter is on, the decision latency p99 (sensor → filtered decision) and the filter wait p99 are written below the chart: that wait holds no camera buffer, so it is not in the latency. |
 | KPIs | Utilisation = processed / capacity, Headroom = capacity / target (< 1 red, < 1.3 orange), Lost lines, Latency p99. |
 
 **Reset** restarts averages and peaks (do it after changing backend, workers or corrections).
@@ -942,4 +1064,11 @@ checks reading without `hsi_lab_core`, the classes against a float64 reference, 
 training bands, dead pixels, refusals and that a package's pickle runs no code; `test_live_camera.py` runs the live camera source
 against a fake camera backend (no hardware: configuration, calibration from the camera's
 values, frame-id gaps and overruns, timestamps, stop/close); `test_themes.py` checks the themes;
-`test_focus.py` the focus score and the focus card.
+`test_focus.py` the focus score and the focus card. The spatial filter: `test_spatial_filter.py`
+the streaming filter against a whole-map NumPy reference (and its warm-up);
+`test_spatial_filter_config.py` its `simulation.json` section (values, refusals, the section
+added to an older file, `--set`); `test_spatial_filter_pipeline.py` the filter in the pipeline
+(the canvas equals the reference, every line counted once, the line listener, `off` unchanged);
+`test_spatial_filter_gui.py` the Materials tab controls; `test_line_probabilities.py` every
+model's `line_probabilities` (ids exactly `predict`'s, rows summing to 1, which models have
+none).

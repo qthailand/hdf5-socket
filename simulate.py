@@ -73,6 +73,30 @@ def result_summary(classifier, s, hidden_classes=()) -> dict:
     return out
 
 
+def filter_report(s, belt_speed_m_s: float, fps: float) -> dict:
+    """The spatial filter of snapshot ``s``: as set and as it runs, the delay of every decision in
+    lines, ms and mm of belt (at ``fps`` lines/s: the final report's rate; ``None`` when unknown),
+    and sensor -> decision p99 - what an ejector's camera-to-valve distance must exceed."""
+    delay = int(getattr(s, 'filter_delay_lines', 0))
+    mm = delay * belt_speed_m_s * 1000.0 / fps if fps and belt_speed_m_s else None
+    ms = delay * 1000.0 / fps if fps else getattr(s, 'filter_delay_ms', 0.0)
+    return {'mode': getattr(s, 'filter_mode', 'off'), 'size': int(getattr(s, 'filter_size', 3)),
+            'effective_mode': getattr(s, 'filter_effective_mode', 'off'), 'note': getattr(s, 'filter_note', ''),
+            'delay_lines': delay, 'delay_ms': round(float(ms), 3),
+            'delay_mm': None if mm is None else round(mm, 3),
+            'filter_wait_p99_ms': round(float(getattr(s, 'filter_wait_p99_ms', 0.0)), 3),
+            'decision_latency_p99_ms': round(float(getattr(s, 'decision_latency_p99_ms', 0.0)), 3)}
+
+
+def _filter_text(s) -> str:
+    """The spatial filter in the per-second line ('' while it is off)."""
+    if getattr(s, 'filter_mode', 'off') == 'off':
+        return ''
+    ran = s.filter_effective_mode if s.filter_effective_mode == s.filter_mode else f"{s.filter_mode}->{s.filter_effective_mode}"
+    return (f"  filter {ran} {s.filter_size}x{s.filter_size} delay {s.filter_delay_lines} lines "
+            f"{s.filter_delay_ms:.1f} ms {s.filter_delay_mm:.1f} mm  decision p99 {s.decision_latency_p99_ms:.2f} ms")
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--config', default=None, help='simulation.json (default: beside this script)')
@@ -147,7 +171,7 @@ def main(argv=None) -> int:
             print(f"[{s.elapsed_s:6.1f}s] {s.state:<8} cam {s.camera_fps:7.1f}/s  proc {s.processed_fps:7.1f}/s  "
                   f"lines {s.lines_processed:>8}  lost {s.lines_lost:>6}{live}  buf {s.buffers_in_use:>3}/{s.buffer_frames}  "
                   f"lat p50 {s.latency_ms['p50']:6.2f} p99 {s.latency_ms['p99']:6.2f} ms  {s.backend}"
-                  f"{' (' + s.backend_note + ')' if s.backend_note else ''}",
+                  f"{' (' + s.backend_note + ')' if s.backend_note else ''}{_filter_text(s)}",
                   file=sys.stderr if args.json else sys.stdout, flush=True)
             if s.state in ('finished', 'error'):
                 break
@@ -181,6 +205,9 @@ def main(argv=None) -> int:
         report['mm_per_line'] = round(config.camera.belt_speed_m_s * 1000.0 / rate, 3) if rate else None
         report.pop('schedule_slips')
         report.update(lines_lost_camera=s.lines_lost_camera, grab_timeouts=s.grab_timeouts, line_clock=s.line_clock)
+    else:
+        rate = s.target_fps
+    report['spatial_filter'] = filter_report(s, config.camera.belt_speed_m_s, rate)
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:

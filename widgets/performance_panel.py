@@ -10,8 +10,11 @@ answers three questions while the simulation runs:
   **budget**: ``workers × 1000 / line rate``; a total above it means the chain cannot keep up.
 * **Throughput** (lines/s): target, camera, processed and the **capacity** the measured
   stage times allow (``workers × 1000 / total``).
-* **Latency** (ms, sensor time → line counted): queue wait (time a line sat in the buffers
-  before a worker took it), p50, p99, max. Queue wait growing = the chain falls behind.
+* **Latency** (ms, sensor time → line in order): queue wait (time a line sat in the buffers
+  before a worker took it), p50, p99, max. Queue wait growing = the chain falls behind. A line
+  held by the spatial filter for its window holds no camera buffer, so that wait is not in it:
+  while the filter is on, the decision latency (sensor → filtered decision) and the filter's
+  wait are written below the chart (their p99).
 
 Colours are theme tokens (``chart_*`` in ``themes/<name>.json``); nothing is hard-coded here.
 """
@@ -413,7 +416,8 @@ class ThroughputStrip(QWidget):
                                                    "simulate.py --fps 0 --overrun block")
         self.lost = KpiCard("Lost lines", "Lines the camera exposed with no free buffer (overrun)")
         self.latency = KpiCard("Latency p50 / p99",
-                               f"Sensor time to line counted, ms. Amber above {self.LATENCY_WARN_MS:g} ms p99 or "
+                               "Sensor time to line in order, ms (without the spatial filter's wait). "
+                               f"Amber above {self.LATENCY_WARN_MS:g} ms p99 or "
                                f"{self.BUFFER_WARN:.0%} of the camera buffers, red above {self.LATENCY_ERROR_MS:g} ms "
                                f"or {self.BUFFER_ERROR:.0%} (then lines are about to be lost)")
         for card in (self.camera, self.processed, self.capacity, self.lost, self.latency):
@@ -493,9 +497,21 @@ class PerformancePanel(QWidget):
         self.rate_chart.setToolTip("Capacity (est.) = workers × 1000 / measured total ms per line.\n"
                                    "Optimistic on CPU: workers share cores, so it does not scale linearly;\n"
                                    "measure the real maximum with: simulate.py --fps 0 --overrun block")
-        self.latency_chart = HBarChart("Latency", "ms, sensor → counted")
+        self.latency_chart = HBarChart("Latency", "ms, sensor → in order")
+        self.latency_chart.setToolTip("Sensor time to line in order: what the camera buffers wait for.\n"
+                                      "The spatial filter's wait for its window comes after (no buffer held):\n"
+                                      "shown below the chart while the filter is on.")
+        # spatial filter on: sensor -> filtered decision and the filter's own wait (p99), as text
+        self.filter_latency = QLabel("")
+        self.filter_latency.setObjectName("fieldLabel")
+        self.filter_latency.setWordWrap(True)
+        self.filter_latency.setToolTip("Decision: sensor time to the filtered class decision (in order + the "
+                                       "filter's wait).\nAn ejector's camera-to-valve distance must cover it.\n"
+                                       "Filter wait: time a line waited for the (k - 1) / 2 lines after it.")
+        self.filter_latency.hide()
         for chart in (self.stage_chart, self.rate_chart, self.latency_chart):
             charts.addWidget(chart)
+        charts.insertWidget(charts.indexOf(self.latency_chart) + 1, self.filter_latency)
         from widgets.profiling_box import ProfilingBox
         self.profiling = ProfilingBox()               # NVTX / Nsight Systems, below the charts
         charts.addWidget(self.profiling)
@@ -506,6 +522,17 @@ class PerformancePanel(QWidget):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setWidget(body)
         outer.addWidget(scroll, stretch=1)
+
+    @staticmethod
+    def filter_latency_text(s) -> str:
+        """The spatial filter's latency line of snapshot ``s`` ('' while the filter is off, or for a
+        snapshot without the filter's fields). ``latency_ms`` (the chart, the buffer warning) ends
+        when the line is in order; the decision an ejector acts on comes after the filter's wait."""
+        if getattr(s, 'filter_mode', 'off') == 'off':
+            return ''
+        decision = float(getattr(s, 'decision_latency_p99_ms', 0.0) or 0.0)
+        wait = float(getattr(s, 'filter_wait_p99_ms', 0.0) or 0.0)
+        return f"Spatial filter · decision p99 {_fmt(decision)} ms · filter wait p99 {_fmt(wait)} ms"
 
     @staticmethod
     def _merge(stages: dict) -> dict:
@@ -562,7 +589,9 @@ class PerformancePanel(QWidget):
             self.latency_chart.set_data(['Queue wait', 'p50', 'p99', 'max'],
                                         [('ms', self._NOW, [now.get('queue'), lat['p50'], lat['p99'], lat['max']])])
         clock = getattr(s, 'line_clock', '')
-        self.latency_chart.unit = (f"ms, sensor → counted · clock {clock}" if clock else "ms, sensor → counted")
+        self.latency_chart.unit = (f"ms, sensor → in order · clock {clock}" if clock else "ms, sensor → in order")
+        self.filter_latency.setText(self.filter_latency_text(s))
+        self.filter_latency.setVisible(bool(self.filter_latency.text()))
 
         if capacity and s.processed_fps:
             util = s.processed_fps / capacity
