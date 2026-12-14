@@ -361,7 +361,7 @@ def _regress_line(line, row_stride, columns, n_bands, weights, bias, snv, min_re
             valid &= m >= np.float32(min_mean)
         v = np.where(valid, y, np.nan).astype(np.float32)
         if clip_negative:
-            v = np.where(v < 0, np.float32(0.0), v)
+            v = np.where(v <= 0, np.float32(0.0), v)          # -0.0 too, like the kernel
     _h(values)[:], _h(means)[:], _h(valid_out)[:] = v, m, valid
 
 

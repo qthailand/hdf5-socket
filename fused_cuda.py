@@ -249,7 +249,7 @@ extern "C" __global__ void regress_line(
         bool valid = ok && isfinite(y);
         if (use_min_mean && !(m >= min_mean)) valid = false;     /* too dark: no object */
         float v = valid ? (float)y : nanf("");
-        if (clip_negative && v < 0.0f) v = 0.0f;                  /* NaN stays NaN */
+        if (clip_negative && v <= 0.0f) v = 0.0f;                 /* -0.0 too; NaN stays NaN */
         values[p] = v;
         means[p] = m;
         valid_out[p] = valid ? 1 : 0;

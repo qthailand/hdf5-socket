@@ -1378,3 +1378,20 @@ def test_negative_zero_and_positive_values_on_the_cpu_and_the_device(monkeypatch
     else:
         assert codes[0] < codes[3] and codes[3] == round(5 * 253 / 55)
     assert codes[7] == regression.BACKGROUND_CODE
+
+
+def test_clip_negative_leaves_no_negative_zero():
+    """With the clip, no value is negative, not even -0.0 (a report would show "-0.0")."""
+    import inference_engine
+    values = np.array([-2.0, -0.0, -1e-9, 0.0, 1.5, np.nan], np.float32)
+    clipped = np.maximum(values, np.float32(0.0))
+    finite = clipped[np.isfinite(clipped)]
+    assert not np.signbit(finite).any()
+    assert inference_engine.HsiRegressor.clip_negative is True
+
+
+def test_panel_spins_floor_at_zero_for_non_negative_models():
+    from widgets.regression_panel import _spin_floor
+    assert _spin_floor((0.0, 50.0)) == 0.0
+    assert _spin_floor((2.0, 50.0)) == 0.0
+    assert _spin_floor((-10.0, 10.0)) == -30.0

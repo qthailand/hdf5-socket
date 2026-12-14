@@ -1944,7 +1944,15 @@ class PushbroomScannerMainWindow(QMainWindow):
     # ------------------------------------------------------------------- regression display ---
 
     def _regression_display_range(self, model) -> tuple:
-        return self._display_ranges.get(str(model.path), tuple(model.target.display_range))
+        """The colour range of ``model``: the operator's, else the package's; never below 0 when the
+        model gives no negative value (``value_range`` from 0, e.g. ``regression_clip_negative``)."""
+        lo, hi = (float(v) for v in self._display_ranges.get(str(model.path), tuple(model.target.display_range)))
+        floor = float(model.value_range[0])
+        if floor >= 0.0 and lo < floor:
+            lo = floor
+            if hi <= lo:
+                hi = float(model.value_range[1])
+        return lo, hi
 
     _THRESHOLDS_KEY = "regression_thresholds"     # JSON: model path -> [enabled, lower, upper, map by range]
 

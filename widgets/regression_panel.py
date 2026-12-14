@@ -31,6 +31,14 @@ def _gradient(width: int, height: int = 1, cmap: str = DEFAULT_COLORMAP) -> QIma
     return image.copy()                     # owns its bytes
 
 
+
+def _spin_floor(value_range: tuple) -> float:
+    """Lowest value a range / limit spin box takes: 0 when the model gives no negative value
+    (``value_range`` starts at 0 or above, e.g. ``model.regression_clip_negative``), so that no
+    scale, limit or statistic of the panel is ever negative; else one span below the range."""
+    lo, hi = float(value_range[0]), float(value_range[1])
+    return 0.0 if lo >= 0.0 else lo - (hi - lo)
+
 class ColorBar(QWidget):
     """Horizontal colour scale of the belt map: the display range, its units, ticks. A click asks
     for the next colour map (``clicked``)."""
@@ -408,7 +416,7 @@ class ThresholdBox(QFrame):
             spin.blockSignals(True)
             spin.setSuffix(f" {units}" if units else '')
             spin.setDecimals(max(self.decimals, 1))
-            spin.setRange(float(value_range[0]) - span, float(value_range[1]) + span)
+            spin.setRange(_spin_floor(value_range), float(value_range[1]) + span)
             spin.setSingleStep(10 ** -max(self.decimals - 1, 0))
             spin.blockSignals(False)
 
@@ -760,7 +768,7 @@ class RegressionPanel(QWidget):
             spin.blockSignals(True)
             spin.setSuffix(units)
             spin.setDecimals(max(decimals, 1))
-            spin.setRange(self.value_range[0] - span, self.value_range[1] + span)
+            spin.setRange(_spin_floor(self.value_range), self.value_range[1] + span)
             spin.setSingleStep(10 ** -max(decimals - 1, 0))
             spin.blockSignals(False)
         self.set_display_range(*display_range)
