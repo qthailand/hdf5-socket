@@ -193,3 +193,50 @@ def test_gui_restores_the_box_when_the_pipeline_refuses(tmp_path, monkeypatch):
         assert seen == [('majority', 7), ('off', 3)]
     finally:
         assert window._pipeline.stop()
+
+
+def test_a_click_is_saved_in_the_config_file_and_the_next_start_opens_with_it(tmp_path, monkeypatch):
+    """The operator's choice is the start value next time: written into the window's config file
+    (other sections and keys, the file's line ends kept); a window without a config file (tests,
+    a benchmark run) writes nothing."""
+    import json
+    import gui
+    from sim_config import load_config
+    _app()
+    config, package, linear, cube = setup(tmp_path)
+    config = replace(config, spatial_filter=SpatialFilterConfig('off', 3)).validate()
+    path = tmp_path / 'simulation.json'
+    path.write_bytes(b'{\r\n  "processing": {\r\n    "workers": 2\r\n  },\r\n  "spatial_filter": {\r\n'
+                     b'    "mode": "off",\r\n    "size": 3\r\n  }\r\n}\r\n')
+    pipeline = build_pipeline(config)
+    monkeypatch.setattr(gui, 'build_pipeline', lambda config: pipeline)
+    window = gui.PushbroomScannerMainWindow(config, path)
+    window._gui_timer.stop()
+    try:
+        box = window.spatial_filter_box
+        box.mode_buttons['soft'].click()
+        box.size_buttons[5].click()
+        raw = path.read_bytes()
+        assert json.loads(raw) == {'processing': {'workers': 2}, 'spatial_filter': {'mode': 'soft', 'size': 5}}
+        assert raw.count(b'\r\n') == raw.count(b'\n')                     # the file's line ends
+        assert load_config(path).spatial_filter == SpatialFilterConfig('soft', 5)
+        monkeypatch.setattr(pipeline, 'set_spatial_filter',
+                            lambda mode, size: (_ for _ in ()).throw(ValueError('refused')))
+        box.size_buttons[7].click()                                      # refused: not saved
+        assert json.loads(path.read_bytes())['spatial_filter'] == {'mode': 'soft', 'size': 5}
+    finally:
+        assert window._pipeline.stop()
+
+
+def test_save_section_values_keeps_the_rest_and_reports_failures(tmp_path):
+    from sim_config import save_section_values
+    path = tmp_path / 'c.json'
+    path.write_text('{\n  "a": {"x": 1},\n  "spatial_filter": {"mode": "off", "size": 3, "extra": true}\n}\n')
+    assert save_section_values(path, 'spatial_filter', {'mode': 'majority', 'size': 7})
+    import json
+    assert json.loads(path.read_text()) == {'a': {'x': 1},
+                                            'spatial_filter': {'mode': 'majority', 'size': 7, 'extra': True}}
+    broken = tmp_path / 'broken.json'
+    broken.write_text('{ not json')
+    assert not save_section_values(broken, 'spatial_filter', {'mode': 'soft'})
+    assert broken.read_text() == '{ not json'                               # left as it was

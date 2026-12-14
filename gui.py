@@ -43,7 +43,7 @@ from quick_model import LabelSet
 from regression import (BACKGROUND_CODE, COLORMAPS, canonical_colormap, colormap_name, colour_hex,
                         histogram_quantiles, objects as find_objects, summary as value_summary, threshold_lut, LiveWindow,
                         value_lut, verdict_colours)
-from sim_config import load_config, parse_set_overrides
+from sim_config import DEFAULT_CONFIG_PATH, load_config, parse_set_overrides, save_section_values
 from themes import apply_theme, make_panel, repolish, set_accent, use_dark_title_bar
 from utils import generate_tab10_lut
 from widgets.background_model_box import BackgroundModelBox
@@ -433,7 +433,8 @@ class PushbroomScannerMainWindow(QMainWindow):
             'Off: the model decides every pixel.', title='BACKGROUND CUT')
         self.class_legend_widget.add_section(self.class_background)
         # Spatial filter of the class map: the chosen mode and window, kept in self.config (a
-        # pipeline restart builds the new pipeline from it); simulation.json is not written
+        # pipeline restart builds the new pipeline from it) and saved in the config file, so the
+        # next start opens with it (_on_spatial_filter_changed)
         flt = self.config.spatial_filter
         self.spatial_filter_box = SpatialFilterBox(flt.mode, flt.size)
         self.class_legend_widget.add_section(self.spatial_filter_box)
@@ -2210,8 +2211,9 @@ class PushbroomScannerMainWindow(QMainWindow):
             self.class_background.set_mask(None)
 
     def _on_spatial_filter_changed(self, mode: str, size: int) -> None:
-        """Spatial filter (Materials tab): applies from the next line, and is kept for a pipeline
-        restart (self.config). Refused: the box shows the settings that stay."""
+        """Spatial filter (Materials tab): applies from the next line, is kept for a pipeline
+        restart (self.config) and is saved in the config file (the next start opens with it).
+        Refused: the box shows the settings that stay."""
         previous = self._pipeline.spatial_filter
         try:
             self._pipeline.set_spatial_filter(mode, size)       # the same check as simulation.json's
@@ -2220,6 +2222,8 @@ class PushbroomScannerMainWindow(QMainWindow):
             self.spatial_filter_box.set_choice(*previous)
             return
         self.config = replace(self.config, spatial_filter=replace(self.config.spatial_filter, mode=mode, size=size))
+        if self._config_path is not None:                        # the start value next time
+            save_section_values(self._config_path, 'spatial_filter', {'mode': mode, 'size': size})
 
     #: Auto object mask: lines it waits for (if the spectrum history has fewer), at most this long (s)
     AUTO_MASK_LINES = 200
@@ -3254,7 +3258,10 @@ def main() -> None:
         from modules.profiling.app_bench import AppBench
         bench = AppBench.prepare(args.bench, PushbroomScannerMainWindow)
     try:
-        window = PushbroomScannerMainWindow(config, Path(args.config).resolve() if args.config else None)
+        # the file the GUI saves an operator's choice into (spatial filter); a benchmark run's
+        # settings are a private copy: it saves nothing
+        config_file = None if bench is not None else Path(args.config or DEFAULT_CONFIG_PATH).resolve()
+        window = PushbroomScannerMainWindow(config, config_file)
     except Exception:
         sys.exit(1)
     use_dark_title_bar(window, bool(tokens.get('dark')))

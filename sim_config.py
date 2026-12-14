@@ -419,6 +419,29 @@ def _add_missing_keys(path: Path, data: dict) -> None:
         logger.warning("%s: could not add %s (%s); the default is used", path.name, ', '.join(added), exc)
 
 
+def save_section_values(path, section: str, values: dict) -> bool:
+    """Write ``values`` into ``section`` of the config file ``path`` (other sections and keys as
+    they are), in the file's layout (2-space JSON, its line ends): an operator's choice in the GUI
+    (the spatial filter) is the start value next time. False (logged) when the file cannot be
+    read as JSON or written; the running settings are not affected."""
+    path = Path(path)
+    try:
+        raw = path.read_bytes() if path.is_file() else b''
+        data = json.loads(raw.decode('utf-8-sig')) if raw.strip() else {}
+        if not isinstance(data, dict):
+            raise ValueError("the file is not a JSON object")
+        current = data.get(section)
+        data[section] = {**(current if isinstance(current, dict) else {}), **values}
+        newline = '\r\n' if b'\r\n' in raw else '\n'
+        with open(path, 'w', encoding='utf-8', newline=newline) as f:
+            f.write(json.dumps(data, indent=2, ensure_ascii=False) + '\n')
+    except (OSError, ValueError) as exc:
+        logger.warning("%s: could not save %s %s (%s)", path.name, section, values, exc)
+        return False
+    logger.info("%s: saved %s %s", path.name, section, values)
+    return True
+
+
 def load_config(path=None, explicit: dict | None = None, *, add_missing_keys: bool = False,
                 **overrides) -> SimulationConfig:
     """Read ``simulation.json``; unknown sections/keys are errors (typos must not pass silently).

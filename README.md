@@ -571,7 +571,7 @@ Majority / Soft** and the window **3×3 / 5×5 / 7×7** (disabled while Off). Th
 shows what runs: the delay (lines · ms · mm), the note when soft runs as majority, or *Not
 applied* and why (a regression model); its tooltip gives the decision latency p99 and the lines
 held. A click applies at once and is kept when the pipeline restarts (Start, new sensor
-settings); it is not written to `simulation.json` (set the start value there). While the filter
+settings); it is saved in `simulation.json` (the start value next time). While the filter
 is on, the **Diagnostics** performance panel writes the decision latency p99 and the filter wait
 p99 below its latency chart.
 
