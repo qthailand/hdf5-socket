@@ -41,7 +41,7 @@ from pipeline_overview import (calibration_files, describe, flatfield_state, inp
                                status_items)
 from quick_model import LabelSet
 from regression import (BACKGROUND_CODE, COLORMAPS, canonical_colormap, colormap_name, colour_hex,
-                        histogram_quantiles, objects as find_objects, summary as value_summary, threshold_lut,
+                        histogram_quantiles, objects as find_objects, summary as value_summary, threshold_lut, LiveWindow,
                         value_lut, verdict_colours)
 from sim_config import load_config, parse_set_overrides
 from themes import apply_theme, make_panel, repolish, set_accent, use_dark_title_bar
@@ -89,6 +89,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         initialize_compute()
         self.config = config
         set_regression_clip_negative(getattr(config.model, 'regression_clip_negative', True))
+        self._live_window = LiveWindow()           # regression Live: the last LIVE_SECONDS of the batch
         self._config_path = config_path
         self._reflectance_dialog = None             # calibration window (the belt remains live)
         self._step_connected: set[str] = set()
@@ -163,6 +164,10 @@ class PushbroomScannerMainWindow(QMainWindow):
             lambda: self._pipeline.reset_counts(getattr(self, '_count_delay', 0)))
         self.regression_panel.reset_requested.connect(self._forget_previous_counts)
         self.regression_panel.display_range_changed.connect(self._on_display_range_changed)
+        self.regression_panel.set_objects_expanded(
+            str(self._settings().value(self._OBJECTS_KEY, 'false')).lower() == 'true')
+        self.regression_panel.objects_expanded_changed.connect(
+            lambda on: self._settings().setValue(self._OBJECTS_KEY, 'true' if on else 'false'))
         self.regression_panel.colormap_changed.connect(self._on_colormap_changed)
         self.color_bar.clicked.connect(self._next_colormap)
         # remembered first (one choice for every model, kept between runs), then applied
@@ -1913,6 +1918,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         self._generation_models = {g: c for g, c in self._generation_models.items() if g >= generation}
         self._shown_generation = generation
         self._prev_counts = np.zeros(256, np.int64)
+        self._live_window.clear()
         self._prev_counted_lines = 0
         if getattr(classifier, 'task', 'classification') == 'regression':
             self._show_regression_model(classifier)
@@ -1933,6 +1939,7 @@ class PushbroomScannerMainWindow(QMainWindow):
             category_names=classifier.category_names, lut=self._lut, classes=classifier.classes_,
             hidden=self.config.display.hidden_classes)
         self._prev_counts = np.zeros(256, np.int64)
+        self._live_window.clear()
         self._prev_counted_lines = 0
         self._apply_background_model(classifier)     # also after a pipeline restart (sensor settings)
         saved = self._saved_background()
@@ -1954,6 +1961,7 @@ class PushbroomScannerMainWindow(QMainWindow):
                 hi = float(model.value_range[1])
         return lo, hi
 
+    _OBJECTS_KEY = "regression_objects_open"      # the Objects on Map table open (kept between runs)
     _THRESHOLDS_KEY = "regression_thresholds"     # JSON: model path -> [enabled, lower, upper, map by range]
 
     def _saved_thresholds(self) -> dict:
@@ -2248,12 +2256,16 @@ class PushbroomScannerMainWindow(QMainWindow):
         model = self._regression
         background = int(s.counts[BACKGROUND_CODE])
         stats = value_summary(s.value_stats, s.counts, model.value_range, background)
+        counts, sums = self._live_window.push(time.monotonic(), s.counts, s.value_stats)
+        live = (value_summary(sums, counts, model.value_range, int(counts[BACKGROUND_CODE])), counts)
         found = None
-        if objects_due and s.value_canvas is not None:
+        # the objects only while their table is open: closed, no labelling of the map at all
+        # (GUI thread time and GIL the pipeline would otherwise share, e.g. on a Jetson)
+        if objects_due and s.value_canvas is not None and self.regression_panel.objects_expanded():
             raw = 0 if s.raw_canvas is None else s.raw_canvas.shape[1]
             zone = s.value_canvas[:, :max(0, s.value_canvas.shape[1] - raw)]
             found = find_objects(zone) if zone.size else []
-        self.regression_panel.update_values(stats, s.counts, found)
+        self.regression_panel.update_values(stats, s.counts, found, live)
 
     _BACKEND_CHOICES = (('auto', 'Auto (GPU if usable, else CPU fused)'), ('cpu_fused', 'CPU fused (fast, checked vs hsi)'),
                         ('cpu', 'CPU (hsi reference)'),
@@ -2306,6 +2318,7 @@ class PushbroomScannerMainWindow(QMainWindow):
     # ------------------------------------------------------------------------- refresh ---
 
     def _forget_previous_counts(self) -> None:
+        self._live_window.clear()                  # Live: the last 10 s of the new batch only
         # Reset Batch zeroes the pipeline's counts in this thread, so the next real-time delta
         # starts from zero even when the batch is already as long again by the next refresh.
         self._prev_counts = np.zeros(256, np.int64)

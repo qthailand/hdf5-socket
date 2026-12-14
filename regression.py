@@ -289,3 +289,45 @@ def threshold_lut(value_range: tuple, lower: float, upper: float, background=(0,
     lut[BACKGROUND_CODE] = background
     lut[LOST_CODE] = lost
     return lut
+
+
+# ------------------------------------------------------------------------- live window ---
+
+LIVE_SECONDS = 10.0                   # Live statistics: the object pixels of the last 10 s
+
+
+class LiveWindow:
+    """The statistics of the last :attr:`seconds` from the batch's cumulative ones.
+
+    The pipeline gives counts (256-bin code histogram) and ``line_stats`` summed since the batch
+    reset; :meth:`push` keeps them with their time and returns the difference to the newest pair
+    at least :attr:`seconds` old (the oldest one while the window is not full yet). A count that
+    goes down (Reset Batch, a new model) starts the window again.
+    """
+
+    def __init__(self, seconds: float = LIVE_SECONDS) -> None:
+        self.seconds = float(seconds)
+        self._history: list = []          # [(time, counts float64, stats float64)], oldest first
+
+    def clear(self) -> None:
+        self._history.clear()
+
+    def push(self, t: float, counts, stats) -> tuple:
+        """``(counts, stats)`` of the window ending at time ``t`` (seconds, monotonic)."""
+        counts = np.asarray(counts, np.float64).copy()
+        stats = np.zeros(4) if stats is None else np.asarray(stats, np.float64).copy()
+        if self._history and (counts < self._history[-1][1]).any():
+            self._history.clear()
+        if not self._history:
+            self._history.append((t - 1e-9, np.zeros_like(counts), np.zeros_like(stats)))
+        self._history.append((t, counts, stats))
+        cut = t - self.seconds
+        while len(self._history) > 2 and self._history[1][0] <= cut:
+            self._history.pop(0)          # keep one pair at or before the window's start
+        _, base_counts, base_stats = self._history[0]
+        return np.maximum(counts - base_counts, 0.0), stats - base_stats
+
+    @property
+    def span(self) -> float:
+        """Seconds the window holds now (less than :attr:`seconds` just after a reset)."""
+        return self._history[-1][0] - self._history[0][0] if len(self._history) > 1 else 0.0

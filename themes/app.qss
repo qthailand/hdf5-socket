@@ -320,6 +320,21 @@ QLabel#qualityTitle { background: transparent; color: @text; font-size: 14px; fo
 QLabel#qualityName { background: transparent; color: @text; font-size: 13px; font-weight: 700; }
 QLabel#qualityShare { background: transparent; color: @text; font-size: 16px; font-weight: 700; }
 QLabel#fieldValue[state="warn"] { color: @warning; }
+/* regression: headline cards (MEAN, IN RANGE), the summary grid and Reset Batch */
+QLabel#kpiCaption { background: transparent; color: @text_muted; font-size: 11px; font-weight: 600; }
+QLabel#kpiValue { background: transparent; color: @text; font-size: 24px; font-weight: 700; }
+QLabel#statValue { background: transparent; color: @text; font-size: 14px; font-weight: 700; }
+QLabel#statValue[state="warn"] { color: @warning; }
+QPushButton#regReset {
+    background: transparent; color: @text; border: 1px solid @border_strong; border-radius: 6px;
+    padding: 4px 10px; font-size: 11px;
+}
+QPushButton#regReset:hover { background-color: @surface_hover; }
+QPushButton#sectionToggle {
+    background: transparent; color: @text; border: none; padding: 2px 4px 2px 0;
+    font-size: 14px; font-weight: 700; text-align: left;
+}
+QPushButton#sectionToggle:hover { color: @accent_hover; }
 QLabel#rowName { background: transparent; color: @text; font-size: 12px; font-weight: 600; }
 QLabel#rowSource { background: transparent; color: @text_muted; font-size: 11px; }
 QLabel#issueList { background: transparent; color: @text_muted; font-size: 11px; }

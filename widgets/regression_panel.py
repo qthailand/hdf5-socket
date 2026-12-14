@@ -12,14 +12,15 @@ from __future__ import annotations
 
 import numpy as np
 from PyQt5.QtCore import QRectF, QSize, Qt, pyqtSignal
-from PyQt5.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PyQt5.QtGui import QColor, QFont, QFontMetrics, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PyQt5.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QDoubleSpinBox, QFrame,
                              QGridLayout, QHBoxLayout, QHeaderView, QLabel, QPushButton, QScrollArea, QSizePolicy,
                              QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget)
 
-from regression import (COLORMAPS, DEFAULT_COLORMAP, LEVELS, VERDICT_COLOURS, code_values, colormap,
+from regression import (LIVE_SECONDS, COLORMAPS, DEFAULT_COLORMAP, LEVELS, VERDICT_COLOURS, code_values, colormap,
                         colormap_name, range_shares, verdict as value_verdict, verdict_colours)
 from themes import make_panel
+from widgets.icons import icon
 from widgets.background_model_box import BackgroundModelBox
 from widgets.composition_widget import DonutChart
 from widgets.line_plot import _theme_colour
@@ -106,70 +107,183 @@ class ColorBar(QWidget):
         p.end()
 
 
+def nice_ticks(lo: float, hi: float, count: int) -> np.ndarray:
+    """About ``count`` round tick values (steps 1, 2, 2.5, 5 x 10^n) from ``lo`` to ``hi``, both ends included
+    when they fall on the step."""
+    span = float(hi) - float(lo)
+    if not np.isfinite(span) or span <= 0 or count < 1:
+        return np.array([lo])
+    raw = span / max(count, 1)
+    magnitude = 10.0 ** np.floor(np.log10(raw))
+    step = next(m * magnitude for m in (1.0, 2.0, 2.5, 5.0, 10.0) if m * magnitude >= raw * 0.999)
+    first = np.ceil(lo / step - 1e-9) * step
+    ticks = np.round(np.arange(first, hi + step * 1e-6, step), 10)
+    ticks[np.abs(ticks) < step * 1e-6] = 0.0          # no -0.0
+    return ticks
+
+
+def _tick_text(value: float, step: float) -> str:
+    if abs(value) < abs(step) * 1e-6:
+        value = 0.0                                    # never "-0.0" on an axis
+    decimals = max(0, int(-np.floor(np.log10(step) + 1e-9))) if step < 1 else 0
+    if step < 1 and abs(round(step * 10 ** decimals) - step * 10 ** decimals) > 1e-6:
+        decimals += 1                                  # 0.25 -> two digits
+    return f"{value:.{decimals}f}"
+
+
 class ValueHistogram(QWidget):
-    """Histogram of the predicted values (code bins merged to ~60 bars), coloured like the map."""
+    """Histogram of the predicted values (code bins merged to ~60 bars), coloured like the map.
+
+    Axes: X the value (round ticks, as many as the width takes, the axis title below), Y the share
+    of the object pixels per bar in % (a few faint grid lines). Marks (the mean, the sorting
+    limits) are dashed lines with their name and value above the plot, stacked when they would
+    overlap.
+    """
 
     BARS = 60
+    TICK_PX = 64              # about one X tick per this many pixels
+    Y_TICK_PX = 34            # about one Y tick per this many pixels
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._hist = np.zeros(0)
         self._value_range = (0.0, 1.0)
         self._display_range = (0.0, 1.0)
-        self._marks: list = []                 # [(value, label)]
+        self._marks: list = []                 # [(value, label, colour token)]
+        self.axis_title = ''
         self.cmap = DEFAULT_COLORMAP
         self.setMinimumHeight(110)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
 
     def sizeHint(self) -> QSize:
-        return QSize(280, 130)
+        return QSize(280, 180)
 
-    def set_data(self, counts, value_range, display_range, marks=()) -> None:
+    def set_data(self, counts, value_range, display_range, marks=(), axis_title: str | None = None) -> None:
+        """``marks``: ``(value, label)`` or ``(value, label, colour token)``; ``axis_title``: under the X axis."""
         hist = np.asarray(counts[:LEVELS], np.float64) if counts is not None else np.zeros(LEVELS)
         edges = np.linspace(0, LEVELS, self.BARS + 1).astype(int)
         self._hist = np.add.reduceat(hist, edges[:-1])
         self._value_range, self._display_range = tuple(value_range), tuple(display_range)
-        self._marks = list(marks)
+        self._marks = [(m[0], m[1], m[2] if len(m) > 2 else 'text') for m in marks]
+        if axis_title is not None:
+            self.axis_title = axis_title
         self.update()
 
     def bars(self) -> np.ndarray:
         return self._hist
 
+    def mark_rows(self, fm, area: QRectF) -> list:
+        """``[(x, label, colour, row)]``: the marks' label rows above the plot (0 = lowest), so that
+        no two labels overlap."""
+        lo, hi = self._value_range
+        placed, rows = [], []                  # rows: per row the right edge of its last label
+        marks = [(v, t, c) for v, t, c in self._marks if np.isfinite(v)]
+        for value, label, colour in sorted(marks, key=lambda m: m[0]):
+            x = area.left() + (value - lo) / max(hi - lo, 1e-12) * area.width()
+            w = fm.horizontalAdvance(label) if label else 0
+            left = min(max(x - w / 2, area.left()), area.right() - w)
+            row = next((r for r, edge in enumerate(rows) if left > edge + 8), len(rows))
+            if row == len(rows):
+                rows.append(0.0)
+            rows[row] = left + w
+            placed.append((x, label, colour, row, left))
+        return placed
+
+    def label_rows(self) -> int:
+        """Rows the mark labels take above the plot at the current width (see :meth:`mark_rows`)."""
+        font = QFont(self.font())
+        font.setPixelSize(11)
+        fm = QFontMetrics(font)
+        estimate = QRectF(6 + fm.height() + 40, 0, max(self.width() - fm.height() - 56, 10), 10)
+        return 1 + max((m[3] for m in self.mark_rows(fm, estimate)), default=-1)
+
     def paintEvent(self, event) -> None:
         p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, False)
         font = QFont(self.font())
-        font.setPixelSize(10)
+        font.setPixelSize(11)
         p.setFont(font)
-        area = QRectF(4, 4, self.width() - 8, self.height() - 22)
+        fm = p.fontMetrics()
+        line = fm.height()
         lo, hi = self._value_range
-        p.setPen(_theme_colour('text_muted'))
-        p.drawText(QRectF(0, area.bottom() + 2, self.width(), 16), Qt.AlignLeft, f" {lo:g}")
-        p.drawText(QRectF(0, area.bottom() + 2, self.width() - 4, 16), Qt.AlignRight, f"{hi:g}")
         total = self._hist.sum() if self._hist.size else 0.0
+        shares = self._hist / total * 100.0 if total > 0 else self._hist
+        peak = float(shares.max()) if total > 0 else 0.0
+        # Y ticks first (their labels set the left margin)
+        y_title = 'Pixels (%)'
+        left = 6 + line + 4                     # the rotated Y title
+        bottom_room = line + 4 + (line + 2 if self.axis_title else 0)
+        rows = self.label_rows()                # label rows above the plot
+        top = 4 + rows * (line + 1) + (2 if rows else 0)
+        plot_h = max(self.height() - top - bottom_room - 6, 10)
+        y_ticks = nice_ticks(0.0, peak, max(1, int(plot_h / self.Y_TICK_PX))) if peak > 0 else np.array([0.0])
+        y_step = float(y_ticks[1] - y_ticks[0]) if y_ticks.size > 1 else max(peak, 1.0)
+        if peak > 0 and peak > y_ticks[-1] + 1e-9:     # the top tick above the highest bar, labelled
+            y_ticks = np.append(y_ticks, y_ticks[-1] + y_step)
+        y_max = float(y_ticks[-1]) if peak > 0 else 1.0
+        y_labels = [_tick_text(v, y_step) for v in y_ticks]
+        left += max(fm.horizontalAdvance(t) for t in y_labels) + 6
+        area = QRectF(left, top, max(self.width() - left - 10, 10), plot_h)
+        muted, faint, grid = _theme_colour('text_muted'), _theme_colour('text_faint'), _theme_colour('chart_grid')
+
+        # grid and Y axis labels
+        for value, text in zip(y_ticks, y_labels):
+            y = area.bottom() - area.height() * value / y_max
+            if value > 0:
+                p.setPen(QPen(grid, 1))
+                p.drawLine(int(area.left()), int(y), int(area.right()), int(y))
+            p.setPen(faint)
+            p.drawText(QRectF(0, y - line / 2, area.left() - 5, line), Qt.AlignRight | Qt.AlignVCenter, text)
+        p.save()
+        p.setPen(faint)
+        p.translate(4, area.center().y())
+        p.rotate(-90)
+        p.drawText(QRectF(-area.height() / 2, 0, area.height(), line), Qt.AlignCenter, y_title)
+        p.restore()
+
+        # X axis, ticks and title
+        p.setPen(QPen(muted, 1))
+        p.drawLine(int(area.left()), int(area.bottom()), int(area.right()), int(area.bottom()))
+        x_ticks = nice_ticks(lo, hi, max(2, int(area.width() / self.TICK_PX)))
+        x_step = float(x_ticks[1] - x_ticks[0]) if x_ticks.size > 1 else max(hi - lo, 1.0)
+        for value in x_ticks:
+            x = area.left() + (value - lo) / max(hi - lo, 1e-12) * area.width()
+            p.setPen(QPen(muted, 1))
+            p.drawLine(int(x), int(area.bottom()), int(x), int(area.bottom()) + 3)
+            text = _tick_text(value, x_step)
+            w = fm.horizontalAdvance(text)
+            tx = min(max(x - w / 2, area.left() - 4), self.width() - w - 2)
+            p.drawText(QRectF(tx, area.bottom() + 4, w + 2, line), Qt.AlignLeft, text)
+        if self.axis_title:
+            p.drawText(QRectF(area.left(), area.bottom() + 4 + line + 2, area.width(), line),
+                       Qt.AlignHCenter, self.axis_title)
+
         if total <= 0:
+            p.setPen(muted)
             p.drawText(area, Qt.AlignCenter, 'no object pixels yet')
             p.end()
             return
-        peak = self._hist.max()
         width = area.width() / self._hist.size
         centres = code_values(self._value_range)
         per_bar = np.array_split(centres, self._hist.size)
         dlo, dhi = self._display_range
-        for k, count in enumerate(self._hist):
-            if count <= 0:
+        for k, share in enumerate(shares):
+            if share <= 0:
                 continue
             value = float(np.mean(per_bar[k]))
             r, g, b = colormap((value - dlo) / max(dhi - dlo, 1e-12), self.cmap)
-            h = area.height() * count / peak
+            h = area.height() * share / y_max
             p.fillRect(QRectF(area.left() + k * width, area.bottom() - h, max(1.0, width - 1), h),
                        QColor(int(r), int(g), int(b)))
-        for value, label in self._marks:
-            if not np.isfinite(value):
-                continue
-            x = area.left() + (value - lo) / max(hi - lo, 1e-12) * area.width()
-            p.setPen(QPen(_theme_colour('text'), 1, Qt.DashLine))
-            p.drawLine(int(x), int(area.top()), int(x), int(area.bottom()))
-            p.drawText(int(x) + 3, int(area.top()) + 10, label)
+        for x, label, colour, row, label_left in self.mark_rows(fm, area):
+            c = _theme_colour(colour)
+            y_label = area.top() - 2 - row * (line + 1)
+            p.setPen(QPen(c, 1, Qt.DashLine))
+            p.drawLine(int(x), int(y_label), int(x), int(area.bottom()))
+            if label:
+                p.setPen(c)
+                p.drawText(QRectF(label_left, y_label - line, fm.horizontalAdvance(label) + 2, line),
+                           Qt.AlignLeft | Qt.AlignBottom, label)
         p.end()
 
 
@@ -239,7 +353,7 @@ class ColormapPicker(QWidget):
 # ------------------------------------------------------------------- sorting threshold ---
 
 #: legend names of the verdicts (regression.VERDICTS), in the order the donut and legends show them
-VERDICT_TEXT = {'in': 'In range', 'above': 'Above range', 'below': 'Below range'}
+VERDICT_TEXT = {'in': 'In Range', 'above': 'Above Range', 'below': 'Below Range'}
 VERDICT_ORDER = ('in', 'above', 'below')
 
 
@@ -260,7 +374,7 @@ def _dot_icon(verdict: str, colours: dict | None = None) -> QIcon:
 
 
 def _paint_dot(dot: QLabel, verdict: str, colours: dict | None = None) -> None:
-    dot.setStyleSheet(f"background: {_rgb_hex(verdict, colours)}; border-radius: 6px; "
+    dot.setStyleSheet(f"background: {_rgb_hex(verdict, colours)}; border-radius: {dot.width() // 2}px; "
                       "border: 1px solid rgba(255, 255, 255, 90);")
 
 
@@ -493,6 +607,25 @@ class QualityCard(QFrame):
 
     settings_requested = pyqtSignal()
 
+    # Proportions, not pixels (sized in fit_donut): the donut is DONUT_SHARE of the card's inner
+    # width; the legend beside it scales with the diameter (fonts, dots, spacing) and is at most
+    # LEGEND_MAX diameters wide, the pair centred in the card; the whole card at most CARD_SHARE of
+    # the visible tab height, so Statistics, Histogram and Objects keep their room.
+    DONUT_SHARE = 0.40        # donut diameter: share of the card's inner width
+    RING = 0.18               # ring thickness: share of the diameter
+    VALUE_FONT = 0.17         # centre value pixel size: share of the diameter
+    LABEL_FONT = 0.075        # centre label pixel size: share of the diameter
+    CARD_SHARE = 0.38         # the card at most this share of the visible tab height
+    DONUT_MIN = 96
+    LEGEND_MAX = 1.25         # legend width at most this many diameters
+    GAP = 0.10                # donut - legend gap: share of the diameter
+    #: legend sizes as shares of the diameter, each (share, smallest px, largest px)
+    NAME_FONT = (0.072, 13, 20)       # the smallest sizes: the theme's (qualityName etc.)
+    LIMIT_FONT = (0.052, 11, 15)
+    SHARE_FONT = (0.095, 16, 28)
+    DOT = (0.055, 12, 18)
+    ROW_GAP = (0.06, 6, 22)
+
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName('qualityCard')
@@ -500,18 +633,27 @@ class QualityCard(QFrame):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(6)
-        title = QLabel('Quality distribution')
-        title.setObjectName('qualityTitle')
-        layout.addWidget(title)
+        header = QHBoxLayout()
+        self.title = QLabel('Quality Distribution')
+        self.title.setObjectName('qualityTitle')
+        header.addWidget(self.title)
+        header.addStretch()
+        self.scope = QLabel('Batch')                   # what the shares count (since the batch reset)
+        self.scope.setObjectName('fieldLabel')
+        header.addWidget(self.scope)
+        layout.addLayout(header)
         row = QHBoxLayout()
-        row.setSpacing(8)
-        self.donut = DonutChart()
-        self.donut.setMinimumSize(118, 118)
-        self.donut.setMaximumSize(170, 170)
-        row.addWidget(self.donut)
+        row.setSpacing(0)
+        self._row = row
+        self.donut = DonutChart(ring=self.RING, value_font=self.VALUE_FONT, label_font=self.LABEL_FONT)
+        self.donut.setMinimumSize(self.DONUT_MIN, self.DONUT_MIN)
+        self.donut.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        row.addStretch(1)                              # the donut and legend centred as one group
+        row.addWidget(self.donut, alignment=Qt.AlignVCenter)
         legend = QGridLayout()
         legend.setHorizontalSpacing(8)
         legend.setVerticalSpacing(8)
+        self._legend = legend
         self.names, self.limits, self.shares, self.dots = {}, {}, {}, {}
         self.colours = dict(VERDICT_COLOURS)
         for r, verdict in enumerate(VERDICT_ORDER):
@@ -532,10 +674,21 @@ class QualityCard(QFrame):
             legend.addWidget(share, r, 2)
             self.names[verdict], self.limits[verdict], self.shares[verdict] = name, limit, share
         legend.setColumnStretch(1, 1)
-        legend.setRowStretch(len(VERDICT_ORDER), 1)
-        row.addLayout(legend, stretch=1)
-        layout.addLayout(row)
-        self.footnote = QLabel('Share of object pixels since the batch reset')
+        self._legend_cell = QWidget()
+        self._legend_cell.setAttribute(Qt.WA_TranslucentBackground)
+        self._legend_cell.setStyleSheet('background: transparent;')
+        self._legend_cell.setLayout(legend)
+        legend.setContentsMargins(0, 0, 0, 0)
+        self._gap = QWidget()
+        self._gap.setFixedWidth(12)
+        self._gap.setStyleSheet('background: transparent;')
+        row.addWidget(self._gap)
+        row.addWidget(self._legend_cell, alignment=Qt.AlignVCenter)
+        row.addStretch(1)
+        # a card stretched higher (beside the histogram in the wide layout): the title stays at the
+        # top and the footnote at the bottom, the donut row takes the extra height (centred in it)
+        layout.addLayout(row, stretch=1)
+        self.footnote = QLabel('Share of object pixels since batch reset')
         self.footnote.setObjectName('fieldLabel')
         layout.addWidget(self.footnote)
         self.off = QWidget()
@@ -552,6 +705,70 @@ class QualityCard(QFrame):
         layout.addWidget(self.off)
         self._shares = (np.nan, np.nan, np.nan)
         self.set_data(False, {}, (np.nan, np.nan, np.nan), 0)
+
+    def _tab_height(self) -> int:
+        """Visible height of the tab (the scroll area's viewport), 0 when not in one."""
+        view = self.parentWidget()
+        while view is not None and not isinstance(view, QScrollArea):
+            view = view.parentWidget()
+        return view.viewport().height() if view is not None else 0
+
+    def donut_diameter(self, width: int) -> int:
+        """Diameter for an inner card ``width``: :attr:`DONUT_SHARE` of it, and small enough that the
+        card stays within :attr:`CARD_SHARE` of the visible tab height (a wide window)."""
+        d = self.DONUT_SHARE * width
+        height = self._tab_height()
+        if height > 0:
+            m = self.layout().contentsMargins()
+            chrome = (m.top() + m.bottom() + 2 * self.layout().spacing() + self.title.sizeHint().height()
+                      + (self.footnote.sizeHint().height() if self.footnote.isVisible() else 0)
+                      + (self.off.sizeHint().height() if self.off.isVisible() else 0))
+            d = min(d, self.CARD_SHARE * height - chrome)
+        return max(self.DONUT_MIN, int(d))
+
+    def minimumSizeHint(self) -> QSize:
+        """Small: the donut and legend have the sizes of the current width (fit_donut), which must
+        not keep the card - and the tab - from getting narrower again."""
+        return QSize(220, super().minimumSizeHint().height())
+
+    @staticmethod
+    def _px(spec: tuple, d: int) -> int:
+        share, low, high = spec
+        return int(min(max(round(share * d), low), high))
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.fit_donut()
+
+    def fit_donut(self) -> None:
+        """Size the donut for the card's width and the tab's height (see :meth:`donut_diameter`),
+        and the legend with it: fonts, dots and row gaps follow the diameter, its width is at most
+        :attr:`LEGEND_MAX` diameters, and the pair is centred."""
+        width = self.contentsRect().width() - 24      # the layout's side margins
+        d = self.donut_diameter(width)
+        if getattr(self, '_fitted', None) == (d, width):
+            return
+        self._fitted = (d, width)
+        if self.donut.width() != d:
+            self.donut.setFixedSize(d, d)
+        gap = max(8, int(self.GAP * d))
+        self._gap.setFixedWidth(gap)
+        dot = self._px(self.DOT, d)
+        for verdict in VERDICT_ORDER:
+            self.names[verdict].setStyleSheet(f'font-size: {self._px(self.NAME_FONT, d)}px;')
+            self.limits[verdict].setStyleSheet(f'font-size: {self._px(self.LIMIT_FONT, d)}px;')
+            self.shares[verdict].setStyleSheet(f'font-size: {self._px(self.SHARE_FONT, d)}px;')
+            self.dots[verdict].setFixedSize(dot, dot)
+            _paint_dot(self.dots[verdict], verdict, self.colours)
+        self._legend.setVerticalSpacing(self._px(self.ROW_GAP, d))
+        self._legend.setHorizontalSpacing(max(8, dot))
+        room = width - d - gap
+        need = self._legend_cell.minimumSizeHint().width()
+        if need > room and d > self.DONUT_MIN:         # a narrow card: the legend's text first, the donut smaller
+            d = max(self.DONUT_MIN, width - gap - need)
+            self.donut.setFixedSize(d, d)
+            room = width - d - gap
+        self._legend_cell.setFixedWidth(max(min(int(self.LEGEND_MAX * d), room), min(need, room)))
 
     def set_colours(self, colours: dict) -> None:
         """The verdict colours of the donut and the legend dots (the colour bar's)."""
@@ -605,6 +822,8 @@ class RegressionPanel(QWidget):
     the second tab (colour range and map, object mask / background model, the model tiles)."""
 
     display_range_changed = pyqtSignal(float, float)
+    #: the objects table was opened (True) or closed: the owner remembers it
+    objects_expanded_changed = pyqtSignal(bool)
     colormap_changed = pyqtSignal(str)
     object_mask_changed = pyqtSignal(object)          # float, or None = every valid pixel
     background_model_changed = pyqtSignal(object)     # key (model path) of the background model, or None
@@ -623,6 +842,7 @@ class RegressionPanel(QWidget):
         self._summary = {}
         self._objects: list = []
         self._counts = None
+        self._live = None                                  # (summary, counts) of the last LIVE_SECONDS
         layout = _scroll_page(self)
         #: second side tab: how the map is drawn, what counts as object, which model runs
         self.settings_page = QWidget()
@@ -636,15 +856,87 @@ class RegressionPanel(QWidget):
         self.title = QLabel('Prediction')
         self.title.setObjectName('panelTitle')
         header.addWidget(self.title)
-        self.reset_btn = QPushButton('Reset Batch')
-        self.reset_btn.setObjectName('dangerButton')
+        header.addStretch()
+        segment = QFrame()
+        segment.setObjectName('compSegment')
+        seg = QHBoxLayout(segment)
+        seg.setContentsMargins(2, 2, 2, 2)
+        seg.setSpacing(0)
+        self._mode = QButtonGroup(self)
+        self._mode.setExclusive(True)
+        for i, (text, tip) in enumerate((('Live', f'Every number of this tab from the object pixels of the last '
+                                                  f'{LIVE_SECONDS:g} s: a change shows at once'),
+                                         ('Batch', 'Every number of this tab since the batch reset'))):
+            btn = QPushButton(text)
+            btn.setObjectName('compMode')
+            btn.setCheckable(True)
+            btn.setChecked(text == 'Batch')
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setToolTip(tip)
+            self._mode.addButton(btn, i)
+            seg.addWidget(btn)
+        self._mode.buttonClicked.connect(lambda _: self._show_values())
+        self._controls = QWidget()                     # Live/Batch and Reset Batch: beside the title, or
+        self._controls.setObjectName('regControls')                  # below it in a narrow tab
+        self._controls.setStyleSheet('QWidget#regControls { background: transparent; }')
+        controls = QHBoxLayout(self._controls)
+        controls.setContentsMargins(0, 0, 0, 0)
+        controls.setSpacing(8)
+        controls.addStretch()
+        controls.addWidget(segment)
+        self.reset_btn = QPushButton(' Reset Batch')
+        self.reset_btn.setObjectName('regReset')
+        self.reset_btn.setIcon(icon('fa5s.undo-alt', _theme_colour('text')))
+        self.reset_btn.setIconSize(QSize(12, 12))
         self.reset_btn.setCursor(Qt.PointingHandCursor)
+        self.reset_btn.setToolTip('Start a new batch: every statistic of this tab from zero')
         self.reset_btn.clicked.connect(self.reset_requested.emit)
-        header.addWidget(self.reset_btn, alignment=Qt.AlignRight)
+        controls.addWidget(self.reset_btn)
+        header.addWidget(self._controls)
+        self._header = header
         layout.addLayout(header)
-        self.quality = QualityCard()                       # the headline: share in the sorting range
+        self._below = QHBoxLayout()                    # the controls' row in a narrow tab
+        self._below.setContentsMargins(0, 0, 0, 0)
+        layout.addLayout(self._below)
+
+        # the two headline numbers side by side, at the same weight: MEAN and IN RANGE
+        kpis = QHBoxLayout()
+        kpis.setSpacing(8)
+        self.mean_caption, self.lbl_mean, self.mean_note = self._kpi(kpis, 'MEAN', 'Object pixels · Since reset')
+        self.mean_note.setToolTip('Mean of every object pixel since the batch reset (pixel-weighted: a large '
+                                  'object counts more than a small one), not the mean of the object means')
+        self.in_caption, self.lbl_in_range, self.in_note = self._kpi(kpis, 'IN RANGE', 'Threshold off')
+        layout.addLayout(kpis)
+
+        self.quality = QualityCard()                       # the share in the sorting range, in detail
         self.quality.settings_requested.connect(self.settings_requested.emit)
-        layout.addWidget(self.quality)
+
+        self.hist_card = QFrame()                         # Pixel Distribution, a card like Quality
+        self.hist_card.setObjectName('histCard')
+        make_panel(self.hist_card, accent='info', alt=True)
+        hist_box = QVBoxLayout(self.hist_card)
+        hist_box.setContentsMargins(12, 10, 12, 10)
+        hist_box.setSpacing(4)
+        row = QHBoxLayout()
+        caption = QLabel('Pixel Distribution')
+        caption.setObjectName('qualityTitle')
+        row.addWidget(caption)
+        row.addStretch()
+        self.hist_pixels = QLabel('')
+        self.hist_pixels.setObjectName('fieldLabel')
+        row.addWidget(self.hist_pixels)
+        hist_box.addLayout(row)
+        self.histogram = ValueHistogram()
+        hist_box.addWidget(self.histogram, stretch=1)
+
+        # Quality and Pixel Distribution: one above the other, or side by side (Wide Compact)
+        self._charts = QGridLayout()
+        self._charts.setContentsMargins(0, 0, 0, 0)
+        self._charts.setHorizontalSpacing(8)
+        self._charts.setVerticalSpacing(10)
+        layout.addLayout(self._charts)
+        self._layout_mode = None
+        self._apply_mode('standard')
 
         card = QFrame()
         card.setObjectName('summaryCard')
@@ -653,37 +945,54 @@ class RegressionPanel(QWidget):
         grid.setContentsMargins(12, 10, 12, 10)
         grid.setHorizontalSpacing(14)
         grid.setVerticalSpacing(2)
-        self.mean_caption = QLabel('MEAN OF OBJECTS (since reset)')
-        self.mean_caption.setObjectName('caption')
-        self.lbl_mean = QLabel('—')
-        self.lbl_mean.setObjectName('bigValue')
-        grid.addWidget(self.mean_caption, 0, 0, 1, 2)
-        grid.addWidget(self.lbl_mean, 1, 0, 1, 2)
+        title = QLabel('Statistical Summary')
+        title.setObjectName('qualityTitle')
+        grid.addWidget(title, 0, 0, 1, 3)
+        grid.setRowMinimumHeight(1, 6)
         self._values = {}
-        for r, (key, text) in enumerate((('median', 'Median'), ('sd', 'SD'), ('p10_p90', 'P10 – P90'),
-                                         ('n', 'Object pixels'), ('object_share', 'Object share of belt'),
-                                         ('out_of_range', 'Outside valid range'))):
-            caption = QLabel(text)
-            caption.setObjectName('fieldLabel')
-            value = QLabel('—')
-            value.setObjectName('fieldValue')
-            value.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            grid.addWidget(caption, 2 + r, 0)
-            grid.addWidget(value, 2 + r, 1)
-            self._values[key] = value
+        cells = ((('median', 'Median'), ('sd', 'SD'), ('p10_p90', 'P10–P90')),
+                 (('n', 'Object Pixels'), ('object_share', 'Belt Coverage'), ('out_of_range', 'Outside Valid Range*')))
+        for block, keys in enumerate(cells):
+            row = 2 + block * 3
+            if block:
+                rule = QFrame()
+                rule.setObjectName('compRule')
+                rule.setFixedHeight(1)
+                grid.addWidget(rule, row - 1, 0, 1, 3)
+            for column, (key, text) in enumerate(keys):
+                caption = QLabel(text)
+                caption.setObjectName('fieldLabel')
+                value = QLabel('—')
+                value.setObjectName('statValue')
+                value.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                grid.addWidget(caption, row, column)
+                grid.addWidget(value, row + 1, column)
+                self._values[key] = value
+            grid.setRowMinimumHeight(row - 1, 12 if block else 0)
+        for column in range(3):
+            grid.setColumnStretch(column, 1)
+        self.out_note = QLabel('*Outside the valid range of the model')
+        self.out_note.setObjectName('fieldLabel')
+        grid.addWidget(self.out_note, 8, 0, 1, 3)
         layout.addWidget(card)
 
-        caption = QLabel('DISTRIBUTION OF OBJECT PIXELS')
-        caption.setObjectName('workspaceTitle')
-        layout.addWidget(caption)
-        self.histogram = ValueHistogram()
-        layout.addWidget(self.histogram)
-
-        caption = QLabel('OBJECTS ON THE MAP (classified zone, largest first)')
-        caption.setObjectName('workspaceTitle')
-        layout.addWidget(caption)
+        row = QHBoxLayout()
+        # collapsible (the operator's choice is kept by the owner): not needed at a glance
+        self.objects_toggle = QPushButton(' Objects on Map')
+        self.objects_toggle.setObjectName('sectionToggle')
+        self.objects_toggle.setCheckable(True)
+        self.objects_toggle.setChecked(False)
+        self.objects_toggle.setCursor(Qt.PointingHandCursor)
+        self.objects_toggle.setToolTip('Show or hide the objects table (kept between runs)')
+        self.objects_toggle.toggled.connect(self._on_objects_toggled)
+        row.addWidget(self.objects_toggle)
+        row.addStretch()
+        note = QLabel('Classified zone · largest first')
+        note.setObjectName('fieldLabel')
+        row.addWidget(note)
+        layout.addLayout(row)
         self.objects_table = QTableWidget(0, 6)
-        self.objects_table.setHorizontalHeaderLabels(['#', 'map px', 'mean', 'median', 'min – max', 'range'])
+        self.objects_table.setHorizontalHeaderLabels(['#', 'Pixels', 'Mean', 'Median', 'Min – Max', 'Range'])
         self.objects_table.setColumnHidden(5, True)        # shown while the sorting threshold is on
         self.objects_table.setToolTip('Connected object regions of the predicted zone as the map shows it '
                                       '(map pixels: decimated to the screen). Touching objects count as one.')
@@ -694,7 +1003,10 @@ class RegressionPanel(QWidget):
         for column in (0, 5):                              # '#' and 'range': as narrow as their text
             self.objects_table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeToContents)
         self.objects_table.setMinimumHeight(140)
+        self.objects_table.setVisible(False)
         layout.addWidget(self.objects_table)
+        self._objects_note = note
+        self._paint_objects_toggle()
         layout.addStretch()
 
         layout = settings                                   # from here on: the second tab
@@ -746,6 +1058,123 @@ class RegressionPanel(QWidget):
         layout.addLayout(self._sections)
         layout.addStretch()
 
+    #: histogram height: share of the visible tab height, (smallest, largest) px
+    HISTOGRAM_SHARE = 0.24
+    HISTOGRAM_PX = (150, 320)
+
+    def objects_expanded(self) -> bool:
+        return self.objects_toggle.isChecked()
+
+    def set_objects_expanded(self, on: bool) -> None:
+        """Open or close the objects table (no signal: the owner's remembered choice)."""
+        self.objects_toggle.blockSignals(True)
+        self.objects_toggle.setChecked(bool(on))
+        self.objects_toggle.blockSignals(False)
+        self.objects_table.setVisible(bool(on))
+        self._paint_objects_toggle()
+
+    def _on_objects_toggled(self, on: bool) -> None:
+        if on:                                         # nothing old: the owner looks for them at its next update
+            self.set_objects([])
+        self.objects_table.setVisible(on)
+        self._paint_objects_toggle()
+        self.objects_expanded_changed.emit(on)
+
+    def _paint_objects_toggle(self) -> None:
+        on = self.objects_toggle.isChecked()
+        self.objects_toggle.setIcon(icon('fa5s.chevron-down' if on else 'fa5s.chevron-right', _theme_colour('text')))
+        self.objects_toggle.setIconSize(QSize(11, 11))
+        # closed: the objects are not looked for at all (no cost), so no count either
+        self._objects_note.setText('Classified zone · largest first' if on else 'Click to show')
+
+    # Responsive breakpoints by the tab's width only (logical pixels, the same at any DPI scaling):
+    #   narrow   (< NARROW_PX)      header in 2 rows, Quality above Pixel Distribution
+    #   standard (NARROW_PX - WIDE_PX)  header in 1 row, Quality above Pixel Distribution
+    #   wide     (>= WIDE_PX)       header in 1 row, Quality and Pixel Distribution side by side
+    # KPI 2 columns, Statistics 3 columns and the collapsible Objects table in all three; the tab
+    # scrolls vertically when it is higher than its view.
+    NARROW_PX = 420
+    WIDE_PX = 700
+
+    @classmethod
+    def mode_for(cls, width: int) -> str:
+        """``'narrow'``, ``'standard'`` or ``'wide'`` for a tab this wide."""
+        if width < cls.NARROW_PX:
+            return 'narrow'
+        return 'standard' if width < cls.WIDE_PX else 'wide'
+
+    def layout_mode(self) -> str:
+        return self._layout_mode
+
+    def _apply_mode(self, mode: str) -> None:
+        """Arrange the charts for ``mode``: side by side in ``'wide'``, else one above the other."""
+        if mode == self._layout_mode:
+            return
+        side = mode == 'wide'
+        if self._layout_mode is None or side != (self._layout_mode == 'wide'):
+            for widget in (self.quality, self.hist_card):
+                self._charts.removeWidget(widget)
+            self._charts.addWidget(self.quality, 0, 0)
+            self._charts.addWidget(self.hist_card, 0, 1) if side else self._charts.addWidget(self.hist_card, 1, 0)
+            for column in range(2):
+                self._charts.setColumnStretch(column, 1 if (side or column == 0) else 0)
+        self._layout_mode = mode
+        self._fit_histogram()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        # the tab's own size (its scroll viewport is laid out only after this event)
+        self._apply_mode(self.mode_for(self.width()))
+        self._place_controls()
+        view = self.findChild(QScrollArea)
+        tab = view.viewport().height() if view is not None else self.height()
+        self._fit_histogram()
+
+    def _fit_histogram(self) -> None:
+        """Histogram height: :attr:`HISTOGRAM_SHARE` of the visible tab height for the plot and its
+        axes, plus the rows its mark labels need (the plot is never squeezed by them)."""
+        tab = self.height()                            # the tab's visible height
+        low, high = self.HISTOGRAM_PX                  # the histogram grows with the tab's height
+        rows = self.histogram.label_rows()
+        line = QFontMetrics(self.histogram.font()).height() + 2
+        if self._layout_mode == 'wide':                # beside Quality: as high as that card
+            self.histogram.setMinimumHeight(low // 2 + rows * line)
+            self.histogram.setMaximumHeight(16777215)
+            return
+        height = int(min(max(self.HISTOGRAM_SHARE * tab, low), high)) + rows * line
+        if self.histogram.minimumHeight() != height or self.histogram.maximumHeight() != height:
+            self.histogram.setFixedHeight(height)
+        self.quality.fit_donut()                       # the donut's height cap follows the tab's height
+
+    def _place_controls(self) -> None:
+        """Live/Batch and Reset Batch beside the title when they fit, else on a row below it, so
+        that a narrow tab is never wider than its view (nothing clipped at the right)."""
+        room = self.width() - 24 - 16                  # the page's side margins, a scroll bar
+        need = self.title.sizeHint().width() + 12 + self._controls.sizeHint().width()
+        below = self._layout_mode == 'narrow' or need > room   # narrow: 2 rows (also if 1 does not fit)
+        if below == (self._controls.parent() is not None and self._below.indexOf(self._controls) >= 0):
+            return
+        (self._header if below else self._below).removeWidget(self._controls)
+        (self._below if below else self._header).addWidget(self._controls)
+
+    @staticmethod
+    def _kpi(row: QHBoxLayout, caption_text: str, note_text: str) -> tuple:
+        """A headline card in ``row``: caption, large value, note; returns the three labels."""
+        card = QFrame()
+        card.setObjectName('kpiCard')
+        make_panel(card, accent='info', alt=True)
+        box = QVBoxLayout(card)
+        box.setContentsMargins(12, 10, 12, 10)
+        box.setSpacing(2)
+        caption, value, note = QLabel(caption_text), QLabel('—'), QLabel(note_text)
+        caption.setObjectName('kpiCaption')
+        value.setObjectName('kpiValue')
+        note.setObjectName('fieldLabel')
+        for label in (caption, value, note):
+            box.addWidget(label)
+        row.addWidget(card, stretch=1)
+        return caption, value, note
+
     # ----------------------------------------------------------------------------- setup ---
 
     def add_section(self, widget: QWidget) -> None:
@@ -759,8 +1188,8 @@ class RegressionPanel(QWidget):
         self.value_range = tuple(value_range)
         self.model_display_range = tuple(target.display_range) if target is not None else tuple(display_range)
         name = target.name if target is not None else 'value'
-        self.title.setText(f"{name[:1].upper()}{name[1:]} prediction")
-        self.mean_caption.setText(f"MEAN {name.upper()} OF OBJECTS (since reset)")
+        self.title.setText(f"{name[:1].upper()}{name[1:]} Prediction")
+        self.mean_caption.setText(f"MEAN {name.upper()}")
         units = f" {target.units}" if target is not None and target.units else ''
         decimals = target.decimals if target is not None else 2
         span = self.value_range[1] - self.value_range[0]
@@ -847,13 +1276,25 @@ class RegressionPanel(QWidget):
         """Quality distribution, histogram limits and the objects' range column for the threshold."""
         enabled, lower, upper, _ = self.threshold()
         self._recolour()
-        shares = range_shares(self._counts, self.value_range, lower, upper)
+        summary, counts = self._shown()
+        shares = range_shares(counts, self.value_range, lower, upper)
         limits = {v: self.threshold_box.limit_text(v) for v in ('below', 'in', 'above')}
-        self.quality.set_data(enabled, limits, shares, int(self._summary.get('n', 0)))
-        marks = [(self._summary.get('mean', np.nan), 'mean')] if self._summary else []
+        self.quality.set_data(enabled, limits, shares, int(summary.get('n', 0)))
+        inside = shares[1]
+        known = enabled and np.isfinite(inside)
+        self.lbl_in_range.setText(f"{100.0 * inside:.1f} %" if known else '—')
+        self.in_note.setText(f"Target: {limits['in']}" if enabled else 'Threshold off')
+        dot = (f'<span style="color:{_rgb_hex("in", self.verdict_colours())}">●</span>&nbsp;' if enabled else '')
+        self.in_caption.setText(f"{dot}IN RANGE")
+        mean = summary.get('mean', np.nan) if summary else np.nan
+        marks = [(mean, f"Mean {self._fmt(mean)}", 'text')] if np.isfinite(mean) else []
         if enabled:
-            marks += [(lower, ''), (upper, '')]
-        self.histogram.set_data(self._counts, self.value_range, self.display_range(), marks)
+            marks += [(lower, f"Lower Limit {self._fmt(lower)}", 'text_muted'),
+                      (upper, f"Upper Limit {self._fmt(upper)}", 'text_muted')]
+        title = self.target.label if self.target is not None else 'value'
+        self.histogram.set_data(counts, self.value_range, self.display_range(), marks,
+                                axis_title=f"{title[:1].upper()}{title[1:]}")
+        self._fit_histogram()
         self.objects_table.setColumnHidden(5, not enabled)
         self.set_objects(self._objects)
 
@@ -901,11 +1342,39 @@ class RegressionPanel(QWidget):
         decimals = self.target.decimals if self.target is not None else 2
         return '—' if value is None or not np.isfinite(value) else f"{value:.{decimals}f}"
 
-    def update_values(self, summary: dict, counts, objects: list | None = None) -> None:
-        """New statistics (``regression.summary``), the code histogram and (optionally) the objects."""
+    def update_values(self, summary: dict, counts, objects: list | None = None, live: tuple | None = None) -> None:
+        """New statistics (``regression.summary``), the code histogram, (optionally) the objects and
+        ``live``: ``(summary, counts)`` of the last :data:`regression.LIVE_SECONDS` (``None``: as batch)."""
         self._summary = dict(summary)
-        s = self._summary
+        self._counts = None if counts is None else np.array(counts, copy=True)
+        self._live = None if live is None else (dict(live[0]), None if live[1] is None else np.array(live[1]))
+        if objects is not None:
+            self._objects = list(objects)
+        self._show_values()
+
+    def live_mode(self) -> bool:
+        """True while the tab shows the last :data:`regression.LIVE_SECONDS` (else the batch)."""
+        return self._mode.checkedId() == 0
+
+    def set_live_mode(self, on: bool) -> None:
+        self._mode.button(0 if on else 1).setChecked(True)
+        self._show_values()
+
+    def _shown(self) -> tuple:
+        """``(summary, counts)`` the tab shows: live or batch."""
+        if self.live_mode() and self._live is not None:
+            return self._live
+        return self._summary, self._counts
+
+    def _show_values(self) -> None:
+        s, _ = self._shown()
+        live = self.live_mode()
         self.lbl_mean.setText(self._fmt(s.get('mean', np.nan)))
+        basis = f'Last {LIVE_SECONDS:g} s' if live else 'Since reset'
+        self.mean_note.setText(f'Object pixels · {basis}')
+        self.quality.scope.setText(f'Live · {LIVE_SECONDS:g} s' if live else 'Batch')
+        self.quality.footnote.setText(f'Share of object pixels in the last {LIVE_SECONDS:g} s' if live
+                                      else 'Share of object pixels since batch reset')
         self._values['median'].setText(self._fmt(s.get('median', np.nan)))
         sd = s.get('sd', np.nan)
         self._values['sd'].setText('—' if not np.isfinite(sd) else self._fmt(sd))
@@ -915,15 +1384,18 @@ class RegressionPanel(QWidget):
         self._values['object_share'].setText(f"{100.0 * s.get('object_share', 0.0):.1f} %")
         out = s.get('out_of_range', 0.0)
         lo, hi = self.value_range
-        self._values['out_of_range'].setText(f"{100.0 * out:.1f} %  (valid {lo:g} – {hi:g})")
+        self._values['out_of_range'].setText(f"{100.0 * out:.1f} %")
+        units = f" {self.target.units}" if self.target is not None and self.target.units else ''
+        self.out_note.setText(f"*Outside the valid range of the model ({lo:g}–{hi:g}{units})")
+        n = int(s.get('n', 0))
+        self.hist_pixels.setText(f"{n:,} px" if n else '')
         self._values['out_of_range'].setProperty('state', 'warn' if out > 0.05 else '')
-        self._counts = None if counts is None else np.array(counts, copy=True)
-        if objects is not None:
-            self._objects = list(objects)
         self._show_threshold()                         # quality donut, histogram, objects
 
     def set_objects(self, objects: list) -> None:
         self._objects = list(objects)
+        if not self.objects_expanded():
+            return                                     # closed: nothing to fill
         table = self.objects_table
         table.setRowCount(len(objects))
         for r, obj in enumerate(objects):

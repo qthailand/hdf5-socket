@@ -54,8 +54,15 @@ class DonutChart(QWidget):
 
     HOLE = 0.64          # inner radius / outer radius: a thick ring
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None, ring: float | None = None, value_font: float | None = None,
+                 label_font: float | None = None) -> None:
+        """``ring``: ring thickness, ``value_font`` / ``label_font``: pixel size of the centre value
+        and its label, each a fraction of the diameter (so that the chart keeps its proportions at
+        any size); ``None``: the defaults (:attr:`HOLE`, point sizes from the hole)."""
         super().__init__(parent)
+        if ring is not None:
+            self.HOLE = 1.0 - 2.0 * float(ring)
+        self._value_font, self._label_font = value_font, label_font
         self._slices = []    # [(name, QColor, percent, pixels)]
         self._hover = None
         self.setMouseTracking(True)
@@ -149,13 +156,19 @@ class DonutChart(QWidget):
         name, _, pct, _ = self._slices[self._hover if self._hover is not None else 0]
         big = QFont(self.font())
         big.setBold(True)
-        big.setPointSizeF(max(10.0, inner_r / 3.4))
+        if self._value_font:
+            big.setPixelSize(max(8, int(round(2 * radius * self._value_font))))
+        else:
+            big.setPointSizeF(max(10.0, inner_r / 3.4))
         p.setFont(big)
         p.setPen(_theme_colour('text'))
         p.drawText(QRectF(inner.left(), centre.y() - inner_r * 0.62, inner.width(), inner_r * 0.72),
                    Qt.AlignHCenter | Qt.AlignBottom, f"{pct:.1f}%")
         small = QFont(self.font())
-        small.setPointSizeF(max(8.0, inner_r / 6.5))
+        if self._label_font:
+            small.setPixelSize(max(7, int(round(2 * radius * self._label_font))))
+        else:
+            small.setPointSizeF(max(8.0, inner_r / 6.5))
         p.setFont(small)
         p.setPen(_theme_colour('text_muted'))
         text = QFontMetrics(small).elidedText(name, Qt.ElideRight, int(inner.width() * 0.8))

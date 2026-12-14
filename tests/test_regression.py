@@ -624,6 +624,8 @@ def test_gui_shows_a_moisture_map_and_summary(window):
     assert 5.0 < summary['mean'] < 60.0 and summary['median'] == pytest.approx(summary['mean'], abs=8.0)
     assert w.regression_panel.lbl_mean.text().endswith(' %')
     assert 0.3 < summary['object_share'] < 0.7                    # half of the cube is belt
+    assert w.regression_panel.objects == []                       # table closed: no objects looked for
+    w.regression_panel.objects_toggle.click()                     # open it: they come
     assert refresh_until(app, w, lambda: len(w.regression_panel.objects) > 0)
     assert w.regression_panel.objects_table.rowCount() == len(w.regression_panel.objects)
     # colour range: the map's LUT follows it (the map holds value codes: history recolours too)
@@ -678,12 +680,13 @@ def test_gui_sorting_threshold_quality_donut_and_map(window):
     box.upper_spin.setValue(40.0)
     box.enable.setChecked(True)
     assert panel.threshold() == (True, 20.0, 40.0, False)
+    panel.set_objects_expanded(True)
     assert refresh_until(app, w, lambda: len(panel.quality.donut.slices()) > 0 and len(panel.objects) > 0)
     slices = panel.quality.donut.slices()
-    assert [name for name, _, _ in slices][0] == 'In range'
+    assert [name for name, _, _ in slices][0] == 'In Range'
     assert sum(pct for _, pct, _ in slices) == pytest.approx(100.0)
     shares = regression.range_shares(w._last_snapshot.counts, w._regression.value_range, 20.0, 40.0)
-    assert shares[1] == pytest.approx(next(pct for n, pct, _ in slices if n == 'In range') / 100.0, abs=0.02)
+    assert shares[1] == pytest.approx(next(pct for n, pct, _ in slices if n == 'In Range') / 100.0, abs=0.02)
     assert box.limit_labels['below'].text() == '< 20.0 %' and box.limit_labels['above'].text() == '> 40.0 %'
     assert not panel.objects_table.isColumnHidden(5)
     verdicts = {panel.objects_table.item(r, 5).text() for r in range(panel.objects_table.rowCount())}
@@ -697,7 +700,7 @@ def test_gui_sorting_threshold_quality_donut_and_map(window):
                                                                    colours=colours))
     assert box.bar.colours == colours and panel.quality.colours == colours
     donut = {name: colour.name().upper() for name, colour, *_ in panel.quality.donut._slices}
-    assert donut['In range'] == '#%02X%02X%02X' % colours['in']
+    assert donut['In Range'] == '#%02X%02X%02X' % colours['in']
     from model_catalog import probe_model
     w._on_model_chosen(probe_model(classes, w._pipeline.plans, w.config.model.band_tolerance_nm))
     assert refresh_until(app, w, lambda: w._shown_generation == 1)
@@ -1395,3 +1398,173 @@ def test_panel_spins_floor_at_zero_for_non_negative_models():
     assert _spin_floor((0.0, 50.0)) == 0.0
     assert _spin_floor((2.0, 50.0)) == 0.0
     assert _spin_floor((-10.0, 10.0)) == -30.0
+
+
+def test_live_window_last_seconds_and_reset():
+    from regression import LiveWindow
+    w = LiveWindow(10.0)
+    c = np.zeros(256)
+    for t in range(0, 31):                      # 5 pixels of code 3 every second
+        c[3] += 5
+        counts, stats = w.push(float(t), c, np.array([c[3], c[3] * 2.0, 0.0, 0.0]))
+    assert counts[3] == 50 and stats[0] == 50  # the last 10 s only
+    c2 = np.zeros(256); c2[7] = 4               # Reset Batch: counts went down -> window restarts
+    counts, _ = w.push(31.0, c2, None)
+    assert counts[7] == 4 and counts[3] == 0
+
+
+def test_panel_live_toggle_shows_live_numbers():
+    from PyQt5.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    from widgets.regression_panel import RegressionPanel
+    from hsi_package import TargetSpec
+    p = RegressionPanel()
+    p.setup(TargetSpec('moisture', '%', (0.0, 10.0), (0.0, 10.0), 2), (0.0, 10.0), (0.0, 10.0), None)
+    batch = {'n': 1000, 'mean': 5.0, 'sd': 1.0, 'median': 5.0, 'p10': 4.0, 'p90': 6.0,
+             'out_of_range': 0.0, 'object_share': 0.5}
+    live = dict(batch, n=10, mean=8.0)
+    p.update_values(batch, np.ones(256), [], (live, np.ones(256)))
+    assert p.lbl_mean.text() == '5.00 %' and not p.live_mode()
+    p.set_live_mode(True)
+    assert p.lbl_mean.text() == '8.00 %' and 'Last 10 s' in p.mean_note.text()
+    assert p.summary['mean'] == 5.0             # summary stays the batch's
+
+
+def test_quality_donut_relative_size():
+    """Donut = 40 % of the card's inner width; the card at most ~38 % of the tab's visible height."""
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    from widgets.regression_panel import RegressionPanel
+    p = RegressionPanel()
+    p.setAttribute(Qt.WA_DontShowOnScreen)
+    q = p.quality
+    for w, h in ((420, 1600), (690, 1600)):          # standard layout, tall: the width decides
+        p.resize(w, h); p.show(); app.processEvents(); app.processEvents()
+        inner = q.contentsRect().width() - 24
+        assert abs(q.donut.width() - 0.40 * inner) <= 2 and q.donut.height() == q.donut.width()
+        legend = q._legend_cell                                               # legend: limited width,
+        assert legend.width() <= max(1.25 * q.donut.width() + 1, legend.minimumSizeHint().width())  # never clipped
+    p.resize(900, 600); app.processEvents(); app.processEvents()
+    assert q.donut.width() < 0.40 * (q.contentsRect().width() - 24)       # the height cap
+    assert q.height() <= 0.40 * 600                                        # room left for the rest
+    assert abs(1.0 - 2 * 0.18 - q.donut.HOLE) < 1e-9
+
+
+def test_regression_tab_never_wider_than_its_view():
+    """A narrow side tab: the controls move below the title and nothing is clipped at the right."""
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QApplication, QScrollArea
+    app = QApplication.instance() or QApplication([])
+    from widgets.regression_panel import RegressionPanel
+    p = RegressionPanel()
+    p.setAttribute(Qt.WA_DontShowOnScreen)
+    for w in (800, 340, 560):                   # also narrower again after wide
+        p.resize(w, 900); p.show(); app.processEvents(); app.processEvents()
+        view = p.findChild(QScrollArea)
+        assert view.widget().width() <= view.viewport().width()
+        q = p.quality
+        assert q._legend_cell.geometry().right() <= q.contentsRect().right()
+
+
+def test_objects_table_collapses_and_histogram_follows_height():
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    from widgets.regression_panel import RegressionPanel
+    p = RegressionPanel()
+    p.setAttribute(Qt.WA_DontShowOnScreen)
+    p.resize(500, 700); p.show(); app.processEvents()
+    assert not p.objects_expanded() and not p.objects_table.isVisible()        # closed by default
+    seen = []
+    p.objects_expanded_changed.connect(seen.append)
+    p.objects_toggle.click(); app.processEvents()
+    assert p.objects_table.isVisible() and seen == [True]
+    p.set_objects_expanded(False)                                             # restore: no signal
+    assert not p.objects_table.isVisible() and seen == [True]
+    small = p.histogram.height()
+    p.resize(500, 1400); app.processEvents()
+    assert p.histogram.height() > small >= 150
+
+
+def test_histogram_ticks_and_mark_labels():
+    from widgets.regression_panel import nice_ticks, _tick_text
+    t = nice_ticks(0.0, 3.0, 6)
+    assert list(t) == [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0]
+    assert not np.signbit(t).any() and _tick_text(-0.0, 0.5) == '0.0'
+    assert list(nice_ticks(0.0, 3.0, 3)) == [0.0, 1.0, 2.0, 3.0]
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    from widgets.regression_panel import RegressionPanel
+    from hsi_package import TargetSpec
+    p = RegressionPanel()
+    p.setup(TargetSpec('mitragynine', '%', (0.0, 3.0), (0.0, 3.0), 2), (0.0, 3.0), (0.0, 3.0), None)
+    p.set_threshold(True, 0.0, 1.5)
+    p.update_values({'n': 10, 'mean': 1.01}, np.ones(256), [], None)
+    labels = [m[1] for m in p.histogram._marks]
+    assert labels == ['Mean 1.01 %', 'Lower Limit 0.00 %', 'Upper Limit 1.50 %']
+    assert p.histogram.axis_title == 'Mitragynine (%)'
+
+
+def test_breakpoints_by_width_only():
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    from widgets.regression_panel import RegressionPanel
+    assert [RegressionPanel.mode_for(w) for w in (380, 419, 420, 699, 700, 900)] == \
+        ['narrow', 'narrow', 'standard', 'standard', 'wide', 'wide']
+    p = RegressionPanel()
+    p.setAttribute(Qt.WA_DontShowOnScreen)
+    for w, h in ((800, 600), (800, 1200)):                      # wide: side by side at any height
+        p.resize(w, h); p.show(); app.processEvents(); app.processEvents()
+        q, g = p.quality.geometry(), p.hist_card.geometry()
+        assert p.layout_mode() == 'wide' and abs(q.top() - g.top()) <= 1 and g.left() > q.right()
+    p.resize(560, 1200); app.processEvents(); app.processEvents()
+    q, g = p.quality.geometry(), p.hist_card.geometry()
+    assert p.layout_mode() == 'standard' and g.top() > q.bottom()          # one above the other
+    assert p._header.indexOf(p._controls) >= 0                              # header in 1 row
+    p.resize(400, 1200); app.processEvents(); app.processEvents()
+    assert p.layout_mode() == 'narrow' and p._below.indexOf(p._controls) >= 0   # header in 2 rows
+
+
+def test_live_batch_switches_every_chart_but_not_the_objects():
+    from PyQt5.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    from widgets.regression_panel import RegressionPanel
+    from hsi_package import TargetSpec
+    import regression
+    p = RegressionPanel()
+    vr = (0.0, 3.0)
+    p.setup(TargetSpec('mitragynine', '%', vr, vr, 2), vr, vr, None)
+    p.set_threshold(True, 0.0, 1.5)
+    p.set_objects_expanded(True)
+
+    def stats(values):
+        v = np.asarray(values, np.float32); ok = np.ones(v.size, bool)
+        c = np.bincount(regression.encode(v, ok, vr), minlength=256).astype(float)
+        return regression.summary(regression.line_stats(v, ok, vr), c, vr), c
+    batch, live = stats(np.full(1000, 1.0)), stats(np.full(10, 2.5))      # live: all above the range
+    objects = [{'pixels': 30, 'mean': 1.0, 'median': 1.0, 'min': 0.9, 'max': 1.1, 'rows': (0, 5), 'columns': (0, 5)}]
+    p.update_values(batch[0], batch[1], objects, live)
+    shown = lambda: (p.lbl_mean.text(), p.lbl_in_range.text(), p.quality.shown_shares['in'],
+                     p._values['n'].text(), float(p.histogram.bars().sum()), p.objects_table.rowCount())
+    b = shown()
+    p.set_live_mode(True)
+    l = shown()
+    assert b[:5] != l[:5] and all(x != y for x, y in zip(b[:5], l[:5]))   # every chart changed
+    assert l[1] == '0.0 %' and l[3] == '10' and b[5] == l[5] == 1           # objects: the map's, both modes
+
+
+def test_wide_cards_titles_on_one_line():
+    """Wide layout: Quality stretched to the histogram's height keeps its title at the top."""
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    from widgets.regression_panel import RegressionPanel
+    p = RegressionPanel()
+    p.setAttribute(Qt.WA_DontShowOnScreen)
+    p.resize(800, 1000); p.show(); app.processEvents(); app.processEvents()
+    quality_title = p.quality.title.mapTo(p, p.quality.title.rect().topLeft()).y()
+    hist_title = p.hist_pixels.mapTo(p, p.hist_pixels.rect().topLeft()).y()
+    assert abs(quality_title - hist_title) <= 4
