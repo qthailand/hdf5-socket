@@ -584,6 +584,166 @@ def next_steps(blocks) -> list:
     return items
 
 
+@dataclass
+class ModelReview:
+    """What the Setup tab's Model page shows: one verdict, the checks behind it, the model card."""
+    state: str                                     # ok | warn | error
+    title: str
+    detail: str = ''
+    actions: list = field(default_factory=list)    # [(action id, button text)], the fix first
+    checks: list = field(default_factory=list)     # [(name, value, state)]
+    card: list = field(default_factory=list)       # [(label, value)]
+    name: str = ''
+    session: bool = False                          # a quick model of this session (not saved)
+    subtitle: str = ''                             # algorithm · classes
+    tiles: list = field(default_factory=list)      # [(key, caption, value, sub, state)]
+    steps: list = field(default_factory=list)      # model pipeline: [(title, sub)]
+
+
+#: what a model chain step does, for the Model page's pipeline strip
+_STEP_TEXT = {'SNV': 'spectral normalisation', 'StandardScaler': 'scaling', 'L2 norm': 'unit length',
+              'per-band min-max': 'scaling', 'Kubelka-Munk': 'absorbance'}
+
+
+def model_steps(classifier, n_bands: int | None, n_classes: int) -> list:
+    """``[(title, sub)]`` from the camera input to the classes, as the model computes them: a model
+    package's own chain, else the input and the model."""
+    package = getattr(classifier, 'package', None)
+    chain = getattr(package, 'chain', None) if package is not None else None
+    if not chain:
+        units = getattr(classifier, 'input_units', 'any')
+        first = ('Input', ', '.join(x for x in (f"{n_bands} bands" if n_bands else '', units if units != 'any'
+                                                 else '') if x))
+        return [first, (model_kind(classifier), f"{n_classes} classes")]
+    tokens = [t.strip() for t in str(chain).split('->')]
+    steps = []
+    for i, token in enumerate(tokens):
+        bands = re.fullmatch(r'(\w+) (\d+) bands', token)
+        if i == 0 and bands:
+            steps.append(('Input', f"{bands.group(2)} bands, {bands.group(1)}"))
+        elif re.fullmatch(r'\d+ bands', token):
+            steps.append(('Band selection', token))
+        elif token.startswith('PCA '):
+            steps.append(('PCA', f"{token[4:]} components"))
+        elif i == len(tokens) - 1:
+            match = re.fullmatch(r'(.+?) (\d+ classes)', token)
+            steps.append((match.group(1), match.group(2)) if match else (token, ''))
+        else:
+            steps.append((token, _STEP_TEXT.get(token, '')))
+    return steps
+
+
+def model_kind(classifier) -> str:
+    """Algorithm of a model for people: the package's own name, 'quick model' for a session model."""
+    if getattr(classifier, 'session', False):
+        return 'linear SGD (quick model)'
+    package = getattr(classifier, 'package', None)
+    if package is not None and getattr(package, 'algorithm', None):
+        return str(package.algorithm)
+    name = type(classifier).__name__
+    return {'PushbroomLineClassifier': 'linear (fused weights)'}.get(name, name)
+
+
+def model_review(pipeline, blocks, bands_inside: bool | None = None, has_training: bool = False) -> ModelReview:
+    """The Model page from the blocks of :func:`describe`: the verdict and the one action that fixes
+    it first, a check per thing the model depends on, and the model card.
+
+    ``bands_inside``: the model bands lie inside the input's wavelength range (None: unknown);
+    ``has_training``: the model brings training spectra to compare the input with.
+    """
+    by_key = {b.key: b for b in blocks}
+    model, sensor, refl = by_key['model'], by_key.get('sensor'), by_key.get('reflectance')
+    classifier = pipeline.classifier
+    rows = dict(model.rows)
+    units = getattr(classifier, 'input_units', 'any')
+    receives = input_text(pipeline)
+    session = bool(getattr(classifier, 'session', False))
+    name = rows.get('Model') or model.line1
+    units_wrong = units != 'any' and (units == 'reflectance') != receives.startswith('Reflectance')
+
+    checks = [('Units', f"expects {units}, receives {receives.split(' (')[0].lower()}",
+               'error' if units_wrong else 'ok')]
+    peak = dict(sensor.rows).get('Peak signal') if sensor is not None else None
+    low_signal = sensor is not None and sensor.state == 'warn' and 'Peak signal' in sensor.note
+    clipped = sensor is not None and sensor.state == 'warn' and 'full scale:' in sensor.note and not low_signal
+    if peak is not None:
+        checks.append(('Signal', f"peak {peak}", 'warn' if low_signal or clipped else 'ok'))
+    if units == 'reflectance' and refl is not None:
+        checks.append(('Reflectance', refl.line1 or refl.state, 'ok' if refl.state == 'ok' else
+                       'error' if units_wrong else refl.state if refl.state in ('warn', 'error') else 'off'))
+    bands = rows.get('Bands', 'n/a')
+    checks.append(('Bands', bands.split(';')[0].replace('by wavelength: ', ''),
+                   'off' if bands_inside is None else 'ok' if bands_inside else 'error'))
+    checks.append(('Training spectra', 'in the model' if has_training else 'none in the model',
+                   'ok' if has_training else 'off'))
+
+    actions = []
+    if units_wrong:
+        state = 'error'
+        title = f"Model can't run: it expects {units}, it receives {receives.split(' (')[0].lower()}"
+        if units == 'reflectance':
+            fix = 'calibrate reflectance with the white standard'
+            actions.append(('reflectance', 'Calibrate reflectance…'))
+        else:
+            fix = 'switch Reflectance off'
+            actions.append(('toggle:reflectance', 'Switch Reflectance off'))
+        if low_signal:
+            detail = (f"Fix the light first (peak {peak}), then {fix}; or train a quick model on what the "
+                      "camera sends now.")
+            actions.insert(0, ('sensor', 'Sensor settings…'))
+        else:
+            detail = f"{fix[0].upper()}{fix[1:]}, or train a quick model on what the camera sends now."
+    elif bands_inside is False:
+        state, title = 'error', "Model can't run: its bands lie outside the camera input"
+        detail = 'Choose a model made for this camera, or train a quick model on what the camera sends now.'
+    elif model.state == 'warn' or low_signal or clipped:
+        state, title = 'warn', f"Model runs; check {'the signal' if low_signal or clipped else 'the note below'}"
+        detail = (sensor.note if low_signal or clipped else model.note)
+        if low_signal or clipped:
+            actions.append(('sensor', 'Sensor settings…'))
+    else:
+        state, title = 'ok', f"Model ready: {name} receives {receives.split(' (')[0].lower()}"
+        detail = model.note
+    actions.append(('train', 'Train on the fly…'))
+
+    classes = rows.get('Classes', 'n/a')
+    card = [('Type', model_kind(classifier)), ('Classes', classes),
+            ('Trained on', units + ('' if getattr(classifier, 'input_units_declared', True) or units == 'any'
+                                    else ' (assumed: not declared)')),
+            ('Bands', bands.split(';')[0].replace('by wavelength: ', ''))]
+    for key in ('Predicts', 'Valid range', 'Fit'):
+        if key in rows:
+            card.insert(1, (key, rows[key]))
+    card.append(('Source', 'this session only: gone when the program closes' if session else 'model file'))
+
+    # tiles: what the model needs against what the camera gives
+    names = list((getattr(classifier, 'category_names', {}) or {}).values())
+    kind = model_kind(classifier)
+    found = re.search(r'(\d+) bands ([\d.]+)-([\d.]+) nm', bands)
+    n_bands = int(found.group(1)) if found else None
+    given = receives.split(' (')[0]
+    tiles = [('input', 'Input domain', given, f"model needs {units}" if units_wrong else 'compatible',
+              'error' if units_wrong else 'ok')]
+    if n_bands is not None:
+        tiles.append(('bands', 'Spectral bands', f"{n_bands} / {n_bands}" if bands_inside is not False
+                      else f"0 / {n_bands}", 'matched' if bands_inside else 'outside the input' if bands_inside
+                      is False else 'by index', 'ok' if bands_inside else 'error' if bands_inside is False else 'off'))
+        tiles.append(('range', 'Wavelength range', f"{float(found.group(2)):.0f} – {float(found.group(3)):.0f} nm",
+                      'model bands', 'off'))
+    steps = model_steps(classifier, n_bands, len(names))
+    middle = [t for t, _ in steps[1:-1] if t != 'Band selection']
+    tiles.append(('prep', 'Preprocessing', ' → '.join(middle) if middle else 'none',
+                  'in the model' if middle else 'raw input', 'off'))
+    tiles.append(('classes', 'Classes', f"{len(names)} classes" if names else 'n/a',
+                  ', '.join(str(n) for n in names), 'off'))
+    if peak is not None:
+        tiles.append(('signal', 'Signal', peak.split(' of ')[0].split(' ·')[0], 'too low: mostly noise' if low_signal
+                      else 'pixels clipped' if clipped else 'peak of full scale', 'warn' if low_signal or clipped
+                      else 'ok'))
+    subtitle = ' · '.join(x for x in (kind, f"{len(names)} classes" if names else '') if x)
+    return ModelReview(state, title, detail, actions, checks, card, name, session, subtitle, tiles, steps)
+
+
 def slit_profiles(pipeline, snapshot=None) -> tuple[list, str]:
     """Brightness along the slit (mean over bands, 1 = brightest row) for the profile plot.
 

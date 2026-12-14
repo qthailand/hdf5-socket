@@ -37,8 +37,8 @@ from modules.compute_runtime import get_compute_capabilities, initialize_compute
 from modules.sharpness import sharpness_score
 from model_catalog import entry_classifier, has_background, scan_models_isolated, session_entry
 from pipeline import CUT_CLASS, LOST_CLASS, build_pipeline
-from pipeline_overview import (calibration_files, describe, flatfield_state, input_text, next_steps, slit_profiles,
-                               status_items)
+from pipeline_overview import (calibration_files, describe, flatfield_state, input_text, model_review, next_steps,
+                               slit_profiles, status_items)
 from quick_model import LabelSet
 from regression import (BACKGROUND_CODE, COLORMAPS, canonical_colormap, colormap_name, colour_hex,
                         histogram_quantiles, objects as find_objects, summary as value_summary, threshold_lut, LiveWindow,
@@ -51,10 +51,11 @@ from widgets.class_legend_widget import ClassLegendWidget
 from widgets.composition_widget import CompositionWidget
 from widgets.focus_panel import FocusPanel
 from widgets.collapsible_splitter import GRIP_WIDTH, CollapsedBar, GripSplitter
+from widgets.model_page import ModelPage
 from widgets.model_selector import ModelSelector, display_name
 from widgets.performance_panel import PerformancePanel, ThroughputStrip
 from modules.profiling import nvtx as _nv
-from widgets.line_plot import LinePlot, RangeBar
+from widgets.line_plot import LinePlot
 from widgets.pipeline_view import PipelineView, drop_widget as _drop
 from widgets.reflectance_dialog import ReflectanceDialog
 from widgets.regression_panel import ColorBar, RegressionPanel
@@ -276,30 +277,17 @@ class PushbroomScannerMainWindow(QMainWindow):
         self._side_button.setToolTip("Show / hide the results panel (Composition, Materials)")
         self._side_button.toggled.connect(self._set_side_visible)
 
-        self._reflectance_button = QPushButton("Reflectance…")
-        self._reflectance_button.setObjectName("toggleButton")
-        self._reflectance_button.setToolTip("Calibrate reflectance: grab an image, zoom and draw the white standard "
-                                            "in the settings window (bound to the current camera values)")
-        self._reflectance_button.clicked.connect(self._open_reflectance_dialog)
-        self._train_button = QPushButton("Train…")
-        self._train_button.setObjectName("toggleButton")
-        self._train_button.setToolTip("Quick model for system tests: mark areas of the newest lines per class, "
-                                      "train a linear SGD model and switch to it.\nNothing is saved: the model and "
-                                      "its labels are gone when the program closes.")
+        # Train on the fly sits on the Model page (its card); Sensor and Reflectance are the
+        # pipeline blocks' and Next steps' buttons.
+        self._train_button = QPushButton("Train on the fly…")
+        self._train_button.setToolTip("Quick model on what the camera sends now: mark areas of the newest lines "
+                                      "per class, train a linear SGD model and switch to it.\nNothing is saved: the "
+                                      "model and its labels are gone when the program closes.")
         self._train_button.clicked.connect(self._open_quick_model_dialog)
-        self._sensor_button = QPushButton("Sensor…")
-        self._sensor_button.setObjectName("toggleButton")
-        self._sensor_button.setToolTip("Exposure, gain and bin of the camera (restarts the pipeline; the dark, "
-                                       "Smile and wavelength files follow the new values)")
-        self._sensor_button.clicked.connect(self._open_sensor_dialog)
-        self._sensor_button.setVisible(self._live)
 
         backend_row = QHBoxLayout()
         backend_row.addWidget(self._preview_button)
         backend_row.addWidget(self._focus_button)
-        backend_row.addWidget(self._sensor_button)
-        backend_row.addWidget(self._reflectance_button)
-        backend_row.addWidget(self._train_button)
         caption = QLabel("Correction backend")
         caption.setObjectName("metricCaption")
         backend_row.addWidget(caption)
@@ -520,6 +508,12 @@ class PushbroomScannerMainWindow(QMainWindow):
         diagnostic_layout = QVBoxLayout(diagnostics)
         diagnostic_layout.setContentsMargins(0, 0, 0, 0)
         diagnostic_layout.addWidget(self.performance_panel, stretch=1)
+        # formerly Setup's Advanced: line rate, correction backend, step switches, every value's source
+        caption = QLabel('LINE RATE, CORRECTION BACKEND, STEP SWITCHES, WHERE EVERY VALUE CAME FROM')
+        caption.setObjectName('workspaceTitle')
+        diagnostic_layout.addWidget(caption)
+        self._bottom_pane.setMinimumHeight(220)
+        diagnostic_layout.addWidget(self._bottom_pane)
         self._status_label.setWordWrap(True)
         diagnostic_layout.addWidget(self._status_label)
         diagnostic_scroll = QScrollArea()
@@ -574,6 +568,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         self.pipeline_view.action_requested.connect(self._on_pipeline_action)
         self.pipeline_view.selected_changed.connect(self._show_workspace)
         self._last_snapshot = None
+        self._last_blocks = None                   # describe() of the last pipeline view refresh
         self._profile_snapshot = None              # 'Check with white': the model input at that moment
         self._temperature_history = deque(maxlen=8640)   # (wall time, °C): 24 h at one point per 10 s
         setup.addWidget(self.pipeline_view)
@@ -691,40 +686,16 @@ class PushbroomScannerMainWindow(QMainWindow):
         profile.addLayout(row)
         profile.addStretch()
 
-        # model: its bands inside the input range, and what it receives against its training spectra
-        # (expects / receives / classes are in the detail panel on the right)
-        self._model_page = QWidget()
-        model = QVBoxLayout(self._model_page)
-        model.setContentsMargins(0, 0, 0, 0)
-        model.setSpacing(6)
-        caption = QLabel('BANDS: MODEL INSIDE THE CAMERA INPUT')
-        caption.setObjectName('workspaceTitle')
-        model.addWidget(caption)
-        self.band_bar = RangeBar()
-        model.addWidget(self.band_bar)
-        self._model_summary = QLabel('')               # band check in words
-        self._model_summary.setObjectName('rowSource')
-        self._model_summary.setWordWrap(True)
-        model.addWidget(self._model_summary)
-        caption = QLabel('MODEL INPUT NOW  vs  TRAINING MEAN (model bands)')
-        caption.setObjectName('workspaceTitle')
-        model.addWidget(caption)
-        self.model_plot = LinePlot('', x_format=lambda x: f"{x:.0f} nm")
-        self.model_plot.setMinimumHeight(180)
-        self.model_plot.setMaximumHeight(360)
-        model.addWidget(self.model_plot, stretch=1)
-        self._model_note = QLabel('')
-        self._model_note.setObjectName('pipelineNote')
-        self._model_note.setWordWrap(True)
-        model.addWidget(self._model_note)
-        row = QHBoxLayout()
-        choose = QPushButton('Choose model…')
-        choose.setObjectName('quietButton')
-        choose.clicked.connect(lambda: self._on_pipeline_action('model'))
-        row.addWidget(choose)
-        row.addStretch()
-        model.addLayout(row)
-        model.addStretch()
+        # model: can it run on this input (verdict + checks), what it says now, its input against the
+        # training spectra; the model card replaces the block detail on the right
+        self._model_page = ModelPage(self._train_button)
+        self._model_page.action_requested.connect(self._on_pipeline_action)
+        self._model_page.use_requested.connect(self._use_session_model)
+        self.band_bar = self._model_page.band_bar
+        self._model_summary = self._model_page.summary
+        self.model_plot = self._model_page.plot
+        self._model_note = self._model_page.note
+        self._share_history = deque()                   # (monotonic s, pixels per class id) per refresh
 
         self._work_stack = QStackedWidget()
         self._work_stack.setObjectName('setupStack')
@@ -758,6 +729,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         right_layout.addWidget(files)
         right_layout.addStretch()
         right.setMinimumWidth(320)
+        self._setup_right = right                       # hidden on the Model page (it uses the full width)
 
         middle = QSplitter(Qt.Horizontal)
         middle.setObjectName('setupSplitter')
@@ -768,27 +740,14 @@ class PushbroomScannerMainWindow(QMainWindow):
         middle.setStretchFactor(0, 3)
         middle.setStretchFactor(1, 2)
         setup.addWidget(middle, stretch=1)
-
-        self._advanced_button = QPushButton('▸  Advanced: line rate, correction backend, step switches, '
-                                            'where every value came from')
-        self._advanced_button.setObjectName('advancedToggle')
-        self._advanced_button.setCheckable(True)
-        self._advanced_scroll = QScrollArea()
-        self._advanced_scroll.setWidgetResizable(True)
-        self._advanced_scroll.setWidget(self._bottom_pane)
-        self._advanced_scroll.setMinimumHeight(220)
-        self._advanced_scroll.setVisible(False)
-        self._advanced_button.toggled.connect(self._set_advanced_visible)
-        setup.addWidget(self._advanced_button)
-        setup.addWidget(self._advanced_scroll)
-
-    def _set_advanced_visible(self, visible: bool) -> None:
-        self._advanced_scroll.setVisible(visible)
-        self._advanced_button.setText(('▾' if visible else '▸') + self._advanced_button.text()[1:])
+        # The former Advanced fold (line rate, backend, step switches, sources) is on Diagnostics.
 
     def _show_workspace(self, key: str) -> None:
-        """The workspace of the selected block (sensor, slit profile or model)."""
-        self._work_stack.setCurrentWidget(self._pages[self._WORKSPACES.get(key, 'sensor')])
+        """The workspace of the selected block (sensor, slit profile or model). The Model page takes
+        the full width: it holds the model's details and the calibration files itself."""
+        page = self._pages[self._WORKSPACES.get(key, 'sensor')]
+        self._work_stack.setCurrentWidget(page)
+        self._setup_right.setVisible(key != 'model')   # 2×2 bin keeps its detail (its switch is there)
         self._refresh_workspace()
 
     def _build_sensor_form(self) -> None:
@@ -978,61 +937,112 @@ class PushbroomScannerMainWindow(QMainWindow):
         return None
 
     def _refresh_model_page(self) -> None:
-        """Model bands inside the input range; the model input now against the training means."""
+        """Verdict and checks, the class shares of the last seconds, the model input against the
+        training means in the model bands, and the model card."""
         plan = self._pipeline.plans[0]
-        block = next((b for b in describe(self._pipeline)[1] if b.key == 'model'), None)
+        blocks = self._last_blocks or describe(self._pipeline, self._last_snapshot,
+                                               needed_fps=self._square_pixel_fps(), live=self._live)[1]
+        block = next((b for b in blocks if b.key == 'model'), None)
         rows = dict(block.rows) if block is not None else {}
         wl = None if plan.wavelengths is None else np.asarray(plan.wavelengths, np.float64)
         train_wl, train = self.spectrum_panel.training_reference()
         model_wl = self._model_bands(plan.columns, wl) if wl is not None and wl.size else None
         if model_wl is None and train_wl.size:
             model_wl = np.asarray(train_wl, np.float64)
-        inside = model_wl is None or wl is None or not wl.size or \
-            (model_wl.min() >= wl.min() - 1.0 and model_wl.max() <= wl.max() + 1.0)
+        known = model_wl is not None and wl is not None and wl.size
+        inside = not known or (model_wl.min() >= wl.min() - 1.0 and model_wl.max() <= wl.max() + 1.0)
+        review = model_review(self._pipeline, blocks, bands_inside=bool(inside) if known else None,
+                              has_training=bool(train))
+        by_key = {b.key: b for b in blocks}
+        files = [(title, by_key[k].line1) for k, title in (('flatfield', 'Flat-field'), ('reflectance', 'Reflectance'))
+                 if k in by_key]
+        self._model_page.show_review(review, files)
+        running = next((i for i, c in enumerate(self._session_models) if c is self._pipeline.classifier), None)
+        self._model_page.show_session([(display_name(c.path), f"{len(c.category_names)} classes", c.input_units)
+                                       for c in self._session_models], running)
+        self._show_live_shares(review.state)
         self.band_bar.set_range(None if wl is None or not wl.size else (wl.min(), wl.max()),
                                 [] if model_wl is None else model_wl, 'accent' if inside else 'warning')
         self._model_summary.setText(f"Bands: {rows.get('Bands', 'n/a')}   ·   expects {rows.get('Expects', 'n/a')}, "
                                     f"receives {rows.get('Receives', 'n/a')}")
-        series = [(t.label, list(train_wl), list(t.mean), t.colour, True) for t in train
-                  if len(t.mean) == len(train_wl)]
-        live = self._live_model_input()
-        live_model = self._model_bands(plan.columns, live) if live is not None else None
-        notes, state = [], 'ok'
-        if live_model is not None and model_wl is not None and live_model.size == model_wl.size:
-            mismatch = block is not None and block.state == 'error'
-            series.append(('model input now (newest line, mean over the slit)', list(model_wl), list(live_model),
-                           'danger' if mismatch else 'accent', False))
-            finite = live_model[np.isfinite(live_model)]
-            means = np.concatenate([np.asarray(t.mean, np.float64) for t in train]) if train else np.zeros(0)
-            means = means[np.isfinite(means)]
-            if finite.size and means.size:
-                ratio = np.median(np.abs(finite)) / max(1e-12, np.median(np.abs(means)))
-                notes.append(f"Input now {finite.min():.3g} – {finite.max():.3g}, training means "
-                             f"{means.min():.3g} – {means.max():.3g}")
-                if not 1 / 3 <= ratio <= 3:
-                    wrong = ('the predictions will be wrong' if self._regression is not None
-                             else 'the classes will be wrong')
-                    notes.append(f"not on the same scale (×{ratio:.3g}): {wrong}")
-                    state = 'error'
-            if self._regression is not None and live is not None:
-                # the mean spectrum itself through the model (training bins are drawn per target range)
-                value, ok = self._regression.predict_values(np.asarray(live, np.float32)[None], plan.columns)
-                target = self._regression.target
-                notes.append(f"this mean spectrum predicts {target.name} {target.format(float(value[0]))}"
-                             if ok[0] else "this mean spectrum is no object (object mask / invalid)")
-        elif self._pipeline.spectrum_lines == 0:
-            notes.append('No model input kept: switch Spectrum on in the Operation tab to compare it here.')
+        units_wrong = any(name == 'Units' and state == 'error' for name, _, state in review.checks)
+        notes, state, message = [], 'ok', 'no spectra yet'
+        series = []
+        if units_wrong:
+            # counts against reflectance (or the reverse) is no comparison: say so instead of a curve
+            units = getattr(self._pipeline.classifier, 'input_units', 'any')
+            message = (f"Can't compare: the model input is {input_text(self._pipeline).split(' (')[0].lower()}, "
+                       f"the model needs {units}")
+            notes.append(f"Shows here once the model receives {units}.")
         else:
-            notes.append('Waiting for the first lines…')
+            series = [(t.label, list(train_wl), list(t.mean), t.colour, True) for t in train
+                      if len(t.mean) == len(train_wl)]
+            live = self._live_model_input()
+            live_model = self._model_bands(plan.columns, live) if live is not None else None
+            if live_model is not None and model_wl is not None and live_model.size == model_wl.size:
+                series.append(('model input now (newest line, mean over the slit)', list(model_wl),
+                               list(live_model), 'accent', False))
+                finite = live_model[np.isfinite(live_model)]
+                means = np.concatenate([np.asarray(t.mean, np.float64) for t in train]) if train else np.zeros(0)
+                means = means[np.isfinite(means)]
+                if finite.size and means.size:
+                    ratio = np.median(np.abs(finite)) / max(1e-12, np.median(np.abs(means)))
+                    notes.append(f"Input now {finite.min():.3g} – {finite.max():.3g}, training means "
+                                 f"{means.min():.3g} – {means.max():.3g}")
+                    if not 1 / 3 <= ratio <= 3:
+                        wrong = ('the predictions will be wrong' if self._regression is not None
+                                 else 'the classes will be wrong')
+                        notes.append(f"not on the same scale (×{ratio:.3g}): {wrong}")
+                        state = 'error'
+                if self._regression is not None and live is not None:
+                    # the mean spectrum itself through the model (training bins are drawn per target range)
+                    value, ok = self._regression.predict_values(np.asarray(live, np.float32)[None], plan.columns)
+                    target = self._regression.target
+                    notes.append(f"this mean spectrum predicts {target.name} {target.format(float(value[0]))}"
+                                 if ok[0] else "this mean spectrum is no object (object mask / invalid)")
+            elif self._pipeline.spectrum_lines == 0:
+                notes.append('No model input kept: switch Spectrum on in the Operation tab to compare it here.')
+            else:
+                notes.append('Waiting for the first lines…')
         if not train:
-            notes.append('this model brings no training spectra')
-        if block is not None and block.state == 'error':
-            state = 'error'                        # its note is in the detail panel beside
-        self.model_plot.set_series(series, message='no spectra yet')
+            notes.append('This model brings no training spectra to compare with (a model package from '
+                         'HSI Studio has them).')
+        self.model_plot.set_series(series, message=message)
         self._model_note.setText('  ·  '.join(notes))
         if self._model_note.property('state') != state:
             self._model_note.setProperty('state', state)
             repolish(self._model_note)
+
+    def _record_shares(self, recent: np.ndarray) -> None:
+        """Pixels per class id since the previous refresh, kept for the Model page's last seconds."""
+        now = time.monotonic()
+        self._share_history.append((now, np.asarray(recent, np.int64).copy()))
+        while self._share_history and now - self._share_history[0][0] > ModelPage.SHARE_WINDOW_S:
+            self._share_history.popleft()
+
+    def _show_live_shares(self, verdict: str) -> None:
+        """Class shares of the last seconds on the Model page (classification models)."""
+        page = self._model_page
+        if self._regression is not None:
+            page.show_shares([], 'A regression model: its prediction is on the Operation tab.')
+            return
+        names = getattr(self._pipeline.classifier, 'category_names', {}) or {}
+        if not self._share_history or not names:
+            page.show_shares([], 'Waiting for classified lines…' if names else 'This model names no classes.')
+            return
+        total = sum(counts for _, counts in self._share_history)
+        ids = [int(c) for c in names if 0 <= int(c) < total.size]
+        pixels = sum(int(total[c]) for c in ids)
+        if not pixels:
+            page.show_shares([], 'No classified pixels in the last seconds.')
+            return
+        lut = getattr(self, '_lut', None)
+        lut = generate_tab10_lut() if lut is None else lut
+        rows = sorted(((str(names[c]), [int(v) for v in lut[c]], 100.0 * total[c] / pixels) for c in ids),
+                      key=lambda r: (-round(r[2]), r[0]))       # steady order when shares tie
+        note = ('The model input is wrong (see above): these classes mean nothing yet.' if verdict == 'error'
+                else '')
+        page.show_shares(rows, note, pixels)
 
     def _show_next_steps(self, blocks) -> None:
         """The Next steps list: number, what to do, the button that does it (rebuilt only when the
@@ -1391,6 +1401,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         """Blocks of the Setup tab from the pipeline as it runs now (and the newest snapshot)."""
         snapshot = self._last_snapshot
         headline, blocks = describe(self._pipeline, snapshot, needed_fps=self._square_pixel_fps(), live=self._live)
+        self._last_blocks = blocks
         self.pipeline_view.set_blocks(headline, blocks)
         self._show_next_steps(blocks)
         live_temperature = getattr(snapshot, 'sensor_temperature_c', None)
@@ -1426,6 +1437,8 @@ class PushbroomScannerMainWindow(QMainWindow):
             self._open_sensor_dialog()
         elif action == 'reflectance':
             self._open_reflectance_dialog()
+        elif action == 'train':
+            self._open_quick_model_dialog()
         elif action == 'model':
             self._workspace.setCurrentWidget(self._operation_page)
             self._side_tabs.setCurrentWidget(self.class_legend_widget)
@@ -1818,6 +1831,11 @@ class PushbroomScannerMainWindow(QMainWindow):
         self._show_model_tiles()
         self._on_model_chosen(session_entry(classifier, self.config, self._pipeline.plans))
 
+    def _use_session_model(self, index: int) -> None:
+        """Model card: run one of this session's quick models again."""
+        if 0 <= index < len(self._session_models):
+            self._on_model_chosen(session_entry(self._session_models[index], self.config, self._pipeline.plans))
+
     def _remove_session_model(self, entry) -> None:
         """Forget a quick model; one that is running keeps running until another model is chosen."""
         name = str(entry.path)
@@ -1935,6 +1953,7 @@ class PushbroomScannerMainWindow(QMainWindow):
         # a model package brings the class colours chosen at training (ids without one keep Tab10)
         colors = getattr(classifier, 'class_colors', None) or {}
         self._lut = generate_tab10_lut(colors)
+        self._share_history.clear()                # the shares are of the model shown now
         # background (bg / background by name) is black unless the package chose a colour for it
         hidden = {str(n).casefold() for n in self.config.display.hidden_classes}
         for cid, name in classifier.category_names.items():
@@ -2418,6 +2437,7 @@ class PushbroomScannerMainWindow(QMainWindow):
             recent = s.counts - self._prev_counts
             self._prev_counts, self._prev_counted_lines = s.counts, s.counted_lines
             self.class_legend_widget.update_counts(recent, s.counts, s.counted_lines)
+            self._record_shares(recent)
             self.spatial_filter_box.show_snapshot(s)
         if charts_due and self.performance_panel.isVisible():
             with _nv.nvtx_range('gui_charts'):

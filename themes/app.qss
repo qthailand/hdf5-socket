@@ -411,8 +411,50 @@ QLabel#stepNumber { background: transparent; color: @text_faint; font-size: 12px
 QLabel#stepNumber[state="warn"]  { color: @warning; }
 QLabel#stepNumber[state="error"] { color: @danger; }
 QLabel#stepText { background: transparent; color: @text; font-size: 12px; }
-QPushButton#advancedToggle { text-align: left; padding: 4px 8px; color: @text_muted; border: none; background: transparent; }
-QPushButton#advancedToggle:hover { color: @text; }
+/* Setup > Model page: header, tiles, panels, the model's pipeline strip */
+QFrame#modelHeader { background-color: @surface; border: 1px solid @border; border-radius: 8px; }
+QFrame#modelHeader[state="warn"]  { border-color: @warning; }
+QFrame#modelHeader[state="error"] { border-color: @danger; }
+QLabel#modelName { background: transparent; color: @text; font-size: 20px; font-weight: 700; }
+QLabel#modelSubtitle { background: transparent; color: @text_muted; font-size: 13px; }
+QLabel#headerIcon, QLabel#tileIcon { background: transparent; color: @text_muted; }
+QLabel#panelIcon { background: transparent; color: @text_muted; }
+QLabel#panelTitle { background: transparent; color: @text; font-size: 12px; font-weight: 600; }
+QLabel#statusChip { background: transparent; border: 1px solid @border; border-radius: 12px; padding: 4px 14px;
+                    color: @text_muted; font-size: 13px; font-weight: 700; }
+QLabel#statusChip[state="ok"]    { color: @success; border-color: @success; }
+QLabel#statusChip[state="warn"]  { color: @warning; border-color: @warning; }
+QLabel#statusChip[state="error"] { color: @danger;  border-color: @danger; }
+QLabel#verdictDetail { background: transparent; color: @text; font-size: 12px; }
+QLabel#verdictDetail[state="warn"]  { color: @warning; }
+QLabel#verdictDetail[state="error"] { color: @danger; }
+QFrame#modelTile { background-color: @surface; border: 1px solid @border; border-radius: 8px; }
+QFrame#modelTile[state="warn"]  { border-color: @warning; }
+QFrame#modelTile[state="error"] { border-color: @danger; }
+QLabel#tileValue { background: transparent; color: @text; font-size: 17px; font-weight: 700; }
+QLabel#tileValue[state="ok"]    { color: @success; }
+QLabel#tileValue[state="warn"]  { color: @warning; }
+QLabel#tileValue[state="error"] { color: @danger; }
+QLabel#checkMark { background: transparent; color: @text_faint; }
+QLabel#checkMark[state="ok"]    { color: @success; }
+QLabel#checkMark[state="warn"]  { color: @warning; }
+QLabel#checkMark[state="error"] { color: @danger; }
+QLabel#checkValue { background: transparent; color: @text; font-size: 12px; }
+QLabel#checkValue[state="ok"]    { color: @success; }
+QLabel#checkValue[state="warn"]  { color: @warning; }
+QLabel#checkValue[state="error"] { color: @danger; }
+QLabel#checkValue[state="off"]   { color: @text_muted; }
+QLabel#shareValue { background: transparent; color: @text; font-size: 12px; font-weight: 600; }
+QFrame#shareRule { background-color: @border; border: none; }
+QFrame#stepBox { background-color: @surface_alt; border: 1px solid @border; border-radius: 6px; }
+QFrame#stepBox[state="ok"]    { border-color: @success; }
+QFrame#stepBox[state="warn"]  { border-color: @warning; }
+QFrame#stepBox[state="error"] { border-color: @danger; }
+QLabel#stepTitle { background: transparent; color: @text; font-size: 12px; font-weight: 600; }
+QLabel#stepTitle[state="ok"]    { color: @success; }
+QLabel#stepTitle[state="warn"]  { color: @warning; }
+QLabel#stepTitle[state="error"] { color: @danger; }
+QLabel#stepSub { background: transparent; color: @text_muted; font-size: 11px; }
 QLabel#temperatureValue { background: transparent; color: @text; font-size: 20px; font-weight: 700; }
 QLabel#temperatureValue[state="ok"]   { color: @success; }
 QLabel#temperatureValue[state="warn"] { color: @warning; }

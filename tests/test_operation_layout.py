@@ -88,11 +88,7 @@ def test_setup_and_diagnostics_keep_the_existing_tools(window):
     w.pipeline_view.select('sensor')                  # the spectrogram and focus aid are the Sensor workspace
     app.processEvents()
     assert w._raw_label.isVisible() and w.focus_panel.isVisible()
-    assert not w._step_boxes['flatfield'].isVisible()  # folded under Advanced
-    w._advanced_button.click()
-    app.processEvents()
-    assert w._reflectance_button.isVisible()
-    assert w._step_boxes['flatfield'].isVisible()
+    assert not w._step_boxes['flatfield'].isVisible()  # the former Advanced fold is on Diagnostics
     assert not w.spectrum_panel.isVisible()
     assert w._pipeline.spectrum_lines > 0  # switching workspaces keeps probe history
     w._focus_button.click()
@@ -101,6 +97,7 @@ def test_setup_and_diagnostics_keep_the_existing_tools(window):
     w._workspace.setCurrentIndex(2)
     app.processEvents()
     assert w.performance_panel.isVisible() and w._status_label.isVisible()
+    assert w._step_boxes['flatfield'].isVisible() and w._backend_combo.isVisible()   # former Advanced
     assert not w._focus_active()
     w._tick = 5  # the next refresh is the 5 Hz chart update at a 30 Hz GUI
     w._refresh_gui_slot()
@@ -307,6 +304,13 @@ def test_setup_workspace_follows_the_selected_block(window):
     w.pipeline_view.select('model')
     assert w._work_stack.currentWidget() is w._model_page and 'expects' in w._model_summary.text()
     assert w.band_bar.input_range is not None and w.band_bar.bands          # model bands on the input range
+    assert not w._setup_right.isVisible()                                   # the page takes the full width
+    assert w._model_page.verdict_actions()[-2:] == ['Choose model…', 'Train on the fly…']
+    assert w._train_button.isVisible()
+    tiles = w._model_page.tile_values()
+    assert tiles['input'][0].startswith('Counts') and tiles['bands'][2] == 'ok'
+    w.pipeline_view.select('sensor')
+    assert w._setup_right.isVisible()
     w._refresh_pipeline_view()
     assert any('fps' in text for text, _ in [(l.text(), 0) for l in
                (w.pipeline_view._status.itemAt(i).widget() for i in range(w.pipeline_view._status.count()))])
