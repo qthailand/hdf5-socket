@@ -229,8 +229,8 @@ class PushbroomScannerMainWindow(QMainWindow):
         self._canvas_label.setObjectName("imagePanel")
         self._canvas_label.setAlignment(Qt.AlignCenter)
         self._canvas_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
-        # No tooltip: it covered the map while the operator watched it; OUTPUT / INPUT and the arrow
-        # say what it shows (the belt moves right to left, magenta = lines lost to overrun).
+        # No tooltip: it covered the map while the operator watched it; OUTPUT / INPUT say what it
+        # shows (the belt moves right to left, magenta = lines lost to overrun).
         self._raw_range: tuple[float, float] | None = None   # grey scale of the raw zone (smoothed)
         # Zoom of the slit height (display.belt_zoom), on the map's top-right corner: the middle
         # 1/z of the slit fills the map; the time axis, the INPUT zone and the counting stay as they are.
@@ -2716,7 +2716,6 @@ class PushbroomScannerMainWindow(QMainWindow):
                 painter.setPen(QColor(tokens['belt_caption_text']))
                 painter.drawText(box, Qt.AlignCenter, text)
             painter.setFont(font)
-        self._draw_belt_direction(painter, w, h)
         # clicked pixels (spectrum preview): they travel with the belt until they leave the map
         for point, fx, fy in marks:
             cx, cy = fx * w, fy * h
@@ -2734,23 +2733,6 @@ class PushbroomScannerMainWindow(QMainWindow):
             painter.drawText(box, Qt.AlignCenter, text)
         painter.end()
         self._canvas_label.setPixmap(pixmap)
-
-    @staticmethod
-    def _draw_belt_direction(painter: QPainter, w: int, h: int) -> None:
-        """Guideline along the bottom of the belt map: an arrow pointing the way the belt moves
-        (right to left), with a dark halo so it shows on any class colour (theme belt_guide*)."""
-        tokens = QApplication.instance().property('theme_tokens')
-        y = h - max(10, round(h * 0.075))
-        left, right = 0.05 * w, w - 0.06 * w
-        head = max(8.0, min(14.0, h * 0.04))
-        path = [((right, y), (left, y)), ((left, y), (left + head, y - head * 0.6)),
-                ((left, y), (left + head, y + head * 0.6))]
-        for colour, width in ((tokens['belt_guide_halo'], 4.0), (tokens['belt_guide'], 1.5)):
-            pen = QPen(QColor(colour), width)
-            pen.setCapStyle(Qt.RoundCap)
-            painter.setPen(pen)
-            for (x0, y0), (x1, y1) in path:
-                painter.drawLine(QPointF(x0, y0), QPointF(x1, y1))
 
     def _repaint_belt(self) -> None:
         """Draw the belt map again from the last snapshot (marks added or cleared)."""
