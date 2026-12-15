@@ -29,7 +29,7 @@ from PyQt5.QtCore import QEvent, QPointF, QSettings, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QFrame, QGridLayout, QScrollArea, QSpinBox,
                              QStackedWidget, QTabWidget, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton,
-                             QSizePolicy, QSplitter, QVBoxLayout, QWidget)
+                             QSizePolicy, QSplitter, QToolButton, QVBoxLayout, QWidget)
 
 from focus import edge_contrast
 from inference_engine import Resampled, set_regression_clip_negative
@@ -43,7 +43,7 @@ from quick_model import LabelSet
 from regression import (BACKGROUND_CODE, COLORMAPS, canonical_colormap, colormap_name, colour_hex,
                         histogram_quantiles, objects as find_objects, summary as value_summary, threshold_lut, LiveWindow,
                         value_lut, verdict_colours)
-from sim_config import DEFAULT_CONFIG_PATH, load_config, parse_set_overrides, save_section_values
+from sim_config import BELT_ZOOM_MAX, DEFAULT_CONFIG_PATH, load_config, parse_set_overrides, save_section_values
 from themes import apply_theme, make_panel, repolish, set_accent, use_dark_title_bar
 from utils import generate_tab10_lut
 from widgets.background_model_box import BackgroundModelBox
@@ -232,6 +232,11 @@ class PushbroomScannerMainWindow(QMainWindow):
         # No tooltip: it covered the map while the operator watched it; OUTPUT / INPUT and the arrow
         # say what it shows (the belt moves right to left, magenta = lines lost to overrun).
         self._raw_range: tuple[float, float] | None = None   # grey scale of the raw zone (smoothed)
+        # Zoom of the slit height (display.belt_zoom), on the map's top-right corner: the middle
+        # 1/z of the slit fills the map; the time axis, the INPUT zone and the counting stay as they are.
+        self._belt_zoom = float(self.config.display.belt_zoom)
+        self._zoom_bar = self._make_zoom_bar(self._canvas_label)
+        self._style_zoom_bar()
 
         self._status_label = QLabel("Starting…")
         self._status_label.setObjectName("statusLabel")
@@ -2389,8 +2394,10 @@ class PushbroomScannerMainWindow(QMainWindow):
         # and counted - otherwise the last raw zone's worth of lines would never reach the statistics.
         ended = getattr(self._pipeline, '_state', 'running') not in ('starting', 'running')
         raw_columns = 0 if ended else self._raw_zone_columns(columns)
-        # statistics count a line when it leaves the raw zone, in step with the belt map
-        self._count_delay = raw_columns * self.config.display.canvas_line_stride
+        # statistics count a line when it leaves the raw zone of the fitted map (zoom 1), in step
+        # with the belt map there: a zoom changes the view, never when a line is counted
+        self._count_delay = (0 if ended else self._raw_zone_columns(self._canvas_columns(fit=True))) \
+            * self.config.display.canvas_line_stride
         s = self._pipeline.snapshot(canvas_columns=columns, raw_columns=raw_columns, step=step,
                                     count_delay_lines=self._count_delay)
         if s.model_generation != self._shown_generation:      # first lines of a newly chosen model
@@ -2499,26 +2506,119 @@ class PushbroomScannerMainWindow(QMainWindow):
         set_accent(self._status_label,
                    'error' if s.error else 'warn' if s.lines_lost or stalled else 'ok')
 
-    def _canvas_columns(self) -> int:
+    def _canvas_columns(self, fit: bool = False) -> int:
         """Belt-map columns that fill the label at the true pixel proportions.
 
         One slit pixel is the unit; a drawn column is ``canvas_line_stride`` lines of
-        ``line_aspect`` slit pixels each, so the label shows ``rows * (w / h)`` slit-pixel widths.
+        ``line_aspect`` slit pixels each, so the label shows ``rows * (w / h)`` slit-pixel widths,
+        ``rows`` the slit rows shown: a zoom shows ``1/z`` of the rows and of the columns (square
+        pixels, the newest line on the right). ``fit``: the columns at zoom 1.
         """
         disp = self.config.display
         w, h = max(1, self._canvas_label.width()), max(1, self._canvas_label.height())
-        rows = self._pipeline.slit_rows
-        return max(1, int(round(rows * w / h / (disp.line_aspect * disp.canvas_line_stride))))
+        r0, r1 = (0, self._pipeline.slit_rows) if fit else self._belt_rows()
+        return max(1, int(round((r1 - r0) * w / h / (disp.line_aspect * disp.canvas_line_stride))))
 
     def _raw_zone_columns(self, columns: int) -> int:
         """Columns of the pre-classification (raw) zone at the right end of the belt map."""
         return int(round(columns * self.config.display.raw_zone_fraction))
 
     def _belt_step(self) -> tuple[int, int]:
-        """(rows, columns) decimation of the belt map down to the label's resolution."""
-        rows = self._pipeline.slit_rows
+        """(rows, columns) decimation of the belt map down to the label's resolution; the rows
+        from the zoomed slit range, so a zoom shows the slit pixels the full map had to skip."""
+        r0, r1 = self._belt_rows()
         h, w = max(1, self._canvas_label.height()), max(1, self._canvas_label.width())
-        return max(1, rows // h), max(1, self._canvas_columns() // w)
+        return max(1, (r1 - r0) // h), max(1, self._canvas_columns() // w)
+
+    #: zoom steps of the buttons and Ctrl + wheel (display.belt_zoom; 1 = fit)
+    BELT_ZOOMS = (1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0)
+
+    def _belt_rows(self) -> tuple[int, int]:
+        """Slit rows ``[r0, r1)`` the zoom asks for: the middle ``1/belt_zoom`` of the slit,
+        centred on its mid-height (all rows at zoom 1)."""
+        rows = self._pipeline.slit_rows
+        shown = max(1, min(rows, int(round(rows / self._belt_zoom))))
+        r0 = (rows - shown) // 2
+        return r0, r0 + shown
+
+    def _belt_shown_rows(self) -> tuple[int, int]:
+        """Slit rows ``[y0, y1)`` the map draws now: :meth:`_belt_rows` on the rows the last
+        snapshot kept (every ``step[0]``-th), so a click and a mark use what is on the screen."""
+        rs = max(1, int(self._belt['step'][0]))
+        rows = self._pipeline.slit_rows
+        r0, r1 = self._belt_rows()
+        i0, i1 = r0 // rs, -(-r1 // rs)
+        return i0 * rs, min(i1 * rs, rows)
+
+    def _make_zoom_bar(self, parent: QWidget) -> QFrame:
+        """Zoom out / factor / zoom in / fit, floating on the map's top-right corner."""
+        bar = QFrame(parent)
+        bar.setObjectName("beltZoomBar")
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(4, 2, 4, 2)
+        row.setSpacing(2)
+        self._zoom_buttons = {}
+        for key, tip in (('out', "Zoom out the slit height (Ctrl + wheel down)"),
+                         ('in', "Zoom in on the middle of the slit height (Ctrl + wheel up)\n"
+                                "Square pixels: the map shows 1/zoom of the slit and of the seconds of belt;\n"
+                                "the newest line stays on the right. Classes and counts do not change."),
+                         ('fit', "Fit: the whole slit height")):
+            button = QToolButton(bar)
+            button.setObjectName("beltZoomButton")
+            button.setToolTip(tip)
+            button.setAutoRaise(True)
+            button.clicked.connect(lambda _c, k=key: self._step_belt_zoom(k))
+            self._zoom_buttons[key] = button
+        self._zoom_text = QLabel(bar)
+        self._zoom_text.setObjectName("beltZoomText")
+        self._zoom_text.setAlignment(Qt.AlignCenter)
+        for widget in (self._zoom_buttons['out'], self._zoom_text, self._zoom_buttons['in'],
+                       self._zoom_buttons['fit']):
+            row.addWidget(widget)
+        return bar
+
+    def _style_zoom_bar(self) -> None:
+        """Icons in the theme's caption colour, the factor, which buttons can act."""
+        tokens = QApplication.instance().property('theme_tokens') or {}
+        colour = tokens.get('belt_caption_text', 'white')
+        for key, name in (('out', 'fa5s.search-minus'), ('in', 'fa5s.search-plus'), ('fit', 'fa5s.expand')):
+            self._zoom_buttons[key].setIcon(fa_icon(name, colour))
+        z = self._belt_zoom
+        self._zoom_text.setText("fit" if z == 1.0 else f"{z:g}×")
+        self._zoom_buttons['out'].setEnabled(z > 1.0)
+        self._zoom_buttons['fit'].setEnabled(z > 1.0)
+        self._zoom_buttons['in'].setEnabled(z < BELT_ZOOM_MAX)
+        self._place_zoom_bar()
+
+    def _place_zoom_bar(self) -> None:
+        bar = self._zoom_bar
+        bar.adjustSize()
+        bar.move(max(0, self._canvas_label.width() - bar.width() - 8), 8)
+        bar.raise_()
+
+    def _step_belt_zoom(self, key: str) -> None:
+        """``'in'`` / ``'out'``: the next zoom step; ``'fit'``: the whole slit."""
+        z = self._belt_zoom
+        if key == 'fit':
+            zoom = 1.0
+        elif key == 'in':
+            zoom = next((s for s in self.BELT_ZOOMS if s > z), self.BELT_ZOOMS[-1])
+        else:
+            zoom = next((s for s in reversed(self.BELT_ZOOMS) if s < z), self.BELT_ZOOMS[0])
+        self._set_belt_zoom(zoom)
+
+    def _set_belt_zoom(self, zoom: float) -> None:
+        """Apply a zoom (repainted at once from the last snapshot), keep it for a restart
+        (self.config) and save it in the config file: the next start opens with it."""
+        zoom = float(min(max(zoom, 1.0), BELT_ZOOM_MAX))
+        if zoom == self._belt_zoom:
+            return
+        self._belt_zoom = zoom
+        self.config = replace(self.config, display=replace(self.config.display, belt_zoom=zoom))
+        if self._config_path is not None:
+            save_section_values(self._config_path, 'display', {'belt_zoom': zoom})
+        self._style_zoom_bar()
+        self._repaint_belt()
 
     def _belt_image(self, canvas: np.ndarray, raw: np.ndarray | None = None, column_step: int = 1) -> np.ndarray:
         """RGB belt map at true proportions, newest line on the right, empty (black) before the start.
@@ -2531,6 +2631,8 @@ class PushbroomScannerMainWindow(QMainWindow):
         needed = self._canvas_columns()
         # drawn columns (offsets from the oldest)
         grid = np.arange(needed - 1, -1, -column_step)[::-1]
+        if canvas.shape[1] > len(grid):         # a snapshot of a wider view (zoomed in since): the newest
+            canvas = canvas[:, -len(grid):]
         if canvas.shape[1] < len(grid):         # not enough history yet: pad the left side
             pad = np.zeros((canvas.shape[0], len(grid) - canvas.shape[1]), canvas.dtype)
             canvas = np.concatenate([pad, canvas], axis=1)
@@ -2539,6 +2641,8 @@ class PushbroomScannerMainWindow(QMainWindow):
         if raw is None or zone == 0:
             return image
         first = int(np.searchsorted(grid, needed - zone))    # first drawn column of the raw zone
+        if raw.shape[1] > image.shape[1] - first:            # zoomed in since the snapshot
+            raw = raw[:, raw.shape[1] - (image.shape[1] - first):]
         # raw zone before any line reached it: black
         image[:, first:image.shape[1] - raw.shape[1]] = 0
         if raw.shape[1]:
@@ -2567,7 +2671,14 @@ class PushbroomScannerMainWindow(QMainWindow):
             out[~finite] = self._lut[LOST_CLASS]
 
     def _show_belt(self, canvas: np.ndarray, raw: np.ndarray | None, column_step: int = 1) -> None:
-        """Belt map with the zone divider and captions painted at screen resolution."""
+        """Belt map with the zone divider and captions painted at screen resolution; the slit
+        rows of the zoom only (:meth:`_belt_shown_rows`; ``canvas`` / ``raw`` hold every row the
+        snapshot kept)."""
+        rs = max(1, int(self._belt['step'][0])) if self._belt is not None else 1
+        y0, y1 = self._belt_shown_rows() if self._belt is not None else (0, canvas.shape[0] * rs)
+        rows = slice(y0 // rs, -(-y1 // rs))
+        canvas = canvas[rows]
+        raw = None if raw is None else raw[rows]
         self._set_pixmap(self._canvas_label, self._belt_image(
             canvas, raw, column_step), Qt.IgnoreAspectRatio)
         needed = self._canvas_columns()
@@ -2663,15 +2774,17 @@ class PushbroomScannerMainWindow(QMainWindow):
         valid = np.flatnonzero(lines >= 0)
         if not valid.size:
             return []
-        slit = self._pipeline.slit_rows
+        y0, y1 = self._belt_shown_rows()                    # the slit rows on the map (zoom)
         per_column = self.config.display.canvas_line_stride * self._belt['step'][1]
         marks = []
         for point in points:
             if not lines[valid[0]] - per_column < point.line <= lines[valid[-1]]:
                 continue                                    # scrolled off the map
+            if not y0 <= point.row < y1:
+                continue                                    # outside the zoomed slit rows
             k = int(np.searchsorted(lines[valid], point.line))
             column = int(valid[min(k, valid.size - 1)])
-            marks.append((point, (drawn - len(lines) + column + 0.5) / drawn, (point.row + 0.5) / slit))
+            marks.append((point, (drawn - len(lines) + column + 0.5) / drawn, (point.row + 0.5 - y0) / (y1 - y0)))
         return marks
 
     def _show_training_spectra(self, classifier) -> None:
@@ -2709,8 +2822,8 @@ class PushbroomScannerMainWindow(QMainWindow):
         if self._belt is None or self._belt['lines'] is None:
             return
         w, h = max(1, self._canvas_label.width()), max(1, self._canvas_label.height())
-        slit = self._pipeline.slit_rows
-        row = int(np.clip(pos.y() / h * slit, 0, slit - 1))
+        y0, y1 = self._belt_shown_rows()                    # the slit rows on the map (zoom)
+        row = int(np.clip(y0 + pos.y() / h * (y1 - y0), y0, y1 - 1))
         # the map keeps every step[0]-th slit row: take the row it shows, so the spectrum and the
         # class read from the map belong to the same pixel
         row -= row % max(1, int(self._belt['step'][0]))
@@ -2878,6 +2991,14 @@ class PushbroomScannerMainWindow(QMainWindow):
         if (obj is self._canvas_label and event.type() == QEvent.MouseButtonPress
                 and event.button() == Qt.LeftButton and self._spectrum_button.isChecked()):
             self._probe_spectrum(event.pos())
+            return True
+        if obj is self._canvas_label and event.type() == QEvent.Resize:
+            self._place_zoom_bar()                          # stays on the top-right corner
+        if (obj is self._canvas_label and event.type() == QEvent.Wheel
+                and event.modifiers() & Qt.ControlModifier):
+            dy = event.angleDelta().y()
+            if dy:
+                self._step_belt_zoom('in' if dy > 0 else 'out')
             return True
         return super().eventFilter(obj, event)
 

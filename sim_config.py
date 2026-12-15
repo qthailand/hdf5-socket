@@ -162,6 +162,10 @@ class ProcessingConfig:
                                          # in the background for a quick way back; 0 = none
 
 
+#: largest belt-map zoom (display.belt_zoom)
+BELT_ZOOM_MAX = 8.0
+
+
 @dataclass(frozen=True)
 class DisplayConfig:
     gui_hz: float = 30.0
@@ -173,6 +177,9 @@ class DisplayConfig:
                                          # classification (grey: model-input intensity); 0 = off
     spectrum_history_mb: float = 512.0   # spectrum preview (click on the belt map): memory for the
                                          # newest model-input lines, used only while the panel is shown
+    belt_zoom: float = 1.0               # belt map: the middle 1/z of the slit height and the newest
+                                         # 1/z of the lines fill the map (square pixels; 1 = fit, at
+                                         # most 8); display only: classes and counts do not change
     theme: str = 'dark'                  # themes/<name>.json or a path to a theme JSON
     hidden_classes: tuple = ('bg', 'background')   # Materials chart: hidden until ticked
                                          # (class names, case-insensitive)
@@ -344,6 +351,9 @@ class SimulationConfig:
             raise ValueError("display.spectrum_history_mb must be > 0")
         if not 0.0 <= self.display.raw_zone_fraction < 1.0:
             raise ValueError("display.raw_zone_fraction must be in [0, 1)")
+        zoom = self.display.belt_zoom
+        if isinstance(zoom, bool) or not isinstance(zoom, (int, float)) or not 1.0 <= zoom <= BELT_ZOOM_MAX:
+            raise ValueError(f"display.belt_zoom must be a number in [1, {BELT_ZOOM_MAX:g}], got {zoom!r}")
         white = self.white_reference
         if white.path not in (None, ''):
             if not white.table:

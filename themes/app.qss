@@ -147,6 +147,17 @@ QLabel#imagePanel {
     border-radius: 6px;
 }
 
+/* zoom of the belt map: floats on its top-right corner, like the OUTPUT / INPUT captions */
+QFrame#beltZoomBar { background-color: @belt_caption_bg; border-radius: 4px; }
+QLabel#beltZoomText {
+    background: transparent; color: @belt_caption_text; font-weight: 700; min-width: 28px;
+}
+QToolButton#beltZoomButton {
+    background: transparent; border: 1px solid transparent; border-radius: 3px; padding: 2px;
+}
+QToolButton#beltZoomButton:hover { border-color: @border_strong; }
+QToolButton#beltZoomButton:disabled { background: transparent; }
+
 QLabel#statusLabel { padding: 6px 8px; font-size: 13px; font-weight: 600; color: @text; }
 QLabel#statusLabel[accent="warn"]  { color: @on_warning; }
 QLabel#statusLabel[accent="error"] { color: @on_danger; }
