@@ -53,8 +53,12 @@ def test_zoom_shows_the_middle_rows_at_square_pixels_and_counting_stays(tmp_path
         fit_columns, delay = window._canvas_columns(), window._count_delay
         assert window._belt_rows() == (0, slit)
 
-        buttons['in'].click()                                   # 1.5x
-        buttons['in'].click()                                   # 2x
+        buttons['in'].click()
+        assert window._belt_zoom == 1.25 and window._zoom_text.text() == '1.25×'
+        steps = window.BELT_ZOOMS
+        assert all(1.1 <= b / a <= 1.25 for a, b in zip(steps, steps[1:]))     # small steps everywhere
+        while window._belt_zoom < 2.0:
+            buttons['in'].click()
         assert window._belt_zoom == 2.0 and window._zoom_text.text() == '2×'
         assert window._belt_rows() == (slit // 4, slit // 4 + slit // 2)          # the middle half
         assert abs(window._canvas_columns() - fit_columns / 2) <= 1                 # square pixels
@@ -80,7 +84,7 @@ def test_zoom_shows_the_middle_rows_at_square_pixels_and_counting_stays(tmp_path
         assert window._belt_zoom == 1.0 and window._belt_rows() == (0, slit)
         assert window._canvas_columns() == fit_columns
         assert json.loads(path.read_text(encoding='utf-8'))['display']['belt_zoom'] == 1.0
-        for _ in range(10):
+        for _ in range(len(window.BELT_ZOOMS) + 2):
             buttons['in'].click()
         assert window._belt_zoom == 8.0 and not buttons['in'].isEnabled()
         window._refresh_gui_slot()                              # 8 rows / 8: one row, still draws

@@ -2530,8 +2530,9 @@ class PushbroomScannerMainWindow(QMainWindow):
         h, w = max(1, self._canvas_label.height()), max(1, self._canvas_label.width())
         return max(1, (r1 - r0) // h), max(1, self._canvas_columns() // w)
 
-    #: zoom steps of the buttons and Ctrl + wheel (display.belt_zoom; 1 = fit)
-    BELT_ZOOMS = (1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0)
+    #: zoom steps of the buttons and Ctrl + wheel (display.belt_zoom; 1 = fit): about 1.15-1.25x
+    #: apart, so a step is a small change at every zoom
+    BELT_ZOOMS = (1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0, 7.0, 8.0)
 
     def _belt_rows(self) -> tuple[int, int]:
         """Slit rows ``[r0, r1)`` the zoom asks for: the middle ``1/belt_zoom`` of the slit,
